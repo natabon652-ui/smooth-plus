@@ -1,0 +1,44 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag, the program, the changelog and the place agree
+        run: |
+          v="${TAG#v}"
+          grep -qx "version = \"$v\"" Cargo.toml
+          grep -q "pub const REPO: &str = \"$GITHUB_REPOSITORY\";" crates/core/src/release.rs
+          awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --release --locked -p smooth-core -p smooth-shell -p smooth-motion -p smooth-compose -p smooth-shapes
+      - run: cargo test --release --locked -p smooth-platform --lib -- keys:: lang:: stats:: zones::
+      - run: cargo build --release --locked -p smooth-shell
+      - name: It says what it should
+        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
+      # Running copies look for smooth.exe, and compare it with the sum GitHub keeps. The setup is the same file.
+      - run: |
+          mkdir out
+          cp target/release/smooth.exe out/smooth.exe
+          cp target/release/smooth.exe out/SmoothPlus-Setup.exe
+          cd out && sha256sum smooth.exe SmoothPlus-Setup.exe > SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/*.exe
+      - run: gh release create "$TAG" out/smooth.exe out/SmoothPlus-Setup.exe out/SHA256SUMS.txt --verify-tag --title "Smooth Plus ${TAG#v}" --notes-file notes.md

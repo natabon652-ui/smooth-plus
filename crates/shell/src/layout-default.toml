@@ -1,0 +1,16 @@
+[general]
+language = "auto"
+updates = true
+[bar]
+edge = "top"
+order = ["disk", "memory", "cpu", "apps", "pill", "status", "tray", "language", "sound", "desktop", "ai", "github", "screen-time", "wallpaper", "network", "folder"]
+hidden = ["screen-time", "wallpaper", "github", "network", "folder"]
+scale = 0.95
+gap = 8.0
+centre = "row"
+icon_size = 23.0
+locked = true
+hide = "never"
+floating_panels = false
+reserve_space = true
+magnify = true
