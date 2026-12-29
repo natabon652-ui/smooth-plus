@@ -149,7 +149,14 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(ranked(st, q, format!("app:{}", a.id), app_hit(st, &a.id, s + known)));
         }
     }
-    let commands: [(&'static str, char, Act); 13] = [
+    // A note hit never goes through ranked(): neither the query nor the title is a history key.
+    for n in st.notebook.find(q).into_iter().take(3) {
+        let title: String = n.title().chars().take(120).collect();
+        v.push(hit(&title, tr("Notes"), IconRef::Glyph(g::NOTE), tr("Notes"), Act::Memo(crate::notes::Action::Open(n.id)), 620));
+    }
+    let commands: [(&'static str, char, Act); 15] = [
+        ("Notes", g::NOTE, Act::Open(What::Notes)),
+        ("New note", g::NOTE, Act::Memo(crate::notes::Action::New)),
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
         ("Lock", g::LOCK, st.session_act(Session::Lock)),
         ("Sleep", g::MOON, st.session_act(Session::Sleep)),

@@ -96,6 +96,9 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Act::Folder(name) => {
+                if self.st.renaming_folder.is_some() {
+                    self.commit_or_cancel_folder_rename();
+                }
                 self.opens(&at, name.is_some());
                 self.st.folder = name;
                 self.dirty |= topic::VIEW;
@@ -128,6 +131,20 @@ impl App {
             Act::FromFolder(id) => {
                 let v = crate::views::start::take_out(crate::views::start::pinned(&self.st), &id);
                 self.set(|c| c.bar.start_pins = Some(v));
+            }
+            Act::RenameFolder(name) => self.start_folder_rename(name),
+            Act::UngroupFolder(name) => {
+                if self.st.renaming_folder.as_deref() == Some(name.as_str()) {
+                    self.cancel_folder_rename();
+                }
+                if self.st.folder.as_deref() == Some(name.as_str()) {
+                    self.st.folder = None;
+                }
+                let saved = crate::views::start::saved_pinned(&self.st);
+                let v = crate::views::start::ungroup_folder(saved.clone(), &name);
+                if v != saved {
+                    self.set(|c| c.bar.start_pins = Some(v));
+                }
             }
             Act::Uninstall(id) => {
                 self.expect();
@@ -327,6 +344,7 @@ impl App {
                 let gone = self.st.stash.clear();
                 self.forget_pictures(gone);
             }
+            Act::ShotDismiss => self.dismiss_shot(),
             Act::TodoDone(i) => {
                 if let Some(t) = self.st.todos.get_mut(i) {
                     t.done ^= true;
@@ -407,6 +425,7 @@ impl App {
                 }
                 self.events_changed();
             }
+            Act::Memo(action) => self.memo_action(action, at.monitor),
             Act::Field(f) => self.set_field(Some(f)),
             Act::Submit(f) => self.submit(f),
             Act::Result(i) => {
@@ -537,6 +556,19 @@ impl App {
                     }
                     util::open(&u);
                 });
+            }
+            Act::Run(target, admin) => {
+                self.expect();
+                self.close(false);
+                util::thread("run", move || {
+                    // User declining UAC on `runas` is not an error.
+                    let _ = util::run(&target, "", admin);
+                });
+            }
+            Act::RunDialog => {
+                self.expect();
+                self.close(false);
+                util::run_dialog();
             }
             Act::Reveal(p) => {
                 self.expect();
@@ -697,6 +729,7 @@ impl App {
             }
             Act::EnableFull => self.enable_full(),
             Act::Reload => {
+                self.leave_note();
                 self.stop_peek();
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).arg("--reload").spawn();
@@ -906,7 +939,8 @@ impl App {
                 self.st.gentle = true;
                 self.dirty |= topic::NOTES | topic::PILL;
             }
-            Field::Search | Field::Filter | Field::Clips => {}
+            Field::BookName | Field::RemindTime => self.submit_memo(f, &text),
+            Field::NoteSearch | Field::Search | Field::Filter | Field::Clips | Field::Note => {}
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 let Some(e) = quickadd::parse(&text, today) else { return };
@@ -1012,6 +1046,9 @@ impl App {
             }
             Field::SetName => self.create_set(false),
             Field::SetAppFilter => {}
+            Field::FolderName => {
+                let _ = self.finish_folder_rename();
+            }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
         }
     }
@@ -1027,7 +1064,86 @@ impl App {
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.try_out(|c| c.feeds.github = name)
             }
+            Field::FolderName => self.commit_or_cancel_folder_rename(),
             _ => {}
+        }
+    }
+
+    /// Open the inline name field on a Start folder with its current name selected.
+    pub fn start_folder_rename(&mut self, name: String) {
+        if self.st.renaming_folder.is_some() {
+            self.commit_or_cancel_folder_rename();
+        }
+        let saved = crate::views::start::saved_pinned(&self.st);
+        if !crate::views::start::folders(&saved).contains(&name.as_str()) {
+            return;
+        }
+        self.show_focus(None);
+        self.st.renaming_folder = Some(name.clone());
+        self.st.folder_error = None;
+        let mut tb = TextBox::new(&name);
+        tb.select_all();
+        self.st.drafts.insert(Field::FolderName, tb);
+        self.st.field = Some(Field::FolderName);
+        self.dirty |= topic::EDIT | topic::VIEW;
+    }
+
+    /// Commit the inline Start folder rename. Returns `false` when a taken/invalid name keeps the field open.
+    pub fn finish_folder_rename(&mut self) -> bool {
+        use crate::views::start::{rename_folder, saved_pinned, RenameError};
+        let Some(old_name) = self.st.renaming_folder.clone() else {
+            return true;
+        };
+        let raw = self.st.draft(Field::FolderName).to_string();
+        let saved = saved_pinned(&self.st);
+        match rename_folder(saved.clone(), &old_name, &raw) {
+            Ok((pins, new_name)) => {
+                self.st.renaming_folder = None;
+                self.st.folder_error = None;
+                self.st.drafts.remove(&Field::FolderName);
+                if self.st.folder.as_deref() == Some(old_name.as_str()) {
+                    self.st.folder = Some(new_name);
+                }
+                if self.st.field == Some(Field::FolderName) {
+                    self.st.field = Some(Field::Search);
+                }
+                if pins != saved {
+                    self.set(|c| c.bar.start_pins = Some(pins));
+                }
+                self.dirty |= topic::APPS | topic::EDIT | topic::VIEW;
+                true
+            }
+            Err(RenameError::Empty | RenameError::Missing) => {
+                self.cancel_folder_rename();
+                true
+            }
+            Err(err @ (RenameError::Taken | RenameError::Invalid)) => {
+                self.st.folder_error = Some(err);
+                self.st.field = Some(Field::FolderName);
+                if let Some(t) = self.st.drafts.get_mut(&Field::FolderName) {
+                    t.select_all();
+                }
+                self.dirty |= topic::EDIT | topic::VIEW;
+                false
+            }
+        }
+    }
+
+    /// Leave the inline Start folder rename without changing the folder's name.
+    pub fn cancel_folder_rename(&mut self) {
+        self.st.renaming_folder = None;
+        self.st.folder_error = None;
+        self.st.drafts.remove(&Field::FolderName);
+        if self.st.field == Some(Field::FolderName) {
+            self.st.field = Some(Field::Search);
+        }
+        self.dirty |= topic::EDIT | topic::VIEW;
+    }
+
+    /// Commit a valid folder rename, or revert if empty/taken/invalid (used when leaving Start).
+    pub fn commit_or_cancel_folder_rename(&mut self) {
+        if !self.finish_folder_rename() {
+            self.cancel_folder_rename();
         }
     }
 

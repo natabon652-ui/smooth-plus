@@ -44,7 +44,7 @@ fn hotkey(f: u8, v: u8) -> Option<Hotkey> {
 fn key_bytes(key: Key) -> Vec<u8> {
     use Key::*;
     vec![match key {
-        Win => 0, Start => 1, Quick => 2, Tray => 3, Search => 4, Notes => 5, Sound => 6, Clips => 7,
+        Win => 0, Start => 1, Quick => 2, Tray => 3, Search => 4, Notes => 5, Sound => 6, Clips => 7, NewNote => 18,
         SwitchDone => 8, VolumeUp => 9, VolumeDown => 10, Mute => 11, Language => 12,
         App(n, new) => return vec![13, n as u8, new as u8],
         Switch(back) => return vec![14, back as u8],
@@ -59,7 +59,7 @@ fn key_bytes(key: Key) -> Vec<u8> {
 fn key(data: &[u8]) -> Option<Key> {
     use Key::*;
     Some(match *data {
-        [0] => Win, [1] => Start, [2] => Quick, [3] => Tray, [4] => Search, [5] => Notes, [6] => Sound, [7] => Clips,
+        [0] => Win, [1] => Start, [2] => Quick, [3] => Tray, [4] => Search, [5] => Notes, [6] => Sound, [7] => Clips, [18] => NewNote,
         [8] => SwitchDone, [9] => VolumeUp, [10] => VolumeDown, [11] => Mute, [12] => Language,
         [13, n, b] if n < 9 && b < 2 => App(n as usize, b != 0),
         [14, b] if b < 2 => Switch(b != 0),
@@ -126,7 +126,7 @@ mod tests {
         let h = Hotkey::parse("Win+Alt+G").unwrap();
         let mut all = vec![Frame::State(State { enabled: true, win: true, recording: true, hotkeys: vec![h; 64], ..State::default() }),
             Frame::SwitchEnd(7), Frame::Front(5, -12), Frame::LetForward, Frame::Hello(1), Frame::Ready, Frame::Snip, Frame::Fronted(35, true)];
-        for k in [Key::Win, Key::Start, Key::Quick, Key::Tray, Key::Search, Key::Notes, Key::Sound, Key::Clips, Key::SwitchDone, Key::VolumeUp, Key::VolumeDown, Key::Mute, Key::Language, Key::App(8, true), Key::Switch(false), Key::SwitchKey(46), Key::Hotkey(h), Key::Record(h)] {
+        for k in [Key::Win, Key::Start, Key::Quick, Key::Tray, Key::Search, Key::Notes, Key::Sound, Key::Clips, Key::NewNote, Key::SwitchDone, Key::VolumeUp, Key::VolumeDown, Key::Mute, Key::Language, Key::App(8, true), Key::Switch(false), Key::SwitchKey(46), Key::Hotkey(h), Key::Record(h)] {
             all.push(Frame::Key(k, 12));
         }
         for f in all {

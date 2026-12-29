@@ -63,6 +63,15 @@ pub fn run(args: &[String]) -> Result<()> {
         if has("no-all") {
             st.cfg.search.all_apps = false;
         }
+        if has("no-wt") {
+            st.has_wt = false;
+        }
+        if has("system-hidden") {
+            use smooth_core::config::StartMenuItem as S;
+            for item in [S::Run, S::ComputerManagement, S::DiskManagement, S::EventViewer, S::PowerOptions] {
+                st.cfg.search.set_start_menu(item, false);
+            }
+        }
         if has("ocr-off") {
             st.cfg.feeds.screenshot_ocr = false;
         }
@@ -97,6 +106,36 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         if has("pins-demo") {
             st.cfg.bar.start_pins = Some(["Notes", "folder:Work|Notes|Terminal", "Terminal", "folder:Tools"].map(String::from).to_vec());
+        }
+        if has("make-folder") {
+            let pins = views::start::saved_pinned(&st);
+            let apps: Vec<String> = pins.into_iter().filter(|p| views::start::folder(p).is_none()).collect();
+            if apps.len() >= 2 {
+                st.lifted = Some(apps[0].clone());
+                st.folder_preview = Some(apps[1].clone());
+            }
+        }
+        if has("make-folder-name") {
+            let pins = views::start::saved_pinned(&st);
+            let apps: Vec<String> = pins.iter().filter(|p| views::start::folder(p).is_none()).cloned().collect();
+            let name = if apps.len() >= 2 {
+                let candidate = views::start::next_folder_name(&pins);
+                if let Some((next, created)) = views::start::make_folder(pins, &apps[1], &apps[0], &candidate) {
+                    st.cfg.bar.start_pins = Some(next);
+                    Some(created)
+                } else {
+                    None
+                }
+            } else {
+                views::start::folders(&pins).first().map(|s| (*s).to_string())
+            };
+            if let Some(name) = name {
+                let mut tb = TextBox::new(&name);
+                tb.select_all();
+                st.drafts.insert(Field::FolderName, tb);
+                st.renaming_folder = Some(name);
+                st.field = Some(Field::FolderName);
+            }
         }
         if has("downloads-demo") || args.first().is_some_and(|s| s == "downloads") {
             let folder = st.downloads.clone();
@@ -183,6 +222,12 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         if has("no-pill") {
             st.cfg.bar.show(Island::Pill, false);
+        }
+        if has("no-room") {
+            if let Some(m) = st.monitors.first_mut() {
+                m.w = 960;
+                m.h = 640;
+            }
         }
         if has("shadow-demo") { st.cfg.look.shadow = true; }
         st.cfg.bar.scale = number("zoom", st.cfg.bar.scale);
@@ -325,6 +370,37 @@ pub fn run(args: &[String]) -> Result<()> {
             st.pals.insert(m.id, st.palette_of(&look));
         }
         let name = args.first().map_or("bar", |s| s.as_str());
+        if name == "note-area" {
+            let text = match val("text") {
+                Some(path) => std::fs::read_to_string(path).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?,
+                None if has("ru") => "На выходные\nПозвонить друзьям 👩‍👩‍👧\n\n☑ Купить билеты\n☐ Собрать рюкзак\n☐ Взять воду".into(),
+                None => "Weekend plans\nCall friends 👩‍👩‍👧\n\n☑ Buy tickets\n☐ Pack a bag\n☐ Bring water".into(),
+            };
+            st.field = Some(Field::Note);
+            st.area.edit = smooth_core::edit::TextArea::new(text.trim_start_matches('\u{feff}'));
+            if let Some((a, b)) = val("mark").and_then(|v| v.split_once('-')) {
+                st.area.edit.place(a.parse().unwrap_or(0), false);
+                st.area.edit.place(b.parse().unwrap_or(0), true);
+            } else {
+                st.area.edit.place(val("caret").and_then(|v| v.parse().ok()).unwrap_or(0), false);
+            }
+            if let Some(y) = val("scroll").and_then(|s| s.parse().ok()) {
+                st.area.scroll.set(smooth_motion::Animated::new(y));
+                st.area.follow.set(false);
+            }
+            let ctx = Ctx { apps: 0, monitor: st.monitor, w: number("width", 500.).clamp(150., 4096.), h: number("height", 360.).clamp(100., 4096.), zoom: 1. };
+            let (w, h) = ((ctx.w * scale).ceil() as u32, (ctx.h * scale).ceil() as u32);
+            let bgra = gfx.offscreen(w, h, scale, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                let r = rect(0., 0., ctx.w, ctx.h);
+                ui.p.fill(r, 0., ui.c.solid);
+                ui.area(r.inset(16., 16.), Field::Note, tr("Start writing…"));
+                if let Some(c) = ui.out.caret {
+                    ui.p.fill(c, 0.8, ui.c.accent);
+                }
+            })?;
+            return os::image::save_png(std::path::Path::new(args.get(1).map_or("out.png", String::as_str)), &Pixels { w, h, bgra });
+        }
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
             let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && *a != "ru" && !a.contains('=')).collect();
@@ -421,6 +497,56 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         Ok(())
     }
+}
+
+fn sample_notes(st: &mut State, name: &str) {
+    use crate::notes::Shelf;
+    let data = &mut st.notebook;
+    *data = Default::default();
+    if name == "notes-empty" { return }
+    let books = [data.books[0].id, data.add_book(tr("Work").into()), data.add_book(tr("Travel").into())];
+    let titles = [tr("Weekend in the mountains"), tr("Shopping list"), tr("Design meeting"),
+        tr("Places to visit"), tr("Books to read"), tr("Packing list"), tr("Next week"),
+        tr("Birthday ideas"), tr("Coffee shops"), tr("Kitchen shelves"), tr("Train tickets"), tr("Recipe ideas")];
+    let bin = matches!(name, "notes-bin" | "notes-ask");
+    for i in 0..if name == "notes-many" { 2000 } else { 12 } {
+        let id = data.add(books[(i + 2) % 3], st.now - i as i64 * 32900 - 240);
+        let n = data.get_mut(id).unwrap();
+        n.text = titles[i % titles.len()].into();
+        if i >= titles.len() { n.text.push_str(&format!(" · {}", i + 1)); }
+        n.text.push('\n');
+        n.text.push_str(match i % 12 {
+            0 => tr("Meet at the station at 8:30."),
+            1 => tr("Milk, coffee and fresh bread"),
+            2 => tr("Review the new sketches on Friday"),
+            3 => tr("The old town and the botanical garden"),
+            4 => tr("The Little Prince"),
+            5 => tr("A jacket and comfortable shoes"),
+            6 => tr("Call the dentist on Monday"),
+            7 => tr("A photo album"),
+            8 => tr("Try the new place by the station"),
+            9 => tr("Measure the wall by the window"),
+            10 => tr("Meet at the station at 8:30."),
+            _ => tr("Pear and cinnamon pie"),
+        });
+        if i == 0 {
+            n.text.push_str(&format!("\n{}\n\n☑ {}\n☑ {}\n☐ {}\n☐ {}\n\n{}\n{}", tr("Take the trail along the river and stop for lunch by the lake."), tr("Buy tickets"), tr("Book a room"), tr("Charge the camera"), tr("Pack a thermos"), tr("Sunday"), tr("Walk to the waterfall before the train home.")));
+        } else if i == 1 || i == 5 {
+            n.text.push_str(&format!("\n☐ {}\n☑ {}", tr("Water"), tr("Fruit")));
+        } else if i == 4 {
+            n.text.push_str(&format!("\n{}\n", tr("A chapter every night")).repeat(50));
+        }
+        n.pinned = i == 0;
+        if i == 2 { n.remind = Some(st.now + 3600); }
+        if bin && i < 4 { n.removed = Some(st.now); }
+    }
+    st.pad.shelf = if bin { Shelf::Bin } else { Shelf::All };
+    st.pad.narrow = name == "notes-narrow";
+    if name == "notes-search" {
+        st.drafts.insert(Field::NoteSearch, TextBox::new(tr("station")));
+        st.field = Some(Field::NoteSearch);
+    }
+    st.note_rows();
 }
 
 fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
@@ -541,7 +667,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.drafts.insert(Field::Reply, TextBox::new(if smooth_core::i18n::russian() { "Да, до завтра!" } else { "Yes, see you tomorrow!" }));
             What::Home
         }
-        "notes" | "notes-reply" | "reply-sent" => {
+        "notes" | "notes-empty" | "notes-search" | "notes-bin" | "notes-many" | "notes-narrow" | "notes-ask" => {
+            sample_notes(st, name);
+            if name == "notes-ask" {
+                return Some(vec![What::Notes, What::Menu(Menu::EmptyBin)]);
+            }
+            What::Notes
+        }
+        "notifications" | "notes-reply" | "reply-sent" => {
             if name == "reply-sent" {
                 st.notes.retain(|n| n.id != 1);
                 st.sent_until = Some(Instant::now() + Duration::from_secs(2));
@@ -660,6 +793,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             return Some(vec![What::Home, What::Menu(Menu::NotesClear)]);
         }
         "menu-power" => What::Menu(Menu::Power),
+        "menu-system" => What::Menu(Menu::System),
         "tray-quick" | "tray-pins" | "tray-bar" => {
             for (id, label) in [
                 ("Microsoft.Windows.Explorer", "Explorer"),
@@ -717,6 +851,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "downloads" => What::Downloads,
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
+        "menu-folder" => What::Menu(Menu::StartFolder(tr("Folder").into())),
         "menu-bar" => What::Menu(Menu::Bar),
         "menu-tray" => What::Menu(Menu::Tray(None, "icon".into())),
         "menu-quit" => What::Menu(Menu::Quit),
@@ -1194,7 +1329,7 @@ fn popup_sample(gfx: &Rc<Gfx>, st: &State, mut ctx: Ctx, scale: f32, owner: &Wha
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
-    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Language, Island::Sound, Island::Discord, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::Folder, Island::Desktop];
+    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Language, Island::Sound, Island::Discord, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::Folder, Island::Notes, Island::Desktop];
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0, zone: "Europe/Warsaw".into() });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
@@ -1202,6 +1337,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let day = Date::new(2026, 5, 14);
     (st.now, st.day) = (day.at(16 * 60 + 29), day);
     st.user = "Ada Nowak".into();
+    st.has_wt = true;
     st.languages = [0x0419_0419, 0x0409_0409].map(os::lang::Language::new).to_vec();
     let picture = match wall {
         Some(f) => os::image::load(f, if accent.is_some() { 4096 } else { 480 }).ok(),
@@ -1434,7 +1570,6 @@ fn render_discord_sample() -> Result<()> {
     let args = std::env::var("SMOOTH_DISCORD_RENDER").unwrap();
     let args = args.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
     assert_eq!(args[0], "--render");
-    assert!(matches!(args[1].as_str(), "bar" | "settings-bar" | "settings-islands" | "discord-windows" | "discord-tray" | "discord-many" | "start" | "bar-start"));
     run(&args[1..])
 }
 
@@ -1460,7 +1595,7 @@ fn reply_controls_require_an_eligible_note_and_keep_the_target() -> Result<()> {
         })?;
         Ok(spots)
     };
-    pick(&mut st, "notes");
+    pick(&mut st, "notifications");
     let button = |spots: Vec<Spot>| spots.iter().any(|s| matches!(s.act, Act::Reply(1)));
     assert!(!button(probe(&st, What::Home, true)?));
     pick(&mut st, "pill-toast-reply");
@@ -1966,6 +2101,140 @@ fn record_and_album_glass_work_across_edges_modes_and_transitions() -> Result<()
     assert!(surf.tick(Instant::now() + Duration::from_secs(5)).is_none());
     assert!(smooth_core::i18n::known("Cover spins like a record"));
     assert!(smooth_core::i18n::known("Island takes the colour of the album"));
+    Ok(())
+}
+
+#[test]
+fn compact_music_record_matches_full_disc_size_across_edges() -> Result<()> {
+    use smooth_core::config::Music;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = &Gfx::new()?;
+    let sh = &gfx.shared;
+    let probe = |st: &State| -> Result<((f32, f32), Out)> {
+        let ctx = Ctx { apps: 10, monitor: st.monitor, w: 1920.0, h: 1080.0, zoom: 1.0 };
+        let sz = views::bar::size(st, sh, ctx, Island::Pill);
+        let mut out = Out::default();
+        gfx.offscreen(sz.0.ceil() as u32, sz.1.ceil() as u32, 1.0, |p| {
+            let pal = st.pal_for(ctx.monitor, &What::Island(Island::Pill));
+            let mut ui = Ui::with_pal(p, st, ctx, pal);
+            views::bar::draw(&mut ui, Island::Pill);
+            out = ui.out;
+        })?;
+        Ok((sz, out))
+    };
+
+    for edge in Edge::ALL {
+        let mut full = demo(false, None, None);
+        full.code = None;
+        full.cfg.bar.edge = *edge;
+        full.cfg.bar.music = Music::Full;
+        full.cfg.bar.music_record = true;
+        let (_, full_out) = probe(&full)?;
+        let (full_r, _) = full_out.record.expect("full media pill should draw record disc");
+
+        for icon_size in [16.0, 26.0, 32.0] {
+            for music in [Music::Cover, Music::Small] {
+                let mut st = demo(false, None, None);
+                st.code = None;
+                st.cfg.bar.edge = *edge;
+                st.cfg.bar.music = music;
+                st.cfg.bar.icon_size = icon_size;
+                st.cfg.bar.music_record = true;
+                let (sz, out) = probe(&st)?;
+                let (r, art) = out.record.expect("compact media pill should draw record disc");
+                assert_eq!(matches!(art, RecordArt::Note), music == Music::Small);
+                assert_eq!(r.w, r.h, "{edge:?} {music:?} icon={icon_size}");
+                assert!(r.w >= full_r.w && r.h >= full_r.h, "{edge:?} {music:?} icon={icon_size}: {r:?} < {full_r:?}");
+                assert_eq!(r.w, icon_size.max(full_r.w), "{edge:?} {music:?} icon={icon_size}");
+                let thickness = if edge.vertical() { sz.0 } else { sz.1 };
+                assert_eq!(thickness, views::bar::H, "{edge:?} {music:?} icon={icon_size}");
+                assert!((r.cx() - sz.0 / 2.0).abs() < 0.01 && (r.cy() - sz.1 / 2.0).abs() < 0.01, "{edge:?} {music:?} not centred: {r:?} in {sz:?}");
+
+                // Non-spinning icon keeps icon_size unchanged.
+                st.cfg.bar.music_record = false;
+                let (plain_sz, plain_out) = probe(&st)?;
+                assert!(plain_out.record.is_none());
+                let along = if edge.vertical() { plain_sz.1 } else { plain_sz.0 };
+                assert_eq!(along, icon_size + 22.0, "{edge:?} {music:?} plain icon={icon_size}");
+            }
+        }
+
+        // Cover mode without album art draws the non-spinning icon at icon_size.
+        let mut no_cover = demo(false, None, None);
+        no_cover.code = None;
+        no_cover.cover = None;
+        no_cover.cfg.bar.edge = *edge;
+        no_cover.cfg.bar.music = Music::Cover;
+        no_cover.cfg.bar.icon_size = 26.0;
+        no_cover.cfg.bar.music_record = true;
+        let (nc_sz, nc_out) = probe(&no_cover)?;
+        assert!(nc_out.record.is_none());
+        assert_eq!(if edge.vertical() { nc_sz.1 } else { nc_sz.0 }, 26.0 + 22.0);
+
+        // Dots mode stays unchanged.
+        let mut dots = demo(false, None, None);
+        dots.code = None;
+        dots.cfg.bar.edge = *edge;
+        dots.cfg.bar.music = Music::Dots;
+        dots.cfg.bar.music_record = true;
+        let (dots_sz, dots_out) = probe(&dots)?;
+        assert!(dots_out.record.is_none() && dots_out.wave.is_some());
+        assert_eq!(if edge.vertical() { dots_sz.1 } else { dots_sz.0 }, 48.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn shot_pill_has_dismiss_button_clear_of_picture_on_all_edges() -> Result<()> {
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = &Gfx::new()?;
+    let sh = &gfx.shared;
+
+    for dark in [true, false] {
+        for edge in Edge::ALL {
+            let mut st = demo(dark, None, None);
+            let _ = pick(&mut st, "pill-shot");
+            st.cfg.bar.edge = *edge;
+            assert_eq!(st.pill(), Pill::Shot);
+            let ctx = Ctx { apps: 10, monitor: st.monitor, w: 1920.0, h: 1080.0, zoom: 1.0 };
+            let (w, h) = views::bar::size(&st, sh, ctx, Island::Pill);
+            let mut out = Out::default();
+            gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                views::bar::draw(&mut ui, Island::Pill);
+                out = ui.out;
+            })?;
+            assert!(out.countdown.is_none(), "{edge:?} shot dismiss must not show a countdown ring");
+            let dismiss = out.spots.iter().find(|s| matches!(s.act, Act::ShotDismiss)).expect("shot pill must have ShotDismiss spot");
+            assert_eq!(dismiss.tip.as_deref(), Some(tr("Dismiss")));
+            assert!(dismiss.take.is_none());
+            assert!(
+                dismiss.r.x >= 0.0 && dismiss.r.y >= 0.0 && dismiss.r.right() <= w && dismiss.r.bottom() <= h,
+                "{edge:?}: dismiss {:?} outside {w}x{h}",
+                dismiss.r
+            );
+            let pic = {
+                let _scr = st.on_screen(ctx.monitor);
+                views::bar::shot_place(&st).expect("shot pill must have picture rect")
+            };
+            assert!(
+                dismiss.r.right() <= pic.x || pic.right() <= dismiss.r.x || dismiss.r.bottom() <= pic.y || pic.bottom() <= dismiss.r.y,
+                "{edge:?}: dismiss {:?} overlaps picture {pic:?}",
+                dismiss.r
+            );
+            let hit = |x: f32, y: f32| out.spots.iter().rposition(|s| s.r.contains(x, y)).map(|i| &out.spots[i]);
+            assert!(matches!(hit(dismiss.r.cx(), dismiss.r.cy()).map(|s| &s.act), Some(Act::ShotDismiss)));
+            let pic_spot = hit(pic.cx(), pic.cy()).expect("picture must remain clickable and draggable");
+            assert!(matches!(pic_spot.act, Act::Open(What::Shot)));
+            assert_eq!(pic_spot.take, st.shot.map(|s| s.id));
+        }
+    }
     Ok(())
 }
 

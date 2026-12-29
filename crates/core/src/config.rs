@@ -119,6 +119,7 @@ choice!(
         Cast,
         Accessibility,
         Clipboard,
+        Notes,
         Desktop,
         Lock,
         Sleep,
@@ -142,6 +143,7 @@ impl QuickTile {
         QuickTile::NightLight,
         QuickTile::Cast,
         QuickTile::Accessibility,
+        QuickTile::Notes,
     ];
     pub const EXTRA: &'static [QuickTile] = &[
         QuickTile::Clipboard,
@@ -159,6 +161,94 @@ impl QuickTile {
 }
 
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
+
+/// Windows items shown in the Start button right-click menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StartMenuItem {
+    Desktop,
+    Power,
+    Run,
+    Search,
+    Explorer,
+    Settings,
+    TaskManager,
+    TerminalAdmin,
+    Terminal,
+    ComputerManagement,
+    DiskManagement,
+    NetworkConnections,
+    DeviceManager,
+    System,
+    EventViewer,
+    PowerOptions,
+    InstalledApps,
+}
+
+impl StartMenuItem {
+    /// All 17 Windows items in canonical top/left/right order.
+    pub const ALL: [StartMenuItem; 17] = [
+        StartMenuItem::Desktop,
+        StartMenuItem::Power,
+        StartMenuItem::Run,
+        StartMenuItem::Search,
+        StartMenuItem::Explorer,
+        StartMenuItem::Settings,
+        StartMenuItem::TaskManager,
+        StartMenuItem::TerminalAdmin,
+        StartMenuItem::Terminal,
+        StartMenuItem::ComputerManagement,
+        StartMenuItem::DiskManagement,
+        StartMenuItem::NetworkConnections,
+        StartMenuItem::DeviceManager,
+        StartMenuItem::System,
+        StartMenuItem::EventViewer,
+        StartMenuItem::PowerOptions,
+        StartMenuItem::InstalledApps,
+    ];
+    pub const GROUPS: [&'static [StartMenuItem]; 3] = [
+        &[StartMenuItem::Desktop, StartMenuItem::Power],
+        &[
+            StartMenuItem::Run,
+            StartMenuItem::Search,
+            StartMenuItem::Explorer,
+            StartMenuItem::Settings,
+            StartMenuItem::TaskManager,
+        ],
+        &[
+            StartMenuItem::TerminalAdmin,
+            StartMenuItem::Terminal,
+            StartMenuItem::ComputerManagement,
+            StartMenuItem::DiskManagement,
+            StartMenuItem::NetworkConnections,
+            StartMenuItem::DeviceManager,
+            StartMenuItem::System,
+            StartMenuItem::EventViewer,
+            StartMenuItem::PowerOptions,
+            StartMenuItem::InstalledApps,
+        ],
+    ];
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Power => "power",
+            Self::Run => "run",
+            Self::Search => "search",
+            Self::Explorer => "explorer",
+            Self::Settings => "settings",
+            Self::TaskManager => "task-manager",
+            Self::TerminalAdmin => "terminal-admin",
+            Self::Terminal => "terminal",
+            Self::ComputerManagement => "computer-management",
+            Self::DiskManagement => "disk-management",
+            Self::NetworkConnections => "network-connections",
+            Self::DeviceManager => "device-manager",
+            Self::System => "system",
+            Self::EventViewer => "event-viewer",
+            Self::PowerOptions => "power-options",
+            Self::InstalledApps => "installed-apps",
+        }
+    }
+}
 
 impl Size {
     pub fn factor(self) -> f32 {
@@ -215,6 +305,7 @@ pub enum Island {
     Desktop,
     /// A pinned folder (Downloads by default): click shows its contents.
     Folder,
+    Notes,
 }
 
 impl Island {
@@ -234,6 +325,7 @@ impl Island {
         Island::ScreenTime,
         Island::Wallpaper,
         Island::Folder,
+        Island::Notes,
         Island::Desktop,
         Island::Tray,
     ];
@@ -308,6 +400,9 @@ pub struct Confirm {
     pub restore: bool,
     pub stash_clear: bool,
     pub notes_clear: bool,
+    pub delete_book: bool,
+    pub erase_note: bool,
+    pub empty_bin: bool,
 }
 impl Default for Confirm {
     fn default() -> Self {
@@ -325,6 +420,9 @@ impl Default for Confirm {
             restore: true,
             stash_clear: true,
             notes_clear: true,
+            delete_book: true,
+            erase_note: true,
+            empty_bin: true,
         }
     }
 }
@@ -595,6 +693,8 @@ pub struct Home {
     pub focus_minutes: i64,
     /// Minutes to postpone a ringing alarm when Snooze is clicked.
     pub alarm_snooze: i64,
+    pub note_size: u8,
+    pub note_book: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -616,6 +716,31 @@ pub struct SearchCfg {
     pub added: bool,
     /// Every app below the pins in Start; without it the search still finds them.
     pub all_apps: bool,
+    /// Stable keys of Windows items hidden from the Start right-click menu.
+    pub start_menu_hidden: Vec<String>,
+}
+
+impl SearchCfg {
+    pub fn shows_start_menu(&self, item: StartMenuItem) -> bool {
+        !self.start_menu_hidden.iter().any(|k| k == item.key())
+    }
+    pub fn set_start_menu(&mut self, item: StartMenuItem, on: bool) {
+        if on {
+            self.start_menu_hidden.retain(|k| k != item.key());
+        } else if self.shows_start_menu(item) {
+            self.start_menu_hidden.push(item.key().to_owned());
+        }
+    }
+    pub fn toggle_start_menu(&mut self, item: StartMenuItem) {
+        let on = !self.shows_start_menu(item);
+        self.set_start_menu(item, on);
+    }
+    pub fn has_hidden_start_menu(&self) -> bool {
+        StartMenuItem::ALL.iter().any(|&item| !self.shows_start_menu(item))
+    }
+    pub fn reset_start_menu(&mut self) {
+        self.start_menu_hidden.clear();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -729,7 +854,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Language, Sound, Discord, Status, Pill, Apps, Ai, Folder, Desktop],
+            order: vec![Disk, Memory, Cpu, Language, Sound, Discord, Status, Pill, Apps, Ai, Folder, Notes, Desktop],
             locked: false,
             centre: Centre::Row,
             all_screens: true,
@@ -771,7 +896,7 @@ impl Default for Bar {
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25, alarm_snooze: 5 }
+        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25, alarm_snooze: 5, note_size: 16, note_book: 0 }
     }
 }
 impl Default for WeatherCfg {
@@ -781,7 +906,7 @@ impl Default for WeatherCfg {
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { engine: Engine::Google, files: true, remember: true, recent: true, added: true, all_apps: true }
+        Self { engine: Engine::Google, files: true, remember: true, recent: true, added: true, all_apps: true, start_menu_hidden: vec![] }
     }
 }
 impl Default for Alerts {
@@ -997,6 +1122,15 @@ impl Config {
                 c.bar.press = Press::Still;
             }
         }
+        // Whoever chose the quick settings before there were notes gets that one too, once: the order that is saved from
+        // now on has the island of the notes in it.
+        if let Some(b) = t.get("bar").and_then(|v| v.as_table()) {
+            let had = |k: &str| b.get(k).and_then(|v| v.as_array());
+            let knows = had("order").is_some_and(|o| o.iter().any(|i| i.as_str() == Some("notes")));
+            if had("quick_tiles").is_some() && had("order").is_some() && !knows && !c.bar.has_quick_tile(QuickTile::Notes) {
+                c.bar.quick_tiles.push(QuickTile::Notes);
+            }
+        }
         // Files saved before `bar.per_screen` existed enabled per-monitor overrides whenever `[screens]` was non-empty.
         if !c.screens.is_empty() && t.get("bar").and_then(|v| v.as_table()).is_none_or(|b| !b.contains_key("per_screen")) {
             c.bar.per_screen = true;
@@ -1023,10 +1157,16 @@ impl Config {
             let sound = self.bar.order.iter().position(|i| *i == Island::Sound).unwrap();
             self.bar.order.insert(sound + 1, Island::Discord);
         }
+        if !self.bar.order.contains(&Island::Notes) {
+            let at = self.bar.order.iter().position(|i| *i == Island::Folder).map_or(self.bar.order.len(), |i| i + 1);
+            self.bar.order.insert(at, Island::Notes);
+        }
         let (order, mut seen) = (&self.bar.order, std::collections::HashSet::new());
         self.bar.hidden.retain(|i| !matches!(i, Island::Apps | Island::Tray) && order.contains(i) && seen.insert(*i));
         let mut seen_tiles = Vec::new();
         self.bar.quick_tiles.retain(|t| if seen_tiles.contains(t) { false } else { seen_tiles.push(*t); true });
+        let mut seen_hidden = std::collections::HashSet::new();
+        self.search.start_menu_hidden.retain(|k| !k.trim().is_empty() && seen_hidden.insert(k.clone()));
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         self.look.shadow_soft = if self.look.shadow_soft.is_finite() { self.look.shadow_soft.clamp(0.0, 1.0) } else { 0.5 };
         let within = |v: f32, (low, high): (f32, f32), rest: f32| if v.is_finite() { v.clamp(low, high) } else { rest };
@@ -1336,11 +1476,23 @@ mod tests {
     #[test]
     fn the_language_comes_by_itself_and_goes_for_good() {
         let mut c = Config::parse("[bar]\norder = [\"disk\", \"apps\", \"pill\", \"status\"]");
-        assert_eq!(c.bar.shown(), [Island::Disk, Island::Apps, Island::Pill, Island::Language, Island::Sound, Island::Discord, Island::Status]);
+        assert_eq!(c.bar.shown(), [Island::Disk, Island::Apps, Island::Pill, Island::Language, Island::Sound, Island::Discord, Island::Status, Island::Notes]);
         c.bar.show(Island::Language, false);
         c.bar.show(Island::Sound, false);
         let again = Config::parse(&toml::to_string_pretty(&c).unwrap());
-        assert_eq!(again.bar.shown(), [Island::Disk, Island::Apps, Island::Pill, Island::Discord, Island::Status]);
+        assert_eq!(again.bar.shown(), [Island::Disk, Island::Apps, Island::Pill, Island::Discord, Island::Status, Island::Notes]);
+    }
+    #[test]
+    fn notes_migrate_once_and_can_be_hidden() {
+        use Island::*;
+        let mut c = Config::parse(r#"[bar]
+order = ["apps", "folder", "sound", "discord", "disk", "pill", "status", "language"]"#);
+        c.repair();
+        assert_eq!(c.bar.order, [Apps, Folder, Notes, Sound, Discord, Disk, Pill, Status, Language]);
+        assert_eq!(c.bar.quick_tiles, QuickTile::DEFAULT);
+        c.bar.show(Notes, false);
+        c.bar.order.rotate_left(2);
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
     #[test]
     fn discord_migrates_beside_sound_once_and_respects_the_saved_order() {
@@ -1348,7 +1500,7 @@ mod tests {
         let mut c = Config::parse(r#"[bar]
 order = ["apps", "sound", "disk", "pill", "status", "language"]
 hidden = ["disk"]"#);
-        assert_eq!(c.bar.order, [Apps, Sound, Discord, Disk, Pill, Status, Language]);
+        assert_eq!(c.bar.order, [Apps, Sound, Discord, Disk, Pill, Status, Language, Notes]);
         assert_eq!(c.bar.hidden, [Disk]);
         c.bar.order.rotate_left(3);
         c.bar.show(Discord, false);
@@ -1364,7 +1516,7 @@ hidden = ["disk"]"#);
         assert_eq!(c.bar.shown(), [Island::Tray, Island::Apps]);
         // Not even by hand, and nothing that is gone is in the middle.
         let mut c = Config::parse("[bar]\norder = [\"pill\"]\nhidden = [\"pill\", \"pill\", \"apps\", \"status\", \"cpu\", \"language\", \"sound\", \"discord\"]");
-        assert_eq!((c.bar.shown(), c.bar.hidden.clone()), (vec![Island::Apps], vec![Island::Pill, Island::Status, Island::Language, Island::Sound, Island::Discord]));
+        assert_eq!((c.bar.shown(), c.bar.hidden.clone()), (vec![Island::Apps, Island::Notes], vec![Island::Pill, Island::Status, Island::Language, Island::Sound, Island::Discord]));
         for (centre, now) in [(Centre::Pill, Centre::Row), (Centre::Status, Centre::Row), (Centre::Apps, Centre::Apps)] {
             c.bar.centre = centre;
             assert_eq!(c.bar.centred(), now);
@@ -1634,6 +1786,18 @@ hidden = ["disk"]"#);
     }
 
     #[test]
+    fn the_tile_of_the_notes_comes_once() {
+        let mut c = Config::parse(r#"[bar]
+order = ["apps", "pill", "status"]
+quick_tiles = ["clipboard", "display"]"#);
+        assert_eq!(c.bar.quick_tiles, [QuickTile::Clipboard, QuickTile::Display, QuickTile::Notes]);
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        c.bar.toggle_quick_tile(QuickTile::Notes);
+        c.bar.show(Island::Notes, false);
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()).bar.quick_tiles, [QuickTile::Clipboard, QuickTile::Display]);
+    }
+
+    #[test]
     fn quick_tiles_defaults_persists_and_keeps_old_config_intact() {
         let old = Config::parse("[bar]\nedge = \"top\"\n");
         assert_eq!(old.bar.quick_tiles, QuickTile::DEFAULT);
@@ -1728,5 +1892,46 @@ hidden = ["disk"]"#);
         let round = Config::parse(&toml::to_string_pretty(&cfg).unwrap());
         assert!(round.bar.music_record);
         assert!(round.bar.music_glass);
+    }
+
+    #[test]
+    fn start_menu_hidden_defaults_round_trips_ignores_unknown_and_resets() {
+        // Old config without start_menu_hidden enables all 17 Windows items.
+        let old = Config::parse("[search]\nfiles = false\nrecent = true\n");
+        assert!(!old.search.files);
+        assert!(old.search.start_menu_hidden.is_empty());
+        assert!(!old.search.has_hidden_start_menu());
+        for item in StartMenuItem::ALL {
+            assert!(old.search.shows_start_menu(item), "{item:?}");
+        }
+
+        // Hiding items, saving, reading back, and backup/restore preserve choices.
+        let mut cfg = old;
+        cfg.search.set_start_menu(StartMenuItem::EventViewer, false);
+        cfg.search.toggle_start_menu(StartMenuItem::Run);
+        assert!(cfg.search.has_hidden_start_menu());
+        assert!(!cfg.search.shows_start_menu(StartMenuItem::EventViewer));
+        assert!(!cfg.search.shows_start_menu(StartMenuItem::Run));
+        assert!(cfg.search.shows_start_menu(StartMenuItem::Desktop));
+
+        let round = Config::parse(&toml::to_string_pretty(&cfg).unwrap());
+        assert_eq!(round.search.start_menu_hidden, cfg.search.start_menu_hidden);
+        let file = crate::backup::write(&cfg, &Default::default()).unwrap();
+        let (restored, _) = crate::backup::read(&file).unwrap();
+        assert_eq!(restored.search.start_menu_hidden, cfg.search.start_menu_hidden);
+
+        // Unknown names and duplicates in config.toml do not break loading.
+        let with_unknown = Config::parse(
+            "[search]\nfiles = false\nstart_menu_hidden = [\"run\", \"future-unknown-item\", \"run\", \"\"]\n",
+        );
+        assert!(!with_unknown.search.files);
+        assert!(!with_unknown.search.shows_start_menu(StartMenuItem::Run));
+        assert!(with_unknown.search.shows_start_menu(StartMenuItem::Desktop));
+        assert_eq!(with_unknown.search.start_menu_hidden, vec!["run", "future-unknown-item"]);
+
+        // Reset restores all 17 items.
+        cfg.search.reset_start_menu();
+        assert!(!cfg.search.has_hidden_start_menu());
+        assert!(StartMenuItem::ALL.iter().all(|&i| cfg.search.shows_start_menu(i)));
     }
 }

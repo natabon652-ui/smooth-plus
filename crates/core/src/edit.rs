@@ -1,4 +1,8 @@
-//! A single-line text field without the drawing. Positions count characters, not bytes.
+//! Text fields without the drawing. Positions count characters, not bytes.
+
+mod area;
+pub(crate) use area::clean;
+pub use area::{TextArea, VisualLines};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextBox {

@@ -9,6 +9,7 @@ use crate::win;
 use smooth_compose::parts::{Frame, Lens, RingWant, SpinWant};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::glass::Shade;
+use smooth_compose::thumbs::Way;
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
 use smooth_core::config::{Edge, FullscreenBar, Island};
 use smooth_core::{rect, Rect};
@@ -19,6 +20,9 @@ use smooth_platform::wins::Landing;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// What it shows, where it is, and the point it grows out of, in pixels.
+type Card = (What, Rect, Option<(f32, f32)>);
 use windows::core::*;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -101,6 +105,7 @@ pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
     let list = match w {
         // Where its button is.
         What::Start => [Apps, Apps, Apps],
+        What::Notes => [Notes, Pill, Apps],
         What::Home | What::Clips | What::Update | What::Code | What::Shot => [Pill, Status, Apps],
         What::Quick(_) | What::Weather | What::Downloads => [Status, Pill, Apps],
         // The apps that did not fit: those that did must stay to be seen.
@@ -535,7 +540,7 @@ impl Overlay {
     pub fn reset_pictures(&mut self, motion: Motion) {
         self.thumbs.clear();
         self.thumbs = Thumbs::new(self.show);
-        self.pictures(motion);
+        self.pictures(motion, self.picture_card());
     }
     pub fn forget_strip(&mut self) {
         self.strip = None;
@@ -801,6 +806,7 @@ impl Overlay {
             }
             self.leaving.push((s, None));
         }
+        let before = self.picture_card();
         let desk = mine(&shown.desk).filter(|_| !shown.desk_off);
         let slots = [
             (&mut self.desk, desk, (0.5, 0.5), &self.desks),
@@ -902,7 +908,7 @@ impl Overlay {
         self.frame()?;
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
-            self.pictures(motion);
+            self.pictures(motion, before);
         }
         self.position_settings(shown.desk_at)?;
         self.mask(st);
@@ -981,11 +987,13 @@ impl Overlay {
                     let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0), 0.0)?;
                     self.panels.Children()?.InsertAtTop(&s.glass.root)?;
                     s.glass.show()?;
+                    self.thumbs.still();
                     self.cargo = Some(s);
                 }
                 (Some(_), None) => {
                     let s = self.cargo.take().unwrap();
-                    s.glass.pop_out(motion.popover())?;
+                    let out = if st.cargo_instant.take() { Duration::ZERO } else { motion.popover() };
+                    s.glass.pop_out(out)?;
                     self.leaving.push((s, None));
                     self.thumbs.clear();
                 }
@@ -1040,16 +1048,48 @@ impl Overlay {
         Some(px(r, self.scale).offset(self.m.x as f32, self.m.y as f32))
     }
     /// Live pictures of windows belong to the compositor, not to our glass, so they are placed by hand.
-    fn pictures(&mut self, motion: Motion) {
+    /// They ride on the card they belong to: `before` is the one that was open until now.
+    fn pictures(&mut self, motion: Motion, before: Option<Card>) {
         let list = self.wanted_pictures();
-        if list.is_empty() {
+        let now = self.picture_card();
+        if self.sheet.is_some() && before.is_some() {
             self.thumbs.clear();
+        }
+        if self.sheet.is_none() && now.as_ref().map(|c| &c.0) != before.as_ref().map(|c| &c.0) {
+            self.thumbs_at = None;
+            match (&before, &now) {
+                // The card shrinks into what it came out of.
+                (Some((_, _, Some(to))), None) => return self.thumbs.leave(Some(*to), motion.feedback(), motion.popover()),
+                (Some(_), Some(_)) => self.thumbs.leave(None, None, motion.content_out()),
+                _ => self.thumbs.drop_shown(),
+            }
+            let k = self.scale;
+            let (way, on, time, delay) = match (&before, &now) {
+                (None, Some((_, _, Some((x, y))))) => (Way::Point(*x, *y), motion.feedback(), motion.popover(), Duration::ZERO),
+                (Some((_, a, _)), Some((_, b, _))) => (Way::Shift((a.x - b.x) * k, (a.y - b.y) * k), motion.panel(), motion.content_in(), motion.content_out()),
+                _ => (Way::Shift(0.0, 0.0), None, Duration::ZERO, Duration::ZERO),
+            };
+            let radius = self.picture_corner();
+            if list.is_empty() || self.thumbs.enter(&list, radius, way, on, time, delay) {
+                return;
+            }
+        }
+        if list.is_empty() {
+            self.thumbs.drop_shown();
             self.thumbs_at = None;
         } else {
             let at = Instant::now() + if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover() };
             // A stream of updates should not keep pushing the first frame back.
             self.thumbs_at = Some(self.thumbs_at.map_or(at, |pending| pending.min(at)));
         }
+    }
+    /// The card with pictures of windows that is open next to the bar.
+    fn picture_card(&self) -> Option<Card> {
+        self.pop.as_ref().filter(|s| s.hosts().is_none() && matches!(s.what, What::Windows(_))).map(|s| (s.what.clone(), s.rect, s.popup_origin))
+    }
+    fn picture_corner(&self) -> f32 {
+        let sh = self.gfx.shared.clone();
+        sh.with_corners(self.round, || sh.glass_corner(9.0 * self.scale))
     }
     fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
         let k = self.scale;
@@ -1503,11 +1543,11 @@ impl Overlay {
         if self.thumbs_at.is_some_and(|t| now >= t) {
             self.thumbs_at = None;
             let list = self.wanted_pictures();
-            let sh = self.gfx.shared.clone();
-            let r = sh.with_corners(self.round, || sh.glass_corner(9.0 * self.scale));
+            let r = self.picture_corner();
             self.thumbs.show(&list, r);
         }
         soon(self.thumbs_at);
+        soon(self.thumbs.tick(now));
         let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {
             if now >= *t {

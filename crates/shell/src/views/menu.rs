@@ -1,9 +1,11 @@
 //! Right-click menus.
 use crate::search;
+use crate::notes::{Action, Shelf};
 use crate::state::*;
 use crate::ui::*;
 use crate::views::start;
 use smooth_compose::painter::Shared;
+use smooth_core::config::{Edge, StartMenuItem};
 use smooth_core::i18n::tr;
 use smooth_core::rect;
 use smooth_core::removal::{self, Remove};
@@ -15,9 +17,16 @@ struct Item {
     label: String,
     act: Act,
     bad: bool,
+    arrow: bool,
 }
 const ROW: f32 = 34.0;
 const GAP: f32 = 9.0;
+const PAD: f32 = 7.0;
+/// Slightly denser rhythm for the Start right-click menu so all 19 rows fit on 800×600 screens.
+const SYS_ROW: f32 = 26.0;
+const SYS_GAP: f32 = 7.0;
+const SYS_PAD: f32 = 6.0;
+const SCROLL_GUTTER: f32 = 14.0;
 /// Marks a line that only says something.
 const QUESTION: char = ' ';
 /// And one below it that says what will happen.
@@ -59,9 +68,63 @@ pub fn session_when(st: &State, at: i64) -> String {
     };
     format!("{label}, {time}")
 }
+/// Localised label for a Windows item in the Start right-click menu and its settings switches.
+pub fn system_item_label(item: StartMenuItem, has_wt: bool) -> &'static str {
+    match item {
+        StartMenuItem::Desktop => tr("Desktop"),
+        StartMenuItem::Power => tr("Shut down or sign out"),
+        StartMenuItem::Run => tr("Run"),
+        StartMenuItem::Search => tr("Find"),
+        StartMenuItem::Explorer => tr("File Explorer"),
+        StartMenuItem::Settings => tr("Windows Settings"),
+        StartMenuItem::TaskManager => tr("Task Manager"),
+        StartMenuItem::TerminalAdmin => if has_wt { tr("Terminal (Admin)") } else { tr("Windows PowerShell (Admin)") },
+        StartMenuItem::Terminal => if has_wt { tr("Terminal") } else { tr("Windows PowerShell") },
+        StartMenuItem::ComputerManagement => tr("Computer Management"),
+        StartMenuItem::DiskManagement => tr("Disk Management"),
+        StartMenuItem::NetworkConnections => tr("Network Connections"),
+        StartMenuItem::DeviceManager => tr("Device Manager"),
+        StartMenuItem::System => tr("System"),
+        StartMenuItem::EventViewer => tr("Event Viewer"),
+        StartMenuItem::PowerOptions => tr("Power Options"),
+        StartMenuItem::InstalledApps => tr("Installed apps"),
+    }
+}
+
+fn system_item(st: &State, item: StartMenuItem) -> Item {
+    use smooth_platform::util::system_file;
+    let label = system_item_label(item, st.has_wt).into();
+    let (glyph, act, arrow) = match item {
+        StartMenuItem::Desktop => (g::SCREEN, Act::ShowDesktop, false),
+        StartMenuItem::Power => (g::POWER, Act::Open(What::Menu(Menu::Power)), true),
+        StartMenuItem::Run => (g::PLAY, Act::RunDialog, false),
+        StartMenuItem::Search => (g::SEARCH, Act::Open(What::Start), false),
+        StartMenuItem::Explorer => (g::FOLDER, Act::Url("explorer.exe".into()), false),
+        StartMenuItem::Settings => (g::SETTINGS, Act::Url("ms-settings:".into()), false),
+        StartMenuItem::TaskManager => (g::SPEED, Act::Url("taskmgr.exe".into()), false),
+        StartMenuItem::TerminalAdmin => {
+            let exe = if st.has_wt { "wt.exe" } else { "powershell.exe" };
+            (g::SHIELD, Act::Run(exe.into(), true), false)
+        }
+        StartMenuItem::Terminal => {
+            let exe = if st.has_wt { "wt.exe" } else { "powershell.exe" };
+            (g::CODE, Act::Run(exe.into(), false), false)
+        }
+        StartMenuItem::ComputerManagement => (g::SLIDERS, Act::Run(system_file("compmgmt.msc"), false), false),
+        StartMenuItem::DiskManagement => (g::DISK, Act::Run(system_file("diskmgmt.msc"), false), false),
+        StartMenuItem::NetworkConnections => (g::NETWORK, Act::Url("ms-settings:network".into()), false),
+        StartMenuItem::DeviceManager => (g::DEVICE, Act::Run(system_file("devmgmt.msc"), false), false),
+        StartMenuItem::System => (g::INFO, Act::Url("ms-settings:about".into()), false),
+        StartMenuItem::EventViewer => (g::TEXT, Act::Run(system_file("eventvwr.msc"), false), false),
+        StartMenuItem::PowerOptions => (g::BOLT, Act::Url("ms-settings:powersleep".into()), false),
+        StartMenuItem::InstalledApps => (g::APPS, Act::Url("ms-settings:appsfeatures".into()), false),
+    };
+    Item { glyph, label, act, bad: false, arrow }
+}
+
 fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
-    let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false });
-    let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true });
+    let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false, arrow: false });
+    let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true, arrow: false });
     // In every menu that opens on the bar itself.
     let settings = || i(g::SETTINGS, tr("Settings of Smooth Plus"), Act::Open(What::Settings(Page::General)));
     let refresh = || i(g::DOWNLOAD, tr("Refresh the bar"), Act::Reload);
@@ -120,21 +183,26 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             }
             v
         }
+        Menu::StartFolder(name) => vec![
+            i(g::FOLDER, tr("Open"), Act::Folder(Some(name.clone()))),
+            i(g::EDIT, tr("Rename"), Act::RenameFolder(name.clone())),
+            i(g::SIGN_OUT, tr("Ungroup folder"), Act::UngroupFolder(name.clone())),
+        ],
         Menu::Folders(id) => {
             let all = start::pinned(st);
             let inside = start::folder_of(&all, id);
-            let mut v = vec![Some(Item { glyph: QUESTION, label: tr("Which folder?").into(), act: Act::None, bad: false }), None];
+            let mut v = vec![Some(Item { glyph: QUESTION, label: tr("Which folder?").into(), act: Act::None, bad: false, arrow: false }), None];
             v.extend(start::folders(&all).into_iter().filter(|f| Some(*f) != inside).map(|f| i(g::FOLDER, f, Act::ToFolder(id.clone(), f.into()))));
             v
         }
         Menu::Uninstall(id) => {
             // The question comes first, right under the pointer, so a second click hits nothing.
-            let first = Item { glyph: QUESTION, label: question(st, id), act: Act::None, bad: false };
+            let first = Item { glyph: QUESTION, label: question(st, id), act: Act::None, bad: false, arrow: false };
             vec![Some(first), None, bad(g::DELETE, tr("Uninstall"), Act::Uninstall(id.clone())), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::Explorer | Menu::Quit | Menu::Unsaved => {
             // Here too the pointer is on the question first.
-            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false });
+            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false });
             if matches!(m, Menu::Unsaved) {
                 return vec![
                     says(QUESTION, tr("Save the changes?")),
@@ -152,19 +220,19 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             vec![says(QUESTION, ask), says(NOTE, note), None, yes, i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::Theme(name) => {
-            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false });
+            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false });
             let gone = name.clone();
             let delete = Act::Set(Rc::new(move |c| c.drop_theme(&gone)));
             vec![says(QUESTION, theme_question(name)), says(NOTE, tr("It cannot be brought back").into()), None, bad(g::DELETE, tr("Delete"), delete), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::Set(name) => {
-            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false });
+            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false });
             let gone = name.clone();
             let delete = Act::Set(Rc::new(move |c| c.drop_set(&gone)));
             vec![says(QUESTION, set_question(name)), says(NOTE, tr("The set cannot be brought back").into()), None, bad(g::DELETE, tr("Delete"), delete), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::RestoreSession => {
-            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false });
+            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false });
             let note = st.history.previous.as_ref().map_or_else(String::new, |p| {
                 let count = smooth_core::i18n::plural(p.windows.len() as u64, "window", "windows", ["окно", "окна", "окон"]);
                 format!("{} · {count}", session_when(st, p.at))
@@ -179,7 +247,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             ]
         }
         Menu::Session(s) => {
-            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false });
+            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false });
             let (note, yes) = match *s {
                 Session::Lock => (tr("You will need to sign in again"), i(g::LOCK, tr("Lock"), Act::Session(Session::Lock))),
                 Session::Sleep => (tr("Your open apps will stay as they are"), i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep))),
@@ -190,7 +258,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             vec![says(QUESTION, session_question(*s)), says(NOTE, note), None, yes, i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::StashClear => {
-            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false });
+            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false });
             vec![
                 says(QUESTION, tr("Clear clipboard?")),
                 says(NOTE, tr("Pinned items will stay")),
@@ -199,8 +267,67 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 i(g::CLOSE, tr("Cancel"), Act::None),
             ]
         }
+        Menu::NotesBar => vec![i(g::ADD, tr("New note"), Act::Memo(Action::New)), None, settings(), refresh()],
+        Menu::Book(id) => vec![
+            i(g::EDIT, tr("Rename"), Act::Memo(Action::Name(Some(*id)))),
+            bad(g::DELETE, tr("Delete"), st.memo_question(Menu::RemoveBook(*id))),
+        ],
+        Menu::Books(first) | Menu::DefaultBook(first) => {
+            let choose = matches!(m, Menu::DefaultBook(_));
+            let page = |at| Act::Open(What::Menu(if choose { Menu::DefaultBook(at) } else { Menu::Books(at) }));
+            let mut rows = vec![];
+            let count = |s| format!("{}   {}", crate::views::notes::label(st, s), crate::views::notes::count(st, s));
+            if !choose {
+                rows.push(i(g::NOTE, &count(Shelf::All), Act::Memo(Action::Browse(Shelf::All))));
+            }
+            if *first > 0 {
+                rows.push(i(g::BACK, tr("Previous"), page(first.saturating_sub(4))));
+            }
+            for b in st.notebook.books.iter().skip(*first).take(4) {
+                rows.push(if choose {
+                    i(g::FOLDER, &b.name, Act::Memo(Action::DefaultBook(b.id)))
+                } else {
+                    i(g::FOLDER, &count(Shelf::Book(b.id)), Act::Memo(Action::Browse(Shelf::Book(b.id))))
+                });
+            }
+            if *first + 4 < st.notebook.books.len() {
+                rows.push(i(g::MORE, tr("Next"), page(first + 4)));
+            }
+            if !choose {
+                if crate::views::notes::count(st, Shelf::Bin) > 0 {
+                    rows.push(i(g::DELETE, &count(Shelf::Bin), Act::Memo(Action::Browse(Shelf::Bin))));
+                }
+                rows.push(i(g::ADD, tr("New notebook"), Act::Memo(Action::Name(None))));
+            }
+            rows
+        }
+        Menu::RemoveBook(_) | Menu::EraseNote(_) | Menu::EmptyBin => {
+            let (why, label, action) = match *m {
+                Menu::RemoveBook(id) => (tr("Its notes will move to the bin"), tr("Delete"), Action::DeleteBook(id)),
+                Menu::EraseNote(id) => (tr("This cannot be undone"), tr("Delete permanently"), Action::Erase(id)),
+                _ => (tr("This cannot be undone"), tr("Empty bin"), Action::Empty),
+            };
+            vec![i(QUESTION, &super::title(st, &What::Menu(m.clone())), Act::None),
+                i(NOTE, why, Act::None), None, bad(g::DELETE, label, Act::Memo(action)), i(g::CLOSE, tr("Cancel"), Act::None)]
+        }
+        Menu::Remind(id) => {
+            let at = |t| Act::Memo(Action::Remind(*id, Some(t)));
+            let today = st.today();
+            let mut rows = vec![i(g::BELL, tr("In an hour"), at(st.now + 3600))];
+            if today.at(19 * 60) > st.now {
+                rows.push(i(g::BELL, tr("Tonight at 19:00"), at(today.at(19 * 60))));
+            }
+            rows.push(i(g::BELL, tr("Tomorrow at 9:00"), at(today.add(1).at(540))));
+            rows.push(i(g::EDIT, tr("Custom time…"), Act::Memo(Action::Custom)));
+            if let Some(t) = st.memo(*id).and_then(|n| n.remind) {
+                rows.push(None);
+                rows.push(i(NOTE, &crate::views::notes::stamp(st, t), Act::None));
+                rows.push(i(g::CLOSE, tr("Remove reminder"), Act::Memo(Action::Remind(*id, None))));
+            }
+            rows
+        }
         Menu::NotesClear => {
-            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false });
+            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false });
             vec![
                 says(QUESTION, tr("Clear notifications?")),
                 says(NOTE, tr("They also disappear from Windows notifications")),
@@ -238,6 +365,34 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 settings(),
                 refresh(),
             ]);
+            v
+        }
+        Menu::System => {
+            let bottom = st.edge_on(monitor) == Edge::Bottom;
+            let groups = if bottom {
+                [StartMenuItem::GROUPS[2], StartMenuItem::GROUPS[1], StartMenuItem::GROUPS[0]]
+            } else {
+                StartMenuItem::GROUPS
+            };
+            let mut v = vec![];
+            for group in groups {
+                let visible: Vec<Item> = if bottom {
+                    group.iter().rev().copied().filter(|&x| st.cfg.search.shows_start_menu(x)).map(|x| system_item(st, x)).collect()
+                } else {
+                    group.iter().copied().filter(|&x| st.cfg.search.shows_start_menu(x)).map(|x| system_item(st, x)).collect()
+                };
+                if !visible.is_empty() {
+                    if !v.is_empty() {
+                        v.push(None);
+                    }
+                    v.extend(visible.into_iter().map(Some));
+                }
+            }
+            if !v.is_empty() {
+                v.push(None);
+            }
+            v.push(settings());
+            v.push(refresh());
             v
         }
         Menu::Power => vec![
@@ -301,23 +456,55 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
     }
 }
 
-pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
-    let v = items(st, ctx.monitor, m);
-    let w = v.iter().flatten().map(|i| sh.measure(&i.label, 13.0, if i.glyph == QUESTION { 600 } else { 400 }, None).0 - if matches!(i.glyph, QUESTION | NOTE) { 28.0 } else { 0.0 });
-    let w = w.fold(120.0, f32::max).min(320.0);
-    (w.ceil() + 68.0, v.iter().map(|i| if i.is_some() { ROW } else { GAP }).sum::<f32>() + 14.0)
+fn metrics(m: &Menu) -> (f32, f32, f32) {
+    match m {
+        Menu::System => (SYS_ROW, SYS_GAP, SYS_PAD),
+        _ => (ROW, GAP, PAD),
+    }
 }
 
-pub fn draw(ui: &mut Ui, m: &Menu) {
+fn content_height(v: &[Option<Item>], row: f32, gap: f32) -> f32 {
+    v.iter().map(|i| if i.is_some() { row } else { gap }).sum::<f32>()
+}
+
+fn max_height(st: &State, ctx: Ctx) -> f32 {
+    let edge = st.edge_on(ctx.monitor);
+    let reserve = if edge.vertical() {
+        2.0 * crate::layout::MARGIN
+    } else {
+        crate::layout::strip(ctx) + 7.0 + crate::layout::MARGIN
+    };
+    (ctx.h - reserve).max(120.0)
+}
+
+pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
+    let v = items(st, ctx.monitor, m);
+    let (row, gap, pad) = metrics(m);
+    let w = v.iter().flatten().map(|i| {
+        sh.measure(&i.label, 13.0, if i.glyph == QUESTION { 600 } else { 400 }, None).0
+            - if matches!(i.glyph, QUESTION | NOTE) { 28.0 } else { 0.0 }
+            + if i.arrow { 18.0 } else { 0.0 }
+    });
+    let w = w.fold(120.0, f32::max).min(320.0);
+    let total = content_height(&v, row, gap);
+    let natural_h = total + pad * 2.0;
+    let limit = max_height(st, ctx);
+    if natural_h > limit {
+        (w.ceil() + 68.0 + SCROLL_GUTTER, limit)
+    } else {
+        (w.ceil() + 68.0, natural_h)
+    }
+}
+
+fn paint_rows(ui: &mut Ui, mut a: smooth_core::Rect, v: Vec<Option<Item>>, row: f32, gap: f32) {
     let c = ui.c;
-    let mut a = ui.p.area().inset(7.0, 7.0);
-    for i in items(ui.st, ui.ctx.monitor, m) {
+    for i in v {
         let Some(i) = i else {
-            let r = a.cut_top(GAP);
+            let r = a.cut_top(gap);
             ui.p.fill(rect(r.x + 8.0, r.cy() - 0.5, r.w - 16.0, 1.0), 0.0, c.line);
             continue;
         };
-        let r = a.cut_top(ROW);
+        let r = a.cut_top(row);
         if i.glyph == QUESTION {
             ui.text(&i.label, r.inset(11.0, 0.0), 13.0, 600, c.text);
             continue;
@@ -326,13 +513,39 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
             ui.text(&i.label, r.inset(11.0, 0.0), 12.0, 400, c.dim);
             continue;
         }
-        ui.spot(r, &i.label, 11.0, i.act);
+        let s = ui.spot(r, &i.label, 11.0, i.act);
+        if let Act::Memo(Action::Browse(Shelf::Book(id))) = s.act {
+            s.alt = Act::Open(What::Menu(Menu::Book(id)));
+        }
         let mut q = r.inset(11.0, 0.0);
         let col = if i.bad { c.bad } else { c.text };
         ui.p.icon(i.glyph, q.cut_left(16.0), 14.0, if i.bad { c.bad } else { c.dim });
         q.cut_left(12.0);
+        if i.arrow {
+            ui.p.icon(g::RIGHT, q.cut_right(14.0), 11.0, c.dim);
+            q.cut_right(4.0);
+        }
         ui.text(&i.label, q, 13.0, 400, col);
     }
+}
+
+pub fn draw(ui: &mut Ui, m: &Menu) {
+    let (row, gap, pad) = metrics(m);
+    let v = items(ui.st, ui.ctx.monitor, m);
+    let total = content_height(&v, row, gap);
+    let mut a = ui.p.area().inset(PAD, pad);
+    if total > a.h + 0.5 {
+        a.cut_right(SCROLL_GUTTER);
+        ui.out.body = Some((a, total));
+        return;
+    }
+    paint_rows(ui, a, v, row, gap);
+}
+
+pub fn body(ui: &mut Ui, m: &Menu) {
+    let (row, gap, _) = metrics(m);
+    let v = items(ui.st, ui.ctx.monitor, m);
+    paint_rows(ui, ui.p.area(), v, row, gap);
 }
 
 #[cfg(test)]
@@ -372,7 +585,7 @@ mod tests {
     fn bar_menus_pair_settings_and_refresh_once() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
         let st = State::new(Default::default(), look);
-        for menu in [Menu::Bar, Menu::App("Notes".into()), Menu::Power, Menu::Tray(None, "icon".into()), Menu::Tray(Some(42), "icon".into())] {
+        for menu in [Menu::Bar, Menu::System, Menu::App("Notes".into()), Menu::Power, Menu::Tray(None, "icon".into()), Menu::Tray(Some(42), "icon".into())] {
             let rows = items(&st, 0, &menu);
             let mut general = rows.iter().enumerate().filter_map(|(n, item)| {
                 matches!(&item.as_ref()?.act, Act::Open(What::Settings(Page::General))).then_some(n)
@@ -439,5 +652,215 @@ mod tests {
 
         st.cfg.confirm.notes_clear = false;
         assert!(matches!(st.notes_clear_act(), Act::NotesClear));
+    }
+
+    fn test_gfx() -> (windows::System::DispatcherQueueController, std::rc::Rc<smooth_compose::Gfx>) {
+        use windows::Win32::System::WinRT::*;
+        unsafe {
+            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+            let q = CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+            .unwrap();
+            (q, smooth_compose::Gfx::new().unwrap())
+        }
+    }
+
+    #[test]
+    fn start_button_right_click_opens_system_menu_on_every_edge() {
+        let (_q, gfx) = test_gfx();
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        for edge in Edge::ALL {
+            let mut st = State::new(Default::default(), look);
+            st.cfg.bar.edge = *edge;
+            let ctx = Ctx { apps: 4, monitor: 0, w: 1280.0, h: 720.0, zoom: 1.0 };
+            let (w, h) = crate::views::bar::size(&st, &gfx.shared, ctx, smooth_core::config::Island::Apps);
+            let mut spots = vec![];
+            let _ = gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                crate::views::bar::draw(&mut ui, smooth_core::config::Island::Apps);
+                spots = ui.out.spots;
+            });
+            let start = spots.iter().find(|s| matches!(s.act, Act::Toggle(What::Start))).expect("Start spot");
+            assert!(matches!(start.alt, Act::Open(What::Menu(Menu::System))), "{edge:?}");
+        }
+    }
+
+    #[test]
+    fn system_menu_order_commands_wt_and_translations() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.has_wt = true;
+
+        // Top, Left and Right keep the exact canonical order; Bottom reverses the 17 Windows items while keeping Smooth Plus footer last.
+        let top_ru = [
+            "Рабочий стол",
+            "Завершение работы или выход из системы",
+            "Выполнить",
+            "Найти",
+            "Проводник",
+            "Параметры",
+            "Диспетчер задач",
+            "Терминал (Администратор)",
+            "Терминал",
+            "Управление компьютером",
+            "Управление дисками",
+            "Сетевые подключения",
+            "Диспетчер устройств",
+            "Система",
+            "Просмотр событий",
+            "Управление электропитанием",
+            "Установленные приложения",
+        ];
+        for (item, expected_ru) in StartMenuItem::ALL.iter().zip(top_ru) {
+            let en = system_item_label(*item, true);
+            assert!(smooth_core::i18n::known(en), "missing translation for {en}");
+            assert_eq!(smooth_core::i18n::ru(en), Some(expected_ru), "{item:?}");
+        }
+        for edge in [Edge::Top, Edge::Left, Edge::Right] {
+            st.cfg.bar.edge = edge;
+            let rows = items(&st, 0, &Menu::System);
+            let labels: Vec<&str> = rows.iter().flatten().map(|it| it.label.as_str()).collect();
+            assert_eq!(labels.len(), 19, "{edge:?}");
+            let expected: Vec<&str> = StartMenuItem::ALL.iter().map(|&x| system_item_label(x, true)).collect();
+            assert_eq!(&labels[..17], expected.as_slice(), "{edge:?}");
+            assert_eq!(labels[17], tr("Settings of Smooth Plus"));
+            assert_eq!(labels[18], tr("Refresh the bar"));
+        }
+        st.cfg.bar.edge = Edge::Bottom;
+        let bottom_rows = items(&st, 0, &Menu::System);
+        let bottom_labels: Vec<&str> = bottom_rows.iter().flatten().map(|it| it.label.as_str()).collect();
+        let mut expected_bottom: Vec<&str> = StartMenuItem::ALL.iter().map(|&x| system_item_label(x, true)).collect();
+        expected_bottom.reverse();
+        assert_eq!(&bottom_labels[..17], expected_bottom.as_slice());
+        assert_eq!(bottom_labels[16], tr("Desktop"));
+        assert_eq!(bottom_labels[17], tr("Settings of Smooth Plus"));
+        assert_eq!(bottom_labels[18], tr("Refresh the bar"));
+
+        // Verify commands with Windows Terminal installed.
+        st.cfg.bar.edge = Edge::Top;
+        let wt_rows: Vec<Item> = items(&st, 0, &Menu::System).into_iter().flatten().collect();
+        assert!(matches!(wt_rows[0].act, Act::ShowDesktop));
+        assert!(matches!(wt_rows[1].act, Act::Open(What::Menu(Menu::Power))) && wt_rows[1].arrow);
+        assert!(matches!(wt_rows[2].act, Act::RunDialog));
+        assert!(matches!(wt_rows[3].act, Act::Open(What::Start)));
+        assert!(matches!(&wt_rows[4].act, Act::Url(u) if u == "explorer.exe"));
+        assert!(matches!(&wt_rows[5].act, Act::Url(u) if u == "ms-settings:"));
+        assert!(matches!(&wt_rows[6].act, Act::Url(u) if u == "taskmgr.exe"));
+        assert!(matches!(&wt_rows[7].act, Act::Run(exe, true) if exe == "wt.exe"));
+        assert!(matches!(&wt_rows[8].act, Act::Run(exe, false) if exe == "wt.exe"));
+        for (idx, msc) in [(9, "compmgmt.msc"), (10, "diskmgmt.msc"), (12, "devmgmt.msc"), (14, "eventvwr.msc")] {
+            match &wt_rows[idx].act {
+                Act::Run(path, false) => {
+                    assert!(std::path::Path::new(path).is_absolute(), "{msc}: {path}");
+                    assert!(path.to_ascii_lowercase().ends_with(msc), "{msc}: {path}");
+                }
+                _ => panic!("expected absolute .msc path for {msc}"),
+            }
+        }
+        assert!(matches!(&wt_rows[11].act, Act::Url(u) if u == "ms-settings:network"));
+        assert!(matches!(&wt_rows[13].act, Act::Url(u) if u == "ms-settings:about"));
+        assert!(matches!(&wt_rows[15].act, Act::Url(u) if u == "ms-settings:powersleep"));
+        assert!(matches!(&wt_rows[16].act, Act::Url(u) if u == "ms-settings:appsfeatures"));
+
+        // Verify fallback to Windows PowerShell when wt.exe is absent.
+        st.has_wt = false;
+        let ps_rows: Vec<Item> = items(&st, 0, &Menu::System).into_iter().flatten().collect();
+        assert_eq!(ps_rows[7].label, tr("Windows PowerShell (Admin)"));
+        assert_eq!(ps_rows[8].label, tr("Windows PowerShell"));
+        assert_eq!(smooth_core::i18n::ru("Windows PowerShell (Admin)"), Some("Windows PowerShell (Администратор)"));
+        assert_eq!(smooth_core::i18n::ru("Windows PowerShell"), Some("Windows PowerShell"));
+        assert!(matches!(&ps_rows[7].act, Act::Run(exe, true) if exe == "powershell.exe"));
+        assert!(matches!(&ps_rows[8].act, Act::Run(exe, false) if exe == "powershell.exe"));
+    }
+
+    #[test]
+    fn system_menu_never_has_double_or_edge_separators_for_any_hidden_groups() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        for edge in [Edge::Top, Edge::Bottom] {
+            for mask in 0u8..8 {
+                let mut st = State::new(Default::default(), look);
+                st.cfg.bar.edge = edge;
+                for (g_idx, group) in StartMenuItem::GROUPS.iter().enumerate() {
+                    if (mask >> g_idx) & 1 == 1 {
+                        for &item in *group {
+                            st.cfg.search.set_start_menu(item, false);
+                        }
+                    }
+                }
+                let rows = items(&st, 0, &Menu::System);
+                assert!(!rows.is_empty());
+                assert!(rows.first().unwrap().is_some(), "leading separator for {edge:?} mask={mask:#b}");
+                assert!(rows.last().unwrap().is_some(), "trailing separator for {edge:?} mask={mask:#b}");
+                assert!(!rows.windows(2).any(|w| w[0].is_none() && w[1].is_none()), "double separator for {edge:?} mask={mask:#b}");
+                let n = rows.len();
+                assert!(matches!(rows[n - 2].as_ref().map(|i| &i.act), Some(Act::Open(What::Settings(Page::General)))));
+                assert!(matches!(rows[n - 1].as_ref().map(|i| &i.act), Some(Act::Reload)));
+                if mask == 0b111 {
+                    assert_eq!(rows.len(), 2, "all Windows items hidden leaves only Settings and Refresh");
+                } else {
+                    assert!(rows[n - 3].is_none(), "footer separator present when Windows items exist");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn start_folder_menu_offers_open_rename_and_ungroup_with_translations() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let st = State::new(Default::default(), look);
+        let rows: Vec<Item> = items(&st, 0, &Menu::StartFolder("Work".into())).into_iter().flatten().collect();
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(&rows[0].act, Act::Folder(Some(n)) if n == "Work"));
+        assert!(matches!(&rows[1].act, Act::RenameFolder(n) if n == "Work"));
+        assert!(matches!(&rows[2].act, Act::UngroupFolder(n) if n == "Work"));
+        for key in ["Folder", "Open", "Rename", "Ungroup folder", "Folder name", "This name is taken", "Name cannot contain |"] {
+            assert!(smooth_core::i18n::known(key), "missing translation for {key}");
+            let ru = smooth_core::i18n::ru(key).unwrap();
+            assert!(!ru.to_lowercase().contains("пилюл") && !ru.to_lowercase().contains("копилк"), "forbidden word in {ru}");
+        }
+    }
+
+    #[test]
+    fn system_menu_fits_on_800x600_on_every_edge_and_scales_with_scroll() {
+        let (_q, gfx) = test_gfx();
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        for edge in Edge::ALL {
+            for (w, h, zoom) in [(800.0, 600.0, 1.0), (533.3, 400.0, 1.0), (800.0, 600.0, 1.5)] {
+                let mut st = State::new(Default::default(), look);
+                st.cfg.bar.edge = *edge;
+                st.has_wt = true;
+                let mut ctx = Ctx { apps: 4, monitor: 0, w, h, zoom };
+                let islands = crate::layout::islands(&st, &gfx.shared, &mut ctx, None);
+                let apps_rect = islands.iter().find(|(i, _)| *i == smooth_core::config::Island::Apps).unwrap().1;
+                let start_btn = rect(apps_rect.x + 5.0, apps_rect.y + 4.0, 36.0 * zoom, 32.0 * zoom);
+                let sz = size(&st, &gfx.shared, ctx, &Menu::System);
+                let placed = crate::layout::by_button(&st, ctx, start_btn, sz, 7.0);
+                assert!(
+                    placed.x >= crate::layout::MARGIN - 0.5
+                        && placed.y >= crate::layout::MARGIN - 0.5
+                        && placed.right() <= w - crate::layout::MARGIN + 0.5
+                        && placed.bottom() <= h - crate::layout::MARGIN + 0.5,
+                    "{edge:?} {w}x{h} z={zoom}: {placed:?}"
+                );
+                // When the screen is too short for all 19 rows, draw() delegates to scrollable body so nothing clips.
+                let mut body = None;
+                let mut chrome_spots = 0;
+                let _ = gfx.offscreen(placed.w.ceil() as u32, placed.h.ceil() as u32, 1.0, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    draw(&mut ui, &Menu::System);
+                    body = ui.out.body;
+                    chrome_spots = ui.out.spots.len();
+                });
+                if h <= 400.0 || (!edge.vertical() && zoom > 1.2) {
+                    let (area, total) = body.expect("scrollable body on short screen");
+                    assert!(total > area.h);
+                } else {
+                    assert!(body.is_none() && chrome_spots == 19, "{edge:?} {w}x{h}: body={body:?} spots={chrome_spots}");
+                }
+            }
+        }
     }
 }

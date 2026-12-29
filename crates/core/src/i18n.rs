@@ -27,6 +27,9 @@ pub fn tr(en: &'static str) -> &'static str {
 pub fn known(en: &str) -> bool {
     table().contains_key(en)
 }
+pub fn ru(en: &str) -> Option<&'static str> {
+    table().get(en).copied()
+}
 
 /// `n` of something, with Russian plural forms: `plural(5, "file", "files", ["файл", "файла", "файлов"])`.
 pub fn plural(n: u64, one: &str, many: &str, ru: [&str; 3]) -> String {

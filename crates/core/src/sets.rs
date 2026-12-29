@@ -142,6 +142,9 @@ impl Hotkey {
 
     /// Smooth Plus's own shortcuts from `keys.rs`.
     pub fn conflicts_builtin(self) -> bool {
+        if self.win && self.alt && !self.ctrl && !self.shift && self.vk == 0x4E {
+            return true; // Win+Alt+N
+        }
         if self.win && !self.alt {
             if self.ctrl && !self.shift && self.vk == 0x56 {
                 return true; // Win+Ctrl+V

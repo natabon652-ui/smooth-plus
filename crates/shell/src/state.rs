@@ -28,6 +28,7 @@ pub enum What {
     Home,
     Start,
     Code,
+    Notes,
     /// What was copied, to choose from.
     Clips,
     /// The screenshot that was just taken.
@@ -65,8 +66,18 @@ pub enum Quick {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
+    NotesBar,
+    Books(usize),
+    Book(u64),
+    RemoveBook(u64),
+    EraseNote(u64),
+    EmptyBin,
+    Remind(u64),
+    DefaultBook(usize),
     App(String),
     StartApp(String),
+    /// Actions on a folder in Start's pinned grid.
+    StartFolder(String),
     /// The folders of Start this app can go to.
     Folders(String),
     /// Asks first: many uninstallers do not.
@@ -91,6 +102,8 @@ pub enum Menu {
     NotesClear,
     File(String),
     Bar,
+    /// Windows system menu on right-clicking the Start button.
+    System,
     Power,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
@@ -237,7 +250,13 @@ pub struct Ringing {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
+    NoteSearch,
+    BookName,
+    RemindTime,
+    Note,
     Search,
+    /// Inline rename field for a folder in Start.
+    FolderName,
     Reply,
     Todo,
     Agenda,
@@ -298,6 +317,7 @@ pub type Change = Rc<dyn Fn(&mut Config)>;
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
+    Memo(crate::notes::Action),
     None,
     MinimizeSettings,
     SettingsNav(usize),
@@ -322,6 +342,10 @@ pub enum Act {
     /// Put an app into the folder of Start with this name, or take it out of the one it is in.
     ToFolder(String, String),
     FromFolder(String),
+    /// Begin inline renaming of a folder in Start.
+    RenameFolder(String),
+    /// Dissolve a folder in Start, placing its apps in order where the folder was.
+    UngroupFolder(String),
     Uninstall(String),
     HideApp(String),
     ChooseIcon(String),
@@ -366,6 +390,8 @@ pub enum Act {
     StashPin(u64),
     StashDelete(u64),
     StashClear,
+    /// Hide the screenshot from the pill without deleting it from clipboard history.
+    ShotDismiss,
     Sort(Sort),
     /// Draw on a picture.
     Edit(String),
@@ -405,6 +431,10 @@ pub enum Act {
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
+    /// Run an executable or `.msc` file directly, optionally elevated via UAC (`runas`).
+    Run(String, bool),
+    /// Open the standard Windows "Run" dialog.
+    RunDialog,
     Reveal(String),
     Copy(String),
     Town(Town),
@@ -598,6 +628,7 @@ impl Toast {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum To {
+    Memo(u64),
     /// Whoever sent it.
     Sender,
     /// A thread of T3 Code.
@@ -714,8 +745,8 @@ pub struct State {
     pub gentle: bool,
     /// A palette change during this restyle, shared by every screen.
     pub changing_theme: bool,
-    /// Since when a slider is held.
-    pub finger: Option<Instant>,
+    /// A slider is held.
+    pub finger: Option<Finger>,
     /// Taken from the wallpaper.
     pub accent: Color,
     /// The pill lies on an open panel on the screen that is being drawn. See `on_panel`.
@@ -800,6 +831,7 @@ pub struct State {
     pub events: Vec<Event>,
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
+    pub notebook: smooth_core::notes::Notes,
     pub stash: Stash,
     pub screen: ScreenTime,
     /// Windows remembered from the current and previous Windows logon sessions.
@@ -839,6 +871,8 @@ pub struct State {
     pub day: Date,
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
+    pub area: crate::area::Area,
+    pub pad: crate::notes::Pad,
     pub field: Option<Field>,
     pub results: Vec<Hit>,
     /// What the list of copied things shows, and which part of them.
@@ -853,6 +887,18 @@ pub struct State {
     pub lifted: Option<String>,
     /// Live preview order of Start pins while dragging an app or folder; committed on drop, discarded on Escape.
     pub pin_preview: Option<Vec<String>>,
+    /// Last resolved drop target while dragging a Start pin, used for boundary hysteresis and quick drops.
+    pub pin_drop: Option<crate::views::start::PinDrop>,
+    /// Target app id whose folder backdrop preview is currently shown while holding another app over its centre.
+    pub folder_preview: Option<String>,
+    /// Folder currently being renamed inline in Start (its current key).
+    pub renaming_folder: Option<String>,
+    /// Validation hint shown while inline folder renaming stays open.
+    pub folder_error: Option<crate::views::start::RenameError>,
+    /// One-shot handoff so a dropped app icon flies smoothly into its folder slot.
+    pub pin_land: Cell<Option<crate::views::start::PinLand>>,
+    /// Dismiss the floating lifted card immediately when the flying icon takes over.
+    pub cargo_instant: Cell<bool>,
     /// Where on the page of Start the next body opens from, and whether that goes deeper or back.
     pub opens: std::cell::Cell<Option<((f32, f32), bool)>>,
     /// Where the folder or the letters that are open now came from.
@@ -868,6 +914,8 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    /// Whether Windows Terminal (`wt.exe`) is available in `%LOCALAPPDATA%\Microsoft\WindowsApps`.
+    pub has_wt: bool,
     pub helper: crate::helper::Status,
     pub rights: os::helper::Rights,
     pub elevated: bool,
@@ -875,6 +923,28 @@ pub struct State {
     pub trial: bool,
     /// True only on a genuine first launch (no `config.toml` existed on startup).
     pub first_launch: bool,
+}
+
+/// Where a slider was pressed, and until when it may still run there. As soon as the pointer moves on, the slider is
+/// under it: a spring that every step starts anew would only trail behind.
+#[derive(Clone, Copy, Debug)]
+pub struct Finger {
+    x: f32,
+    until: Instant,
+}
+impl Finger {
+    const SLACK: f32 = 3.0;
+    pub fn down(x: f32, now: Instant) -> Self {
+        Finger { x, until: now + Duration::from_millis(260) }
+    }
+    pub fn moved(&mut self, x: f32, now: Instant) {
+        if (x - self.x).abs() > Self::SLACK {
+            self.until = self.until.min(now);
+        }
+    }
+    pub fn runs(&self, now: Instant) -> bool {
+        now < self.until
+    }
 }
 
 impl State {
@@ -964,6 +1034,9 @@ impl State {
             events: vec![],
             own: vec![],
             todos: vec![],
+            notebook: Default::default(),
+            area: Default::default(),
+            pad: Default::default(),
             stash: Default::default(),
             screen: Default::default(),
             history: Default::default(),
@@ -1004,6 +1077,12 @@ impl State {
             folder: None,
             lifted: None,
             pin_preview: None,
+            pin_drop: None,
+            folder_preview: None,
+            renaming_folder: None,
+            folder_error: None,
+            pin_land: Cell::new(None),
+            cargo_instant: Cell::new(false),
             opens: Default::default(),
             nest: (0.0, 0.0),
             letters: false,
@@ -1015,6 +1094,7 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            has_wt: false,
             helper: crate::helper::Status::Off,
             rights: os::helper::Rights::Plain,
             elevated: false,
@@ -1096,6 +1176,9 @@ impl State {
         *k != *c || typed(Field::Name, &c.general.name) || typed(Field::Font, &c.look.font) || typed(Field::Github, &c.feeds.github)
     }
     pub fn draft(&self, f: Field) -> &str {
+        if f == Field::Note {
+            return self.area.edit.text();
+        }
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
     }
     /// Which of the listed clips to begin with: the one copied last. Those kept for good stand above
@@ -1796,5 +1879,35 @@ mod tests {
         assert_eq!(st.pill(), Pill::Alarm);
         st.ringing = None;
         assert_eq!(st.pill(), Pill::Reply);
+    }
+
+    #[test]
+    fn finger_lets_a_click_glide_and_stops_the_spring_once_dragged() {
+        let t0 = Instant::now();
+        let mut f = Finger::down(100.0, t0);
+        assert!(f.runs(t0));
+        assert!(f.runs(t0 + Duration::from_millis(259)));
+        assert!(!f.runs(t0 + Duration::from_millis(260)));
+
+        // Small hand tremor up to 3 units does not cancel the click glide.
+        let t1 = t0 + Duration::from_millis(20);
+        f.moved(102.5, t1);
+        assert!(f.runs(t1));
+        f.moved(97.0, t1);
+        assert!(f.runs(t1));
+        f.moved(103.0, t1);
+        assert!(f.runs(t1));
+
+        // Moving past 3 units switches to direct tracking immediately and stays off.
+        let t2 = t0 + Duration::from_millis(40);
+        f.moved(103.1, t2);
+        assert!(!f.runs(t2));
+        f.moved(100.0, t2 + Duration::from_millis(10));
+        assert!(!f.runs(t2 + Duration::from_millis(10)));
+
+        // The same in the negative direction.
+        let mut g = Finger::down(50.0, t0);
+        g.moved(46.9, t1);
+        assert!(!g.runs(t1));
     }
 }

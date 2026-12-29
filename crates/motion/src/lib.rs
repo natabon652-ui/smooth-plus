@@ -170,6 +170,10 @@ impl Motion {
     pub fn follow(&self) -> Option<Spring> {
         self.spring(22.0, 0.82)
     }
+    /// Tiles in Start stepping aside for the one being carried, and closing up after one that has gone.
+    pub fn aside(&self) -> Option<Spring> {
+        self.spring(9.2, 0.95)
+    }
     /// One transition for the glass, foreground, controls and selection.
     pub fn theme(&self) -> Duration {
         self.content_in() + self.content_out()

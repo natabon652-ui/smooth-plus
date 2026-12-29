@@ -51,6 +51,25 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let grown = grown.map(|(i, s)| (i, (s.0 / z, s.1 / z)));
     all_large(z, on_bar(ctx, |ctx| lay(st, sh, ctx, grown, true).0))
 }
+/// The islands that are switched on but find no room on one of the screens with a bar.
+pub fn left_out(st: &State, sh: &Shared) -> Vec<Island> {
+    let mut out: Vec<Island> = vec![];
+    for (n, m) in st.monitors.iter().enumerate() {
+        if n > 0 && !st.cfg.bar.all_screens {
+            break;
+        }
+        let k = m.scale * st.cfg.general.size.factor();
+        let ctx = Ctx { apps: 0, monitor: m.id, w: m.w as f32 / k, h: m.h as f32 / k, zoom: st.scale_on(m.id) };
+        out.extend(missing(st, sh, ctx).into_iter().filter(|i| !out.contains(i)).collect::<Vec<_>>());
+    }
+    out
+}
+fn missing(st: &State, sh: &Shared, mut ctx: Ctx) -> Vec<Island> {
+    let there = islands(st, sh, &mut ctx, None);
+    // These come and go by themselves.
+    let quiet = |i: Island| matches!(i, Island::Tray | Island::Language | Island::Discord);
+    st.cfg.bar.order.iter().copied().filter(|i| !quiet(*i) && st.cfg.bar.shows(*i) && !there.iter().any(|p| p.0 == *i)).collect()
+}
 /// How much of a panel that has an island in it is the island's.
 pub fn head(ctx: Ctx, i: Island) -> f32 {
     top(i) * ctx.zoom
@@ -165,7 +184,10 @@ fn lay(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32)
         }
         // Too tight: apps matter more than the widgets, and those furthest from the pill go first.
         let far = |i: &Item<Island>| order.iter().position(|o| *o == i.kind).unwrap_or(mid).abs_diff(mid);
-        let Some(out) = items.iter().filter(|i| !i.kind.fixed()).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
+        // The shortcut can open Notes on a screen too small for its resting island.
+        // Leave the host in the row until grow() has made space for the page.
+        let notes = matches!(grown, Some((Island::Notes, _)));
+        let Some(out) = items.iter().filter(|i| !i.kind.fixed() && !(notes && i.kind == Island::Notes)).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
         items.retain(|i| i.kind != out);
     }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
@@ -1033,6 +1055,63 @@ mod tests {
             let expected_thickness = (bar::H * scale).round();
             let actual_thickness = if edge.vertical() { apps.w } else { apps.h };
             assert!((actual_thickness - expected_thickness).abs() <= 1.0, "{edge:?} {scale}: {actual_thickness} vs {expected_thickness}");
+        }
+    }
+
+    #[test]
+    fn left_out_lists_only_enabled_islands_that_do_not_fit_on_every_edge() {
+        let sh = shared();
+        let mk = |w, h| smooth_platform::util::Monitor {
+            id: 1,
+            name: r"\\.\DISPLAY1".into(),
+            key: "DISPLAY#TEST#1".into(),
+            label: "Test".into(),
+            x: 0,
+            y: 0,
+            w,
+            h,
+            scale: 1.0,
+            primary: true,
+        };
+        let quiet = |i: Island| matches!(i, Island::Tray | Island::Language | Island::Discord);
+
+        // Wide screen: every enabled island fits, so nothing is left out on any edge.
+        let (_, mut wide) = screen(2560.0, 2560.0);
+        wide.monitors = vec![mk(2560, 2560)];
+        wide.cfg.bar.order = Island::ALL.to_vec();
+        wide.tasks = (0..6).map(|i| smooth_core::tasks::Task { id: i.to_string(), pinned: true, windows: vec![] }).collect();
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            wide.cfg.bar.edge = edge;
+            assert!(left_out(&wide, &sh).is_empty(), "{edge:?}: {:?}", left_out(&wide, &sh));
+        }
+
+        // Narrow screen on all four edges: left_out matches exactly the enabled non-quiet islands absent from layout::islands,
+        // and disabled islands never appear in it.
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            let (w, h) = if edge.vertical() { (1280, 640) } else { (900, 720) };
+            let (_, mut st) = screen(w as f32, h as f32);
+            st.monitors = vec![mk(w, h)];
+            st.cfg.bar.edge = edge;
+            st.cfg.bar.order = Island::ALL.to_vec();
+            st.cfg.bar.show(Island::Wallpaper, false);
+            st.cfg.bar.show(Island::Github, false);
+            st.tasks = (0..8).map(|i| smooth_core::tasks::Task { id: i.to_string(), pinned: true, windows: vec![] }).collect();
+
+            let mut ctx = Ctx { apps: 0, monitor: 1, w: w as f32, h: h as f32, zoom: 1.0 };
+            let shown = islands(&st, &sh, &mut ctx, None);
+            let expected: Vec<Island> = st
+                .cfg
+                .bar
+                .order
+                .iter()
+                .copied()
+                .filter(|i| !quiet(*i) && st.cfg.bar.shows(*i) && !shown.iter().any(|(k, _)| k == i))
+                .collect();
+            let got = left_out(&st, &sh);
+            assert!(!got.is_empty(), "{edge:?}: expected some islands not to fit on {w}x{h}");
+            assert_eq!(got, expected, "{edge:?}");
+            assert!(!got.contains(&Island::Wallpaper) && !got.contains(&Island::Github), "{edge:?}: hidden island in {got:?}");
+            assert!(!got.iter().any(|i| quiet(*i)), "{edge:?}: quiet island in {got:?}");
         }
     }
 }

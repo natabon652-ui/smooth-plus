@@ -88,7 +88,7 @@ impl Place {
     // and for the separate Paste button in the preview.
     fn hover_radius(self, act: &Act, glow: Option<f32>) -> Option<f32> {
         match (self, act) {
-            (Place::Body(_), Act::Paste(_) | Act::PasteEmoji(_)) => None,
+            (Place::Body(_), Act::Paste(_) | Act::PasteEmoji(_) | Act::Memo(crate::notes::Action::Row(_))) => None,
             _ => glow,
         }
     }
@@ -153,14 +153,16 @@ struct Body {
     gone: Vec<(ContainerVisual, Visual, Instant)>,
 }
 
-/// An island in the settings. The holder glides along the strip, what is in it rises, gives way and grows;
-/// the picture of a held one lies over the other and fades in.
+/// An island in the settings or a Start tile. The holder glides along the grid, what is in it rises,
+/// gives way and grows; for a Start app tile `back` and `icon` animate on springs when forming a folder.
 struct Chip {
     sprite: Sprite,
     holder: ContainerVisual,
     inner: ContainerVisual,
     plain: Layer,
     lit: Layer,
+    back: Option<Layer>,
+    icon: Option<Layer>,
     soft: bool,
 }
 
@@ -190,6 +192,7 @@ impl Body {
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
+        if *w == What::Notes { cx.st.pad.scroll.set(self.scroll); }
         let last = ((self.total / TILE).ceil() as i32 - 1).max(0);
         let from = (((self.scroll - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
         let to = (((self.scroll + self.area.h + TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
@@ -240,7 +243,7 @@ impl Body {
                 let f = self.ring.as_ref().unwrap();
                 let radius = cx.gfx.shared.corner(r.w, r.h, q) * k;
                 let r = px(r, k);
-                if matches!(w, What::Clips) {
+                if matches!(w, What::Clips | What::Notes) {
                     // Match the wheel spring so the plate and the scrolling list move together.
                     let spring = cx.motion.follow().filter(|_| f.at().is_some_and(|old| nearby_clip(old, r)))
                         .map(|s| Spring::new(s.omega, 1.0));
@@ -281,6 +284,7 @@ impl Body {
         let k = cx.scale;
         let kids = self.scroller.Children()?;
         let first = self.chips.is_empty();
+        let land = cx.st.pin_land.take();
         let mut old = std::mem::take(&mut self.chips);
         for s in &self.out.sprites {
             if !matches!(&s.draw, Drawn::Chip(..) | Drawn::PinTile { .. } | Drawn::FolderTile { .. }) {
@@ -298,59 +302,245 @@ impl Body {
                     inner.Children()?.InsertAtTop(&plain.visual)?;
                     inner.Children()?.InsertAtTop(&lit.visual)?;
                     holder.Children()?.InsertAtTop(&inner)?;
-                    kids.InsertAtTop(&holder)?;
-                    Chip { sprite: s.clone(), holder, inner, plain, lit, soft: false }
+                    match &self.caret {
+                        Some(ct) => kids.InsertBelow(&holder, &ct.visual)?,
+                        None => kids.InsertAtTop(&holder)?,
+                    }
+                    Chip { sprite: s.clone(), holder, inner, plain, lit, back: None, icon: None, soft: false }
                 }
             };
             let prev_px = px(c.sprite.r, k);
+            let size_changed = (c.sprite.r.w, c.sprite.r.h) != (s.r.w, s.r.h);
             let is_chip = matches!(&s.draw, Drawn::Chip(..));
-            let stale = c.plain.stale() || (is_chip && c.lit.stale());
-            if fresh || self.pal != cx.pal() || c.sprite.draw != s.draw || (c.sprite.r.w, c.sprite.r.h) != (s.r.w, s.r.h) || stale {
-                let pal = cx.pal();
-                match &s.draw {
-                    Drawn::Chip(glyph, name, _) => {
-                        for (l, held) in [(&c.plain, false), (&c.lit, true)] {
-                            l.paint(s.r.w, s.r.h, k, |p| {
-                                let a = p.area();
-                                draw_sprite(p, &pal, &Drawn::Chip(*glyph, name.clone(), held), a)
+            let pal = cx.pal();
+            match &s.draw {
+                Drawn::PinTile { icon, name, lifted, preview_folder } => {
+                    let q = rect(0.0, 0.0, s.r.w, s.r.h).inset(4.0, 3.0);
+                    let back_r = rect(q.cx() - 24.0, q.y + 8.0, 48.0, 48.0);
+                    let pic_r = rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0);
+                    if c.back.is_none() {
+                        let back = cx.gfx.layer()?;
+                        back.visual.SetOpacity(0.0)?;
+                        c.inner.Children()?.InsertAtBottom(&back.visual)?;
+                        c.back = Some(back);
+                    }
+                    if c.icon.is_none() {
+                        let ico = cx.gfx.layer()?;
+                        c.inner.Children()?.InsertAtTop(&ico.visual)?;
+                        c.icon = Some(ico);
+                    }
+                    let same_pin = matches!(
+                        (&c.sprite.draw, icon),
+                        (Drawn::PinTile { icon: a, name: na, lifted: la, .. }, b)
+                            if na == name && la == lifted && match (a, b) {
+                                (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    );
+                    let stale = c.plain.stale()
+                        || c.back.as_ref().is_some_and(Layer::stale)
+                        || c.icon.as_ref().is_some_and(Layer::stale);
+                    if fresh || self.pal != pal || !same_pin || size_changed || stale {
+                        c.plain.paint(s.r.w, s.r.h, k, |p| {
+                            if *lifted {
+                                p.fill(pic_r, 11.0, pal.track);
+                            } else {
+                                p.text(
+                                    name,
+                                    rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0),
+                                    Ui::style(12.0, 400, pal.text, smooth_compose::Align::Center),
+                                );
+                            }
+                        })?;
+                        if let Some(back) = &c.back {
+                            back.paint(back_r.w, back_r.h, k, |p| p.fill(p.area(), 12.0, pal.track))?;
+                            back.visual.SetOffset(Vector3 { X: (back_r.x * k).round(), Y: (back_r.y * k).round(), Z: 0.0 })?;
+                            back.visual.SetCenterPoint(Vector3 { X: (back_r.w * k / 2.0).round(), Y: (back_r.h * k / 2.0).round(), Z: 0.0 })?;
+                        }
+                        if let Some(ico) = &c.icon {
+                            ico.paint(pic_r.w, pic_r.h, k, |p| {
+                                if !*lifted {
+                                    let a = p.area();
+                                    match icon {
+                                        Some(b) => p.image_fit(b, a, 1.0),
+                                        None => crate::ui::letter(p, &pal, name, a),
+                                    }
+                                }
                             })?;
+                            ico.visual.SetCenterPoint(Vector3 { X: (pic_r.w * k / 2.0).round(), Y: (pic_r.h * k / 2.0).round(), Z: 0.0 })?;
+                        }
+                        c.inner.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                        c.inner.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
+                    }
+                    let was_preview = !fresh && matches!(&c.sprite.draw, Drawn::PinTile { preview_folder: true, lifted: false, .. });
+                    let now_preview = *preview_folder && !*lifted;
+                    if fresh || was_preview != now_preview || size_changed {
+                        let spring = if fresh {
+                            None
+                        } else if now_preview {
+                            cx.motion.follow()
+                        } else {
+                            cx.motion.retreat()
+                        };
+                        let ftime = if fresh {
+                            Duration::ZERO
+                        } else if now_preview {
+                            cx.motion.content_in()
+                        } else {
+                            cx.motion.content_out()
+                        };
+                        if let Some(back) = &c.back {
+                            let bs = if now_preview { 1.0 } else { 0.45 };
+                            let bo = if now_preview { 1.0 } else { 0.0 };
+                            scale(&back.visual, fresh.then_some(bs), bs, spring, Duration::ZERO)?;
+                            fade(&back.visual, fresh.then_some(bo), bo, ftime, Duration::ZERO)?;
+                        }
+                        if let Some(ico) = &c.icon {
+                            let (ix, iy, is) = if now_preview {
+                                ((pic_r.x - 9.5) * k, (pic_r.y - 9.5) * k, 17.0 / 40.0)
+                            } else {
+                                (pic_r.x * k, pic_r.y * k, 1.0)
+                            };
+                            glide(&ico.visual, ix, iy, spring)?;
+                            scale(&ico.visual, fresh.then_some(is), is, spring, Duration::ZERO)?;
                         }
                     }
-                    _ => {
-                        c.plain.paint(s.r.w, s.r.h, k, |p| {
-                            let a = p.area();
-                            draw_sprite(p, &pal, &s.draw, a)
-                        })?;
+                    if (!c.soft || prev_px.y != r.y) && self.limit() > 0.0 {
+                        soft_edges(cx.gfx, &c.plain, &self.scroller.cast()?, r.y, self.area.h * k, self.total * k, 26.0 * k)?;
+                        if let Some(back) = &c.back {
+                            soft_edges(cx.gfx, back, &self.scroller.cast()?, r.y + back_r.y * k, self.area.h * k, self.total * k, 26.0 * k)?;
+                        }
+                        if let Some(ico) = &c.icon {
+                            soft_edges(cx.gfx, ico, &self.scroller.cast()?, r.y + pic_r.y * k, self.area.h * k, self.total * k, 26.0 * k)?;
+                        }
+                        c.soft = true;
                     }
                 }
-                c.inner.SetSize(Vector2 { X: r.w, Y: r.h })?;
-                c.inner.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
-                if is_chip && !fresh && prev_px.w != r.w {
-                    // Another island has come or gone: each takes its new width without a jump.
-                    go(&c.inner, h!("Scale.X"), Some(prev_px.w / r.w), 1.0, cx.motion.follow(), Duration::ZERO)?;
+                _ => {
+                    let stale = c.plain.stale() || (is_chip && c.lit.stale());
+                    if fresh || self.pal != pal || c.sprite.draw != s.draw || size_changed || stale {
+                        match &s.draw {
+                            Drawn::Chip(glyph, name, _) => {
+                                for (l, held) in [(&c.plain, false), (&c.lit, true)] {
+                                    l.paint(s.r.w, s.r.h, k, |p| {
+                                        let a = p.area();
+                                        draw_sprite(p, &pal, &Drawn::Chip(*glyph, name.clone(), held), a)
+                                    })?;
+                                }
+                            }
+                            _ => {
+                                c.plain.paint(s.r.w, s.r.h, k, |p| {
+                                    let a = p.area();
+                                    draw_sprite(p, &pal, &s.draw, a)
+                                })?;
+                            }
+                        }
+                        c.inner.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                        c.inner.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
+                        if is_chip && !fresh && prev_px.w != r.w {
+                            // Another island has come or gone: each takes its new width without a jump.
+                            go(&c.inner, h!("Scale.X"), Some(prev_px.w / r.w), 1.0, cx.motion.follow(), Duration::ZERO)?;
+                        }
+                    }
+                    if (!c.soft || prev_px.y != r.y) && self.limit() > 0.0 {
+                        // At the edges of the page they fade like all the rest.
+                        soft_edges(cx.gfx, &c.plain, &self.scroller.cast()?, r.y, self.area.h * k, self.total * k, 26.0 * k)?;
+                        if is_chip {
+                            soft_edges(cx.gfx, &c.lit, &self.scroller.cast()?, r.y, self.area.h * k, self.total * k, 26.0 * k)?;
+                        }
+                        c.soft = true;
+                    }
                 }
             }
-            if (!c.soft || prev_px.y != r.y) && self.limit() > 0.0 {
-                // At the edges of the page they fade like all the rest.
-                soft_edges(cx.gfx, &c.plain, &self.scroller.cast()?, r.y, self.area.h * k, self.total * k, 26.0 * k)?;
-                if is_chip {
-                    soft_edges(cx.gfx, &c.lit, &self.scroller.cast()?, r.y, self.area.h * k, self.total * k, 26.0 * k)?;
+            let landing = match &s.draw {
+                Drawn::FolderTile { name, .. } => land.as_ref().filter(|l| l.folder == *name),
+                _ => None,
+            };
+            let mut seamless_folder = false;
+            if let Some(l) = landing {
+                if let Some(from_app) = &l.from_app {
+                    if let Some(old_tile) = old.remove(&format!("start-pin:{from_app}")) {
+                        seamless_folder = matches!(&old_tile.sprite.draw, Drawn::PinTile { preview_folder: true, .. });
+                        let _ = kids.Remove(&old_tile.holder);
+                    }
                 }
-                c.soft = true;
+                if !cx.motion.reduced {
+                    cx.st.cargo_instant.set(true);
+                    let fly = cx.gfx.layer()?;
+                    let key = cx.st.cfg.bar.icons.get(&l.app).map_or(l.app.as_str(), |s| s.as_str());
+                    let bmp = cx.st.start_icon(key);
+                    let app_name = cx.st.app_name(&l.app);
+                    fly.paint(40.0, 40.0, k, |p| {
+                        let a = p.area();
+                        match &bmp {
+                            Some(b) => p.image_fit(b, a, 1.0),
+                            None => crate::ui::letter(p, &pal, &app_name, a),
+                        }
+                    })?;
+                    fly.visual.SetCenterPoint(Vector3 { X: (20.0 * k).round(), Y: (20.0 * k).round(), Z: 0.0 })?;
+                    match &self.caret {
+                        Some(ct) => kids.InsertBelow(&fly.visual, &ct.visual)?,
+                        None => kids.InsertAtTop(&fly.visual)?,
+                    }
+                    let q = s.r.inset(4.0, 3.0);
+                    let back = rect(q.cx() - 24.0, q.y + 8.0, 48.0, 48.0);
+                    let (end_x, end_y, end_scale) = if l.slot < 4 {
+                        let mr = rect(
+                            back.x + 6.0 + (l.slot % 2) as f32 * 19.0,
+                            back.y + 6.0 + (l.slot / 2) as f32 * 19.0,
+                            17.0,
+                            17.0,
+                        );
+                        ((mr.cx() - 20.0) * k, (mr.cy() - 20.0) * k, 17.0 / 40.0)
+                    } else {
+                        ((back.cx() - 20.0) * k, (back.cy() - 20.0) * k, 0.25)
+                    };
+                    let (start_x, start_y) = ((l.from.0 - 20.0) * k, (l.from.1 - 20.0) * k);
+                    let sp = cx.motion.follow();
+                    go(&fly.visual, h!("Offset.X"), Some(start_x), end_x, sp, Duration::ZERO)?;
+                    go(&fly.visual, h!("Offset.Y"), Some(start_y), end_y, sp, Duration::ZERO)?;
+                    scale(&fly.visual, Some(1.0), end_scale, sp, Duration::ZERO)?;
+                    if l.slot >= 4 {
+                        fade(&fly.visual, Some(1.0), 0.0, cx.motion.popover(), Duration::ZERO)?;
+                    }
+                    let dur = sp.map_or(Duration::ZERO, |sp| Duration::from_secs_f32(sp.settle(0.01).min(0.45)));
+                    self.gone.push((self.scroller.clone(), fly.visual.cast()?, Instant::now() + dur));
+                }
             }
             if self.held.as_deref() != Some(&s.key) {
-                glide(&c.holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
+                let on = if is_chip { cx.motion.follow() } else { cx.motion.aside() };
+                glide(&c.holder, r.x, r.y, on.filter(|_| !fresh))?;
             }
             if fresh && !first {
-                fade(&c.holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                scale(&c.inner, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                if seamless_folder {
+                    fade(&c.holder, Some(1.0), 1.0, Duration::ZERO, Duration::ZERO)?;
+                    scale(&c.inner, Some(1.0), 1.0, None, Duration::ZERO)?;
+                } else if landing.is_some_and(|l| l.from_app.is_some()) {
+                    fade(&c.holder, Some(1.0), 1.0, Duration::ZERO, Duration::ZERO)?;
+                    scale(&c.inner, Some(0.86), 1.0, cx.motion.follow(), Duration::ZERO)?;
+                } else {
+                    fade(&c.holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                    scale(&c.inner, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                }
             }
             c.sprite = s.clone();
             self.chips.insert(s.key.clone(), c);
         }
         self.pal = cx.pal();
         let out = cx.motion.popover();
+        // One tile taken off Start shrinks into its own place while the others close up.
+        let alone = old.len() == 1;
         for c in old.into_values() {
+            let unpinned = matches!(&c.sprite.draw, Drawn::PinTile { lifted: false, .. } | Drawn::FolderTile { lifted: false, .. });
+            if alone && unpinned && !cx.motion.reduced {
+                let (wait, time) = (cx.motion.content_in(), cx.motion.content_in());
+                c.inner.SetCenterPoint(Vector3 { X: c.sprite.r.w * k / 2.0, Y: 35.0 * k, Z: 0.0 })?;
+                scale(&c.inner, None, 0.1, cx.motion.swell(), Duration::ZERO)?;
+                fade(&c.holder, None, 0.0, time, wait)?;
+                self.gone.push((self.scroller.clone(), c.holder.cast()?, Instant::now() + wait + time));
+                continue;
+            }
             zoom(&c.inner, None, 0.4, out)?;
             fade(&c.holder, None, 0.0, out, Duration::ZERO)?;
             self.gone.push((self.scroller.clone(), c.holder.cast()?, Instant::now() + out));
@@ -377,7 +567,7 @@ impl Body {
         for c in old.chips.values_mut() {
             old.scroller.Children()?.Remove(&c.holder)?;
             self.scroller.Children()?.InsertAtTop(&c.holder)?;
-            for l in [&c.plain, &c.lit] {
+            for l in [&c.plain, &c.lit].into_iter().chain(c.back.iter()).chain(c.icon.iter()) {
                 l.visual.SetBrush(l.brush())?;
             }
             c.soft = false;
@@ -889,7 +1079,7 @@ impl Page {
                         // What lay there goes at the same pace.
                         fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                     }
-                    if let Some(y) = cx.st.jump.take() {
+                    if let Some(y) = if *w == What::Notes { Some(cx.st.pad.scroll.get()) } else { cx.st.jump.take() } {
                         b.scroll = y.min(b.limit()).max(0.0);
                         glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
                     }
@@ -903,6 +1093,9 @@ impl Page {
                     self.body = Some(b);
                 }
                 let b = self.body.as_mut().unwrap();
+                if *w == What::Notes && b.scroll != cx.st.pad.scroll.get() {
+                    b.go(cx, w, cx.st.pad.scroll.get(), cx.motion.follow())?;
+                }
                 b.paint(cx, w, true)?;
                 self.gone.append(&mut b.gone);
             }

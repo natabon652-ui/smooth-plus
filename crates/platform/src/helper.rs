@@ -26,7 +26,7 @@ pub use worker::{connect, disconnect, serve};
 pub(crate) use worker::{forward, front, route, sync, switch_end};
 
 // Bump only for a change to the worker or the wire format.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const PREFIX: &str = "SmoothPlusHelper-";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -381,7 +381,7 @@ mod tests {
         let exe = r"C:\Program Files\Smooth Plus\Smooth Plus Helper.exe";
         let panel = r"D:\A & B\Панель.exe";
         let x = xml("S-1-5-21", Path::new(exe), panel);
-        assert!(x.contains("--helper 1 &quot;D:\\A &amp; B\\Панель.exe&quot;"));
+        assert!(x.contains(&format!("--helper {VERSION} &quot;D:\\A &amp; B\\Панель.exe&quot;")));
         assert!(!x.contains("<Triggers"));
         for setting in ["InteractiveToken", "HighestAvailable", "Parallel", "<ExecutionTimeLimit>PT0S", "<Priority>4",
             "<DisallowStartIfOnBatteries>false", "<StopIfGoingOnBatteries>false", "<StopOnIdleEnd>false", "<AllowStartOnDemand>true"] {
@@ -399,7 +399,7 @@ mod tests {
         t.highest = false;
         assert!(!matches(&t));
         t.highest = true;
-        t.arguments = args(panel).replace("--helper 1", "--helper 0");
+        t.arguments = args(panel).replace(&format!("--helper {VERSION}"), "--helper 0");
         assert!(!matches(&t));
     }
 }

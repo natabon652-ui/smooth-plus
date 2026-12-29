@@ -149,7 +149,7 @@ impl App {
                 if matches!(self.panel(), Some(What::Windows(_))) {
                     self.track_peek();
                 }
-                self.point_clip();
+                if moved || self.panel() != Some(&What::Notes) { self.point_clip(); }
                 // Repainting under a stationary cursor must not undo typing or arrow keys.
                 if moved && self.panel() == Some(&What::Start) && self.shown.menu.is_none() {
                     if let Some((_, slot, Some(place))) = self.hover {
@@ -233,9 +233,15 @@ impl App {
                     }
                     (s @ (Slot::Pop | Slot::Sheet), Some(id)) if far > TAKE_DRAG && self.panel() == Some(&What::Start) => {
                         let (s, place) = (*s, *place);
+                        if self.st.renaming_folder.is_some() {
+                            self.commit_or_cancel_folder_rename();
+                        }
                         self.hide_tip();
                         self.feel(n, s, place, None);
                         self.point(n, None);
+                        self.st.pin_drop = None;
+                        self.st.folder_preview = None;
+                        self.st.pin_preview = None;
                         self.st.lifted = Some(id.clone());
                         self.grab = Grab::Pin(id, h, s);
                         let (w, t) = crate::views::start::LIFTED;
@@ -261,8 +267,12 @@ impl App {
             }
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
+                if let Some(f) = &mut self.st.finger {
+                    f.moved(x, Instant::now());
+                }
                 self.slide(&s, r, thick, x);
             }
+            Grab::Text(Field::Note, slot) => self.note_pointer(n, *slot, x, y, false),
             Grab::Text(f, slot) => {
                 let (f, slot) = (*f, *slot);
                 self.place_caret(n, slot, f, x, true);
@@ -541,6 +551,17 @@ impl App {
                 self.set_field(None);
             }
         }
+        if self.panel() == Some(&What::Start) && self.st.renaming_folder.is_some() {
+            let spot_act = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, _)| s.act.clone());
+            if !matches!(spot_act, Some(Act::Field(Field::FolderName))) {
+                if !self.finish_folder_rename() {
+                    return;
+                }
+                if button == Button::Left && !matches!(spot_act, Some(Act::Field(Field::Search))) {
+                    return;
+                }
+            }
+        }
         if button == Button::Left {
             let mut held = false;
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
@@ -599,7 +620,7 @@ impl App {
         self.grab = match (&spot.act, button) {
             (Act::Slide(s), Button::Left) => {
                 let thick = spot.r.h > 26.0;
-                self.st.finger = Some(Instant::now());
+                self.st.finger = Some(crate::state::Finger::down(x, Instant::now()));
                 self.slide(s, r, thick, x);
                 Grab::Slide(s.clone(), r, thick)
             }
@@ -609,7 +630,11 @@ impl App {
                     self.desk_left = true;
                     self.take_keyboard(self.screens[n].m.id);
                 }
-                self.place_caret(n, slot, *f, x, win::held(VK_SHIFT));
+                if *f == Field::Note {
+                    self.note_pointer(n, slot, x, y, true);
+                } else {
+                    self.place_caret(n, slot, *f, x, win::held(VK_SHIFT));
+                }
                 Grab::Text(*f, slot)
             }
             _ => {
@@ -716,6 +741,7 @@ impl App {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
+            Grab::Text(Field::Note, _) => self.st.area.drag = None,
             Grab::Window => self.drop_window(),
             Grab::Pin(id, _, slot) => self.drop_pin(n, id, slot, Some((x, y))),
             _ => {}
@@ -761,8 +787,11 @@ impl App {
             Grab::Pin(id, win, slot) => {
                 if let Some(n) = self.index(win) {
                     self.drop_pin(n, id, slot, None);
+                } else {
+                    self.cancel_pin_drag();
                 }
             }
+            Grab::Text(Field::Note, _) => self.st.area.drag = None,
             Grab::Text(..) | Grab::Thumb(..) => {}
         }
         self.sync_toast_hold();
@@ -869,43 +898,54 @@ impl App {
         let spot = self.screens[n].spot(slot, place)?.0;
         matches!(spot.act, Act::Folder(None)).then(|| (place, Act::FromFolder(id.into())))
     }
-    /// Drop into a folder's centre or onto the back/ungroup header (does not include grid slot reordering).
-    fn pin_folder_target(&self, n: usize, id: &str, slot: Slot, x: f32, y: f32) -> Option<(Place, Act)> {
-        if let Some(h) = self.pin_header_target(n, id, slot, x, y) {
-            return Some(h);
-        }
-        if id.starts_with("folder:") || self.st.folder.is_some() || self.panel() != Some(&What::Start) {
-            return None;
-        }
-        let (bx, by, body_w) = self.screens[n].body_point(slot, x, y)?;
-        let current = crate::views::start::pinned(&self.st);
-        let Some(crate::views::start::PinDrop::IntoFolder(fname)) = crate::views::start::grid_drop(&current, id, None, body_w, bx, by) else {
-            return None;
-        };
-        let place = self.screens[n].hit(&self.st, x, y).filter(|h| h.0 == slot).and_then(|h| h.1)?;
-        Some((place, Act::ToFolder(id.into(), fname)))
-    }
     // Navigate without committing a move. Only drop_pin may change the pins.
     pub fn pin_back(&mut self) {
         let Grab::Pin(ref id, win, slot) = self.grab else { return };
         let Some(n) = self.index(win) else { return };
         let screen = &self.screens[n];
         let (x, y) = screen.point(self.last.0 - screen.m.x, self.last.1 - screen.m.y);
+        let monitor = screen.m.id;
         if self.st.folder.is_none() || self.pin_header_target(n, id, slot, x, y).is_none() {
             return;
         }
+        self.cancel(Tick::PinFolder);
         self.st.pin_preview = None;
-        let monitor = screen.m.id;
+        self.st.pin_drop = None;
+        self.st.folder_preview = None;
         self.act(Act::Folder(None), At { monitor, slot, from: rect(x, y, 0.0, 0.0), x, y });
     }
+    /// Show the growing folder backdrop after holding an app over the centre of another pinned app.
+    pub fn pin_folder(&mut self) {
+        let Grab::Pin(ref id, _, _) = self.grab else { return };
+        if self.panel() != Some(&What::Start) || self.st.folder.is_some() || id.starts_with("folder:") {
+            return;
+        }
+        let Some(crate::views::start::PinDrop::MakeFolder(target)) = self.st.pin_drop.clone() else {
+            return;
+        };
+        let saved = crate::views::start::saved_pinned(&self.st);
+        if target == *id || !saved.iter().any(|p| p == &target) || crate::views::start::folder(&target).is_some() {
+            return;
+        }
+        if self.st.folder_preview.as_deref() != Some(target.as_str()) {
+            self.st.folder_preview = Some(target);
+            self.dirty |= topic::APPS | topic::VIEW;
+        }
+    }
 
-    /// The app or folder follows the pointer while neighbouring tiles glide aside to open a slot.
+    /// The app or folder follows the pointer while neighbouring tiles glide aside or a target prepares a folder.
     fn drag_pin(&mut self, n: usize, x: f32, y: f32) {
+        use crate::views::start::{self, PinDrop};
         let Grab::Pin(id, _, slot) = &self.grab else { return };
         let (id, slot) = (id.clone(), *slot);
         let mut over = None;
         if let Some((place, _)) = self.pin_header_target(n, &id, slot, x, y) {
             over = Some(place);
+            self.cancel(Tick::PinFolder);
+            self.st.pin_drop = None;
+            if self.st.folder_preview.take().is_some() {
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
             if self.st.folder.is_some() {
                 if !self.waiting(Tick::PinBack) {
                     self.after(Tick::PinBack, 400);
@@ -917,34 +957,82 @@ impl App {
             self.cancel(Tick::PinBack);
             if self.panel() == Some(&What::Start) {
                 if let Some((bx, by, body_w)) = self.screens[n].body_point(slot, x, y) {
-                    let current = crate::views::start::pinned(&self.st);
+                    let saved = start::saved_pinned(&self.st);
                     let open_folder = self.st.folder.clone();
-                    let grid_items = match open_folder.as_deref() {
-                        Some(fname) => crate::views::start::folder_items(&current, fname),
-                        None => current.clone(),
+                    let base_items = match open_folder.as_deref() {
+                        Some(fname) => start::folder_items(&saved, fname),
+                        None => saved.clone(),
                     };
-                    match crate::views::start::grid_drop(&grid_items, &id, open_folder.as_deref(), body_w, bx, by) {
-                        Some(crate::views::start::PinDrop::IntoFolder(_)) => {
+                    let resolved = start::grid_drop_with(
+                        &base_items,
+                        &id,
+                        open_folder.as_deref(),
+                        body_w,
+                        bx,
+                        by,
+                        self.st.pin_drop.as_ref(),
+                    );
+                    match resolved {
+                        Some(PinDrop::MakeFolder(target)) => {
+                            // Neighbours stay in place so the target does not escape from under the pointer.
+                            if self.st.pin_preview.take().is_some() {
+                                self.dirty |= topic::APPS | topic::VIEW;
+                            }
+                            let same = matches!(&self.st.pin_drop, Some(PinDrop::MakeFolder(prev)) if prev == &target);
+                            if self.st.folder_preview.as_deref() != Some(target.as_str()) {
+                                if self.st.folder_preview.take().is_some() {
+                                    self.dirty |= topic::APPS | topic::VIEW;
+                                }
+                                if !same || !self.waiting(Tick::PinFolder) {
+                                    self.later(Tick::PinFolder, 250);
+                                }
+                            }
+                            self.st.pin_drop = Some(PinDrop::MakeFolder(target));
+                        }
+                        Some(PinDrop::IntoFolder(fname)) => {
+                            self.cancel(Tick::PinFolder);
+                            if self.st.folder_preview.take().is_some() {
+                                self.dirty |= topic::APPS | topic::VIEW;
+                            }
+                            if self.st.pin_preview.take().is_some() {
+                                self.dirty |= topic::APPS | topic::VIEW;
+                            }
+                            self.st.pin_drop = Some(PinDrop::IntoFolder(fname));
                             over = self.screens[n].hit(&self.st, x, y).filter(|h| h.0 == slot).and_then(|h| h.1);
                         }
-                        Some(crate::views::start::PinDrop::Slot(to)) => {
+                        Some(PinDrop::Slot(to)) => {
+                            self.cancel(Tick::PinFolder);
+                            if self.st.folder_preview.take().is_some() {
+                                self.dirty |= topic::APPS | topic::VIEW;
+                            }
+                            self.st.pin_drop = Some(PinDrop::Slot(to));
                             let next = match open_folder.as_deref() {
-                                Some(fname) => crate::views::start::move_in_folder(current.clone(), fname, &id, to),
-                                None => crate::views::start::move_on_grid(current.clone(), &id, to),
+                                Some(fname) => start::move_in_folder(saved.clone(), fname, &id, to),
+                                None => start::move_on_grid(saved.clone(), &id, to),
                             };
-                            if next != current {
-                                self.st.pin_preview = Some(next);
+                            let desired = (next != saved).then_some(next);
+                            if self.st.pin_preview != desired {
+                                self.st.pin_preview = desired;
                                 self.dirty |= topic::APPS | topic::VIEW;
                             }
                         }
                         None => {
+                            self.cancel(Tick::PinFolder);
+                            self.st.pin_drop = None;
+                            if self.st.folder_preview.take().is_some() {
+                                self.dirty |= topic::APPS | topic::VIEW;
+                            }
                             // If dragging an unpinned app from below and leaving the pinned grid, undo the temporary slot.
-                            let saved = crate::views::start::saved_pinned(&self.st);
-                            if open_folder.is_none() && !crate::views::start::is_pinned(&self.st, &id) && self.st.pin_preview.is_some() && !saved.contains(&id) {
-                                self.st.pin_preview = None;
+                            if open_folder.is_none() && !start::is_pinned_in(&saved, &id) && self.st.pin_preview.take().is_some() {
                                 self.dirty |= topic::APPS | topic::VIEW;
                             }
                         }
+                    }
+                } else {
+                    self.cancel(Tick::PinFolder);
+                    self.st.pin_drop = None;
+                    if self.st.folder_preview.take().is_some() {
+                        self.dirty |= topic::APPS | topic::VIEW;
                     }
                 }
             }
@@ -961,21 +1049,72 @@ impl App {
             }
         }
     }
+    fn cancel_pin_drag(&mut self) {
+        self.cancel(Tick::PinBack);
+        self.cancel(Tick::PinFolder);
+        self.st.pin_drop = None;
+        self.st.folder_preview = None;
+        self.st.pin_preview = None;
+        (self.st.lifted, self.shown.cargo) = (None, None);
+        self.dirty |= topic::APPS | topic::VIEW;
+    }
     /// Let go at a point, or not at all when it was called off.
     fn drop_pin(&mut self, n: usize, id: String, slot: Slot, at: Option<(f32, f32)>) {
+        use crate::views::start::{self, PinDrop, PinLand};
         self.cancel(Tick::PinBack);
-        let folder_act = at.and_then(|(x, y)| self.pin_folder_target(n, &id, slot, x, y)).map(|t| t.1);
+        self.cancel(Tick::PinFolder);
+        let prev_drop = self.st.pin_drop.take();
+        self.st.folder_preview = None;
         let preview = self.st.pin_preview.take();
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
         (self.st.lifted, self.shown.cargo) = (None, None);
         self.dirty |= topic::APPS | topic::VIEW;
-        if let Some(act) = folder_act {
-            let (monitor, (x, y)) = (self.screens[n].m.id, at.unwrap_or_default());
+        let Some((x, y)) = at else { return };
+        if let Some((_, act)) = self.pin_header_target(n, &id, slot, x, y) {
+            let monitor = self.screens[n].m.id;
             self.act(act, At { monitor, slot, from: rect(x, y, 0.0, 0.0), x, y });
-        } else if at.is_some() {
-            if let Some(pins) = preview.filter(|p| *p != crate::views::start::saved_pinned(&self.st)) {
-                self.set(|c| c.bar.start_pins = Some(pins));
+            return;
+        }
+        if !id.starts_with("folder:") && self.st.folder.is_none() && self.panel() == Some(&What::Start) {
+            if let Some((bx, by, body_w)) = self.screens[n].body_point(slot, x, y) {
+                let saved = start::saved_pinned(&self.st);
+                match start::grid_drop_with(&saved, &id, None, body_w, bx, by, prev_drop.as_ref()) {
+                    Some(PinDrop::MakeFolder(target)) => {
+                        let name = start::next_folder_name(&saved);
+                        if let Some((pins, name)) = start::make_folder(saved, &target, &id, &name) {
+                            self.st.pin_land.set(Some(PinLand {
+                                folder: name.clone(),
+                                from_app: Some(target),
+                                from: (bx, by),
+                                slot: 1,
+                                app: id,
+                            }));
+                            self.set(|c| c.bar.start_pins = Some(pins));
+                            self.start_folder_rename(name);
+                        }
+                        return;
+                    }
+                    Some(PinDrop::IntoFolder(fname)) => {
+                        let slot_idx = start::folder_items(&saved, &fname).len();
+                        let v = start::put(saved.clone(), &id, &fname);
+                        if v != saved {
+                            self.st.pin_land.set(Some(PinLand {
+                                folder: fname,
+                                from_app: None,
+                                from: (bx, by),
+                                slot: slot_idx,
+                                app: id,
+                            }));
+                            self.set(|c| c.bar.start_pins = Some(v));
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
             }
+        }
+        if let Some(pins) = preview.filter(|p| *p != start::saved_pinned(&self.st)) {
+            self.set(|c| c.bar.start_pins = Some(pins));
         }
     }
     /// An island in the settings follows the pointer, and the others make room; so does the bar itself.
@@ -1070,6 +1209,16 @@ impl App {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
+        if place.and_then(|p| self.screens[n].spot(slot, p)).is_some_and(|(s, _)| matches!(s.act, Act::Field(Field::Note))) {
+            let area = &self.st.area;
+            let mut scroll = area.scroll.get();
+            let target = (scroll.target() - delta as f32 * 0.55).clamp(0., area.max_scroll());
+            scroll.go(Instant::now(), target, self.motion.follow());
+            area.scroll.set(scroll);
+            area.follow.set(false);
+            self.after(Tick::NoteScroll, 0);
+            return;
+        }
         let what = self.screens[n].surface(slot).map(|s| &s.what);
         if let Some(What::Settings(section)) = what {
             if let Some(desk) = self.screens[n].surface(slot) {
@@ -1149,6 +1298,8 @@ impl App {
     fn home_field(&self) -> Option<Field> {
         match self.panel()? {
             What::Start => Some(Field::Search),
+            What::Notes if self.st.pad.single.get() && self.st.pad.detail => Some(Field::Note),
+            What::Notes => Some(Field::NoteSearch),
             What::Clips => Some(Field::Clips),
             _ => None,
         }
@@ -1157,9 +1308,15 @@ impl App {
         if self.st.field == f {
             return;
         }
+        if self.st.field == Some(Field::Note) && f == Some(Field::NoteSearch) {
+            self.leave_note();
+        }
         self.commit_field();
         self.st.field = f;
-        if let Some(f) = f {
+        if f == Some(Field::Note) {
+            self.st.pad.detail = self.st.pad.current.is_some();
+            self.st.area.follow.set(true);
+        } else if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
         }
         self.dirty |= topic::EDIT;
@@ -1172,6 +1329,105 @@ impl App {
         t.place(sh.char_at(&shown, size, 400, x - left), select);
         self.dirty |= topic::EDIT;
     }
+    fn note_pointer(&mut self, n: usize, slot: Slot, x: f32, y: f32, press: bool) {
+        let Some(s) = self.screens[n].surface(slot) else { return };
+        let Some((r, _)) = s.page.edit(Field::Note) else { return };
+        let (x, y) = s.within(x, y);
+        if !self.st.area.layout(&self.gfx.shared, r.w - 2.) {
+            return;
+        }
+        if self.st.area.pointer(x - r.x, y - r.y, press, win::held(VK_SHIFT)) {
+            self.edited(Field::Note);
+        }
+        self.dirty |= topic::EDIT;
+        if !press && self.st.area.edge_step() != 0. {
+            self.after(Tick::NoteScroll, 16);
+        }
+    }
+
+    pub fn note_scroll(&mut self) {
+        let area = &mut self.st.area;
+        let mut again = !area.scroll.get().settled(Instant::now());
+        if matches!(self.grab, Grab::Text(Field::Note, _)) {
+            if let Some((x, y)) = area.drag {
+                let step = area.edge_step();
+                if step != 0. {
+                    area.scroll.set(smooth_motion::Animated::new(area.offset() + step));
+                    area.pointer(x, y, false, true);
+                    again = true;
+                }
+            }
+        }
+        self.dirty |= topic::EDIT;
+        if again {
+            self.after(Tick::NoteScroll, 16);
+        }
+    }
+
+    pub(crate) fn note_key(&mut self, k: VIRTUAL_KEY, ctrl: bool, shift: bool) {
+        let host = self.link_host();
+        let area = &mut self.st.area;
+        // A second key can arrive before the first edit is painted.
+        if matches!(k, VK_HOME | VK_END | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) && area.width.get() > 0. && !area.layout(&self.gfx.shared, area.width.get()) {
+            return;
+        }
+        let t = &mut area.edit;
+        let mut changed = false;
+        match k {
+            VK_LEFT => t.go(if ctrl { Move::WordLeft } else { Move::Left }, shift),
+            VK_RIGHT => t.go(if ctrl { Move::WordRight } else { Move::Right }, shift),
+            VK_HOME | VK_END if ctrl => t.go(if k == VK_HOME { Move::Start } else { Move::End }, shift),
+            VK_UP | VK_DOWN if ctrl => t.by_paragraph(k == VK_DOWN, shift),
+            VK_HOME | VK_END | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
+                let rows = area.rows.borrow();
+                let Some(rows) = rows.as_ref() else { return };
+                if k == VK_HOME || k == VK_END {
+                    t.edge(rows, k == VK_END, shift);
+                } else {
+                    let l = &rows.0;
+                    let i = l.line(t.caret(), t.trailing());
+                    let delta = match k {
+                        VK_UP => -1,
+                        VK_DOWN => 1,
+                        _ => {
+                            let dir = if k == VK_PRIOR { -1. } else { 1. };
+                            l.row_at(l.lines[i].top + dir * area.height.get()) as isize - i as isize
+                        }
+                    };
+                    t.vertical(rows, delta, shift);
+                }
+            }
+            VK_A if ctrl => t.select_all(),
+            VK_C | VK_X | VK_INSERT if ctrl => {
+                if !t.selected().is_empty() && clipboard::write(host, &clipboard::Clip::Text(t.selected().replace('\n', "\r\n"))) && k == VK_X {
+                    t.insert("");
+                    changed = true;
+                }
+            }
+            _ => {
+                changed = true;
+                match k {
+                    VK_BACK => t.delete(if ctrl { Move::WordLeft } else { Move::Left }),
+                    VK_DELETE => t.delete(if ctrl { Move::WordRight } else { Move::Right }),
+                    VK_RETURN => t.enter(),
+                    VK_TAB => t.insert("\t"),
+                    VK_Z if ctrl && !shift => t.undo(),
+                    VK_Y | VK_Z if ctrl => t.redo(),
+                    VK_V if ctrl => {
+                        let Some(text) = clipboard::paste_text(host, smooth_core::notes::LIMIT) else { return };
+                        t.insert(&text);
+                    }
+                    _ => return,
+                }
+            }
+        }
+        area.follow.set(true);
+        self.dirty |= topic::EDIT;
+        if changed {
+            self.edited(Field::Note);
+        }
+    }
+
     /// Typing into a field; `true` when it changed the text.
     fn edit_key(&mut self, f: Field, k: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
         let host = self.link_host();
@@ -1223,7 +1479,12 @@ impl App {
         }
         let Some(f) = self.st.field else { return };
         self.show_focus(None);
-        self.st.drafts.entry(f).or_default().insert(c.encode_utf8(&mut [0; 4]));
+        if f == Field::Note {
+            self.st.area.edit.type_char(c, Instant::now());
+            self.st.area.follow.set(true);
+        } else {
+            self.st.drafts.entry(f).or_default().insert(c.encode_utf8(&mut [0; 4]));
+        }
         self.dirty |= topic::EDIT;
         self.edited(f);
     }
@@ -1238,8 +1499,16 @@ impl App {
             Field::Town => self.later(Tick::Towns, 350),
             Field::Elsewhere => self.later(Tick::Places, 350),
             Field::Filter => self.filter_switcher(),
+            Field::Note => self.sync_note(),
+            Field::NoteSearch => self.filter_notes(),
+            Field::RemindTime => self.st.pad.invalid = false,
             Field::Clips => self.first_clip(),
             Field::SetAppFilter => self.dirty |= topic::VIEW,
+            Field::FolderName => {
+                if self.st.folder_error.take().is_some() {
+                    self.dirty |= topic::VIEW;
+                }
+            }
             _ => {}
         }
     }
@@ -1283,6 +1552,12 @@ impl App {
                 return self.let_go();
             }
             VK_ESCAPE if menu => return self.close_menu(),
+            VK_ESCAPE if self.st.field == Some(Field::FolderName) || self.st.renaming_folder.is_some() => {
+                self.cancel_folder_rename();
+                return;
+            }
+            VK_ESCAPE if self.st.field == Some(Field::RemindTime) => return self.set_field(Some(Field::Note)),
+            VK_ESCAPE if self.st.field == Some(Field::BookName) => return self.set_field(Some(Field::NoteSearch)),
             VK_ESCAPE if self.st.language_choices && self.shown.panel.is_none() => {
                 self.st.language_choices = false;
                 self.st.gentle = true;
@@ -1315,6 +1590,8 @@ impl App {
                 }
                 return;
             }
+            _ if self.notes_key(k, ctrl) => return,
+            _ if !menu && self.st.field == Some(Field::Note) && self.focus.is_none() => return self.note_key(k, ctrl, shift),
             _ if self.clips_key(k, ctrl) => return,
             VK_TAB => return self.step(if shift { -1 } else { 1 }),
             VK_UP | VK_DOWN if menu => return self.step(if k == VK_UP { -1 } else { 1 }),
@@ -1343,14 +1620,14 @@ impl App {
                 return;
             }
             VK_RETURN | VK_SPACE if self.focus.is_some() => return self.press_focus(false),
-            VK_APPS | VK_F10 if (k == VK_APPS || shift) && !menu => return self.press_focus(true),
+            VK_APPS | VK_F10 if (k == VK_APPS || shift) && (!menu || matches!(self.shown.menu.as_ref().map(|p| &p.what), Some(What::Menu(Menu::Books(_))))) => return self.press_focus(true),
             _ => {}
         }
         if let (Some(f), None) = (self.st.field, self.focus) {
-            if self.edit_key(f, k, ctrl, shift) {
+            if f != Field::Note && self.edit_key(f, k, ctrl, shift) {
                 self.edited(f);
             }
-            if !matches!(k, VK_UP | VK_DOWN) {
+            if !matches!(k, VK_UP | VK_DOWN) || f == Field::FolderName {
                 return;
             }
         }
@@ -1574,6 +1851,7 @@ impl App {
                 }
             }
             Key::Sound => toggle(self, What::Widget(Island::Sound)),
+            Key::NewNote => self.memo_action(crate::notes::Action::New, self.working()),
             Key::Clips => toggle(self, What::Clips),
             Key::Quick => toggle(self, What::Quick(Quick::Main)),
             Key::Tray => {
@@ -1783,7 +2061,13 @@ impl App {
                     self.take_keyboard(self.screens[n].m.id);
                 }
                 self.set_field(Some(*f));
-                self.st.drafts.insert(*f, TextBox::new(&t));
+                if *f == Field::Note {
+                    self.st.area.edit.select_all();
+                    self.st.area.edit.insert(&t);
+                    self.st.area.follow.set(true);
+                } else {
+                    self.st.drafts.insert(*f, TextBox::new(&t));
+                }
                 self.dirty |= topic::EDIT;
                 self.edited(*f);
             }

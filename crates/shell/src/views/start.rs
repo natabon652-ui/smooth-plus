@@ -33,9 +33,13 @@ pub fn folder(pin: &str) -> Option<(&str, Vec<&str>)> {
     let mut parts = pin.strip_prefix("folder:")?.split('|');
     Some((parts.next()?, parts.collect()))
 }
+/// Whether an app is pinned in a specific pin list, on its own or inside a folder.
+pub fn is_pinned_in(pins: &[String], id: &str) -> bool {
+    pins.iter().any(|p| p == id || folder(p).is_some_and(|f| f.1.contains(&id)))
+}
 /// Whether an app is pinned, on its own or inside a folder.
 pub fn is_pinned(st: &State, id: &str) -> bool {
-    pinned(st).iter().any(|p| p == id || folder(p).is_some_and(|f| f.1.contains(&id)))
+    is_pinned_in(&pinned(st), id)
 }
 /// The pins without this app, wherever it is.
 pub fn without(pins: Vec<String>, id: &str) -> Vec<String> {
@@ -122,6 +126,138 @@ pub fn move_on_grid(pins: Vec<String>, id: &str, to: usize) -> Vec<String> {
     v
 }
 
+/// Why a folder rename cannot be accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameError {
+    Empty,
+    Invalid,
+    Taken,
+    Missing,
+}
+
+impl RenameError {
+    pub fn hint(self) -> &'static str {
+        match self {
+            RenameError::Taken => tr("This name is taken"),
+            RenameError::Invalid => tr("Name cannot contain |"),
+            RenameError::Empty | RenameError::Missing => "",
+        }
+    }
+}
+
+/// One-shot landing state so a dropped app icon flies smoothly into its new folder slot.
+#[derive(Clone, Debug)]
+pub struct PinLand {
+    pub folder: String,
+    pub from_app: Option<String>,
+    pub from: (f32, f32),
+    pub slot: usize,
+    pub app: String,
+}
+
+/// Whether `pins` already has a folder with this name (case-insensitive).
+pub fn has_folder(pins: &[String], name: &str) -> bool {
+    let want = name.trim().to_lowercase();
+    !want.is_empty() && folders(pins).iter().any(|f| f.to_lowercase() == want)
+}
+
+/// Next free default name built from `base`: `base`, `base 2`, `base 3`, …
+pub fn next_folder_name_with(pins: &[String], base: &str) -> String {
+    let base = base.trim();
+    let base = if base.is_empty() || base.contains('|') { "Folder" } else { base };
+    if !has_folder(pins, base) {
+        return base.to_string();
+    }
+    for n in 2usize.. {
+        let candidate = format!("{base} {n}");
+        if !has_folder(pins, &candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Next free default folder name in the active UI language ("Папка" / "Folder", then "… 2", "… 3").
+pub fn next_folder_name(pins: &[String]) -> String {
+    next_folder_name_with(pins, tr("Folder"))
+}
+
+/// Create a new folder in place of `target` containing `[target, dragged]`.
+/// Removes `dragged` from its previous place (main grid or another folder).
+/// Refuses folder-on-folder, app-on-self, missing target, or invalid/duplicate name.
+pub fn make_folder(pins: Vec<String>, target: &str, dragged: &str, name: &str) -> Option<(Vec<String>, String)> {
+    let name = name.trim();
+    if target.is_empty()
+        || dragged.is_empty()
+        || target == dragged
+        || folder(target).is_some()
+        || folder(dragged).is_some()
+        || name.is_empty()
+        || name.contains('|')
+        || name.chars().any(char::is_control)
+        || has_folder(&pins, name)
+    {
+        return None;
+    }
+    if !pins.iter().any(|p| p == target) {
+        return None;
+    }
+    let mut v = without(pins, dragged);
+    let pos = v.iter().position(|p| p == target)?;
+    v[pos] = format!("folder:{name}|{target}|{dragged}");
+    Some((v, name.to_string()))
+}
+
+/// Rename folder `old_name` to `new_raw`, keeping all apps and order intact.
+pub fn rename_folder(pins: Vec<String>, old_name: &str, new_raw: &str) -> Result<(Vec<String>, String), RenameError> {
+    let new_name = new_raw.trim();
+    if new_name.is_empty() {
+        return Err(RenameError::Empty);
+    }
+    if new_name.contains('|') || new_name.chars().any(char::is_control) {
+        return Err(RenameError::Invalid);
+    }
+    let Some(pos) = pins.iter().position(|p| folder(p).is_some_and(|f| f.0 == old_name)) else {
+        return Err(RenameError::Missing);
+    };
+    let lower = new_name.to_lowercase();
+    if pins.iter().enumerate().any(|(i, p)| i != pos && folder(p).is_some_and(|f| f.0.to_lowercase() == lower)) {
+        return Err(RenameError::Taken);
+    }
+    let apps: Vec<String> = folder(&pins[pos])
+        .map(|f| f.1.into_iter().map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut rebuilt = format!("folder:{new_name}");
+    for a in apps {
+        rebuilt.push('|');
+        rebuilt.push_str(&a);
+    }
+    let mut v = pins;
+    v[pos] = rebuilt;
+    Ok((v, new_name.to_string()))
+}
+
+/// Dissolve folder `name`, putting its apps in the exact same order at the folder's position.
+/// Nothing is dropped or duplicated.
+pub fn ungroup_folder(pins: Vec<String>, name: &str) -> Vec<String> {
+    let Some(pos) = pins.iter().position(|p| folder(p).is_some_and(|f| f.0 == name)) else {
+        return pins;
+    };
+    let apps: Vec<String> = folder(&pins[pos])
+        .map(|f| f.1.into_iter().filter(|a| !a.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut v = pins;
+    v.remove(pos);
+    let mut at = pos;
+    for app in apps {
+        if !is_pinned_in(&v, &app) {
+            v.insert(at, app);
+            at += 1;
+        }
+    }
+    v
+}
+
 /// What dragging `id` to body-local coordinates `(bx, by)` over a grid of width `body_w` means.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PinDrop {
@@ -129,11 +265,28 @@ pub enum PinDrop {
     Slot(usize),
     /// Drop an app into the folder named `String` (pointer is over the centre of that folder).
     IntoFolder(String),
+    /// Drop an app onto another pinned app `String` to create a new folder in its place.
+    MakeFolder(String),
 }
 
-/// Resolve a pointer position inside Start's scrolled body into either a reorder slot (so neighbours
-/// glide aside and leave room between them) or a drop into a folder's centre.
-pub fn grid_drop(items: &[String], id: &str, open_folder: Option<&str>, body_w: f32, bx: f32, by: f32) -> Option<PinDrop> {
+/// Centre hit band when entering a folder or merge target (fraction of cell width/height).
+const ENTER_X: (f32, f32) = (0.25, 0.75);
+const ENTER_Y: (f32, f32) = (0.14, 0.86);
+/// Wider band kept while already targeting that same cell, preventing jitter on the boundary.
+const STAY_X: (f32, f32) = (0.17, 0.83);
+const STAY_Y: (f32, f32) = (0.06, 0.94);
+
+/// Resolve a pointer position inside Start's scrolled body against the unshifted base grid `items`,
+/// with boundary hysteresis given `prev`.
+pub fn grid_drop_with(
+    items: &[String],
+    id: &str,
+    open_folder: Option<&str>,
+    body_w: f32,
+    bx: f32,
+    by: f32,
+    prev: Option<&PinDrop>,
+) -> Option<PinDrop> {
     let rows = items.len().div_ceil(COLS).max(1);
     let bottom = HEAD + rows as f32 * TILE;
     if body_w <= 0.0 || bx < 0.0 || bx >= body_w || by < HEAD || by >= bottom {
@@ -144,6 +297,7 @@ pub fn grid_drop(items: &[String], id: &str, open_folder: Option<&str>, body_w: 
     let row = ((by - HEAD) / TILE).floor() as usize;
     let idx = row * COLS + col;
     let frac_x = ((bx - col as f32 * cell_w) / cell_w).clamp(0.0, 1.0);
+    let frac_y = ((by - HEAD - row as f32 * TILE) / TILE).clamp(0.0, 1.0);
 
     let dragging_folder = folder(id).map(|f| f.0);
     let cur_pos = items.iter().position(|p| {
@@ -154,27 +308,49 @@ pub fn grid_drop(items: &[String], id: &str, open_folder: Option<&str>, body_w: 
     if open_folder.is_some() || dragging_folder.is_some() {
         return Some(PinDrop::Slot(idx.min(max_slot)));
     }
-    // Dragging an app on the main pinned grid: centre of a folder drops into it, edges slide it aside to place between.
+    let edge_slot = |idx: usize| {
+        let target = if frac_x < 0.5 {
+            match cur_pos {
+                Some(cur) if cur < idx => idx.saturating_sub(1),
+                _ => idx,
+            }
+        } else {
+            match cur_pos {
+                Some(cur) if cur < idx => idx,
+                _ => (idx + 1).min(max_slot),
+            }
+        };
+        PinDrop::Slot(target.min(max_slot))
+    };
+    // Dragging an app on the main pinned grid: centre of a folder drops into it,
+    // centre of another pinned app forms a new folder, edges slide neighbours aside.
     if let Some(pin) = items.get(idx) {
         if let Some((fname, _)) = folder(pin) {
-            if (0.22..=0.78).contains(&frac_x) {
+            let holding = matches!(prev, Some(PinDrop::IntoFolder(p)) if p == fname);
+            let ((x0, x1), (y0, y1)) = if holding { (STAY_X, STAY_Y) } else { (ENTER_X, ENTER_Y) };
+            if (x0..=x1).contains(&frac_x) && (y0..=y1).contains(&frac_y) {
                 return Some(PinDrop::IntoFolder(fname.to_string()));
             }
-            let target = if frac_x < 0.22 {
-                match cur_pos {
-                    Some(cur) if cur < idx => idx.saturating_sub(1),
-                    _ => idx,
-                }
-            } else {
-                match cur_pos {
-                    Some(cur) if cur < idx => idx,
-                    _ => (idx + 1).min(max_slot),
-                }
-            };
-            return Some(PinDrop::Slot(target.min(max_slot)));
+            return Some(edge_slot(idx));
         }
+        if pin == id {
+            return Some(PinDrop::Slot(cur_pos.unwrap_or(idx).min(max_slot)));
+        }
+        let holding = matches!(prev, Some(PinDrop::MakeFolder(p)) if p == pin);
+        let ((x0, x1), (y0, y1)) = if holding { (STAY_X, STAY_Y) } else { (ENTER_X, ENTER_Y) };
+        if (x0..=x1).contains(&frac_x) && (y0..=y1).contains(&frac_y) {
+            return Some(PinDrop::MakeFolder(pin.clone()));
+        }
+        return Some(edge_slot(idx));
     }
     Some(PinDrop::Slot(idx.min(max_slot)))
+}
+
+/// Resolve a pointer position inside Start's scrolled body into either a reorder slot (so neighbours
+/// glide aside and leave room between them), a drop into a folder's centre, or forming a new folder.
+#[cfg(test)]
+pub fn grid_drop(items: &[String], id: &str, open_folder: Option<&str>, body_w: f32, bx: f32, by: f32) -> Option<PinDrop> {
+    grid_drop_with(items, id, open_folder, body_w, bx, by, None)
 }
 
 /// The folder that is open in Start, if it is still there.
@@ -352,6 +528,29 @@ pub fn lifted(ui: &mut Ui) {
     ui.start_app(key, ui.p.area().center(40.0, 40.0));
 }
 
+/// The name of a folder being written: a soft pill in the colour of the accent, without a frame.
+fn compact_folder_field(ui: &mut Ui, r: Rect, size: f32, invalid: bool, centred: bool) {
+    let c = ui.c;
+    let q = r.h / 2.0;
+    let tint = if invalid { c.bad } else { c.accent };
+    ui.p.fill(r, q, tint.alpha(0.2));
+    if invalid {
+        ui.p.stroke(r, q, 1.0, tint.alpha(0.7));
+    }
+    let s = ui.spot(r, tr("Folder name"), q, Act::Field(Field::FolderName));
+    s.role = Role::Field;
+    s.glow = None;
+    let mut a = r.inset(8.0, 0.0);
+    if centred {
+        // The name stands where it will stay when the field is gone.
+        let text = ui.st.drafts.get(&Field::FolderName).map_or("", |t| t.text.as_str());
+        let w = ui.p.measure(if text.is_empty() { tr("Folder name") } else { text }, size, 400);
+        let free = ((a.w - w) / 2.0).max(0.0);
+        a = rect(a.x + free, a.y, a.w - free, a.h);
+    }
+    ui.edit(a, Field::FolderName, tr("Folder name"), size);
+}
+
 fn tile(ui: &mut Ui, r: Rect, id: &str) {
     let name = ui.st.app_name(id);
     let q = r.inset(4.0, 3.0);
@@ -359,12 +558,13 @@ fn tile(ui: &mut Ui, r: Rect, id: &str) {
     s.alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
     s.drag = Some(id.into());
     let lifted = ui.st.lifted.as_deref() == Some(id);
+    let preview_folder = !lifted && ui.st.folder.is_none() && ui.st.folder_preview.as_deref() == Some(id);
     let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
     let icon = if lifted { None } else { ui.st.start_icon(key) };
     ui.out.sprites.push(Sprite {
         key: format!("start-pin:{id}"),
         r,
-        draw: Drawn::PinTile { icon, name, lifted },
+        draw: Drawn::PinTile { icon, name, lifted, preview_folder },
         magnify: false,
     });
 }
@@ -372,7 +572,10 @@ fn tile(ui: &mut Ui, r: Rect, id: &str) {
 /// A folder among the pins: the first four of its apps in a square, and its name.
 fn folder_tile(ui: &mut Ui, r: Rect, pin: &str, name: &str, apps: &[&str]) {
     let q = r.inset(4.0, 3.0);
-    ui.spot(q, name, 16.0, Act::Folder(Some(name.into()))).drag = Some(pin.into());
+    let editing = ui.st.folder.is_none() && ui.st.renaming_folder.as_deref() == Some(name);
+    let s = ui.spot(q, name, 16.0, Act::Folder(Some(name.into())));
+    s.alt = Act::Open(What::Menu(Menu::StartFolder(name.into())));
+    s.drag = if editing { None } else { Some(pin.into()) };
     let lifted = ui.st.lifted.as_deref().is_some_and(|l| l == pin || folder(l).is_some_and(|f| f.0 == name));
     let icons = if lifted {
         vec![]
@@ -388,9 +591,13 @@ fn folder_tile(ui: &mut Ui, r: Rect, pin: &str, name: &str, apps: &[&str]) {
     ui.out.sprites.push(Sprite {
         key: format!("start-folder:{name}"),
         r,
-        draw: Drawn::FolderTile { name: name.into(), icons, lifted },
+        draw: Drawn::FolderTile { name: name.into(), icons, lifted, editing },
         magnify: false,
     });
+    if editing {
+        let field_r = rect(r.x + 4.0, r.bottom() - 31.0, r.w - 8.0, 20.0);
+        compact_folder_field(ui, field_r, 12.0, ui.st.folder_error.is_some(), true);
+    }
 }
 
 fn folder_picture(ui: &mut Ui, back: Rect, apps: &[&str]) {
@@ -421,7 +628,24 @@ pub fn body(ui: &mut Ui) {
         }
         ui.center("\u{2190}", back, 17.0, 600, c.text);
         ui.spot(if out { whole } else { back }, &name, 10.0, Act::Folder(None));
-        ui.text(if out { tr("Hold here to go back or drop to ungroup") } else { &name }, head, 14.0, 600, if out { c.accent } else { c.text });
+        if out {
+            ui.text(tr("Hold here to go back or drop to ungroup"), head, 14.0, 600, c.accent);
+        } else if st.renaming_folder.as_deref() == Some(name.as_str()) {
+            let field_w = (head.w * 0.45).clamp(150.0, 240.0);
+            let field_r = head.cut_left(field_w).inset(0.0, 2.0);
+            compact_folder_field(ui, field_r, 13.5, st.folder_error.is_some(), false);
+            if let Some(err) = st.folder_error {
+                head.cut_left(10.0);
+                ui.text(err.hint(), head, 12.0, 500, c.bad);
+            }
+        } else {
+            let title_w = (ui.p.measure(&name, 14.0, 600) + 16.0).clamp(48.0, head.w);
+            let title_r = rect(head.x, head.y, title_w, head.h);
+            let s = ui.spot(title_r, &name, 8.0, Act::RenameFolder(name.clone()));
+            s.alt = Act::Open(What::Menu(Menu::StartFolder(name.clone())));
+            s.tip = Some(tr("Rename").into());
+            ui.text(&name, title_r.inset(6.0, 0.0), 14.0, 600, c.text);
+        }
         for row in apps.chunks(COLS) {
             for (id, r) in row.iter().zip(a.cut_top(TILE).columns(COLS, 0.0)) {
                 tile(ui, r, id);
@@ -431,12 +655,17 @@ pub fn body(ui: &mut Ui) {
     }
     let saved = saved_pinned(st);
     let pins = pinned(st);
-    let header = a.cut_top(30.0).inset(6.0, 0.0);
+    let mut header = a.cut_top(30.0).inset(6.0, 0.0);
     if st.lifted.as_deref().is_some_and(|id| folder_of(&saved, id).is_some()) {
         let hint = tr("Drop here to ungroup or on another folder to move");
         ui.text(hint, header, 13.0, 600, c.accent);
         ui.spot(header, hint, 10.0, Act::Folder(None));
     } else {
+        if let Some(err) = st.folder_error.filter(|_| st.renaming_folder.is_some()) {
+            let msg = err.hint();
+            let ew = (ui.p.measure(msg, 12.0, 500) + 8.0).min(header.w * 0.65);
+            ui.right(msg, header.cut_right(ew), 12.0, 500, c.bad);
+        }
         ui.text(tr("Pinned"), header, 13.0, 600, c.dim);
     }
     if pins.is_empty() {
@@ -693,4 +922,258 @@ fn each_part_of_start_goes_away_with_its_own_switch() {
     st.cfg.search.added = true;
     st.cfg.search.all_apps = false;
     assert_eq!(parts(&st), (1, true, 0, 0));
+}
+
+#[test]
+fn make_folder_from_two_apps_and_from_another_folder() {
+    let v = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // Two pinned apps: new folder appears at target's spot, target first, dragged second.
+    let pins = v(&["a", "b", "c", "d"]);
+    let (made, name) = make_folder(pins.clone(), "b", "d", "Папка").unwrap();
+    assert_eq!(name, "Папка");
+    assert_eq!(made, v(&["a", "folder:Папка|b|d", "c"]));
+    // Dragged app before target: target still stays first inside the new folder and nothing is lost.
+    let (made2, _) = make_folder(pins.clone(), "c", "a", "Folder").unwrap();
+    assert_eq!(made2, v(&["b", "folder:Folder|c|a", "d"]));
+
+    // Dragged app pulled out of another folder: removed from source folder, new folder created at target.
+    let with_folder = v(&["folder:Games|x|y", "b", "c"]);
+    let (from_other, _) = make_folder(with_folder, "b", "x", "Папка").unwrap();
+    assert_eq!(from_other, v(&["folder:Games|y", "folder:Папка|b|x", "c"]));
+
+    // Unpinned app dragged onto a pinned app also forms a folder at target's place.
+    let (from_all, _) = make_folder(pins.clone(), "b", "fresh", "Folder").unwrap();
+    assert_eq!(from_all, v(&["a", "folder:Folder|b|fresh", "c", "d"]));
+
+    // Disallowed: folder onto app, app onto folder, folder onto folder, app onto itself.
+    let mixed = v(&["folder:Games|x|y", "b", "folder:Work|w"]);
+    assert!(make_folder(mixed.clone(), "b", "folder:Games|x|y", "New").is_none());
+    assert!(make_folder(mixed.clone(), "folder:Games|x|y", "b", "New").is_none());
+    assert!(make_folder(mixed.clone(), "folder:Games|x|y", "folder:Work|w", "New").is_none());
+    assert!(make_folder(mixed, "b", "b", "New").is_none());
+}
+
+#[test]
+fn unique_folder_names_and_validation_with_pipes_and_spaces() {
+    let v = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // Russian and English sequential naming.
+    let empty = v(&["a", "b"]);
+    assert_eq!(next_folder_name_with(&empty, "Папка"), "Папка");
+    assert_eq!(next_folder_name_with(&empty, "Folder"), "Folder");
+    let one = v(&["folder:Папка|a|b"]);
+    assert_eq!(next_folder_name_with(&one, "Папка"), "Папка 2");
+    let two = v(&["folder:Папка|a|b", "folder:Папка 2|c|d"]);
+    assert_eq!(next_folder_name_with(&two, "Папка"), "Папка 3");
+    // Case-insensitive uniqueness check.
+    let lower = v(&["folder:folder|a|b"]);
+    assert_eq!(next_folder_name_with(&lower, "Folder"), "Folder 2");
+
+    // Pipe and control characters rejected, whitespace trimmed, empty rejected.
+    let pins = v(&["folder:Папка|a|b", "folder:Игры|c|d"]);
+    assert_eq!(rename_folder(pins.clone(), "Папка", ""), Err(RenameError::Empty));
+    assert_eq!(rename_folder(pins.clone(), "Папка", "   \t  "), Err(RenameError::Empty));
+    assert_eq!(rename_folder(pins.clone(), "Папка", "A|B"), Err(RenameError::Invalid));
+    assert_eq!(rename_folder(pins.clone(), "Папка", "|"), Err(RenameError::Invalid));
+    assert_eq!(rename_folder(pins.clone(), "Папка", "A\nB"), Err(RenameError::Invalid));
+    assert_eq!(rename_folder(pins.clone(), "Папка", "Игры"), Err(RenameError::Taken));
+    assert_eq!(rename_folder(pins.clone(), "Папка", "  игры  "), Err(RenameError::Taken));
+    assert!(make_folder(v(&["a", "b"]), "a", "b", "Bad|Name").is_none());
+    assert!(make_folder(v(&["a", "b"]), "a", "b", "   ").is_none());
+
+    // Valid name with spaces is trimmed cleanly and keeps inner spaces and app order.
+    let (renamed, key) = rename_folder(pins.clone(), "Папка", "  Мои программы  ").unwrap();
+    assert_eq!(key, "Мои программы");
+    assert_eq!(renamed, v(&["folder:Мои программы|a|b", "folder:Игры|c|d"]));
+
+    // Renaming to the same name (or changing only its case) succeeds.
+    let (same, key) = rename_folder(pins, "Папка", "  папка  ").unwrap();
+    assert_eq!(key, "папка");
+    assert_eq!(same, v(&["folder:папка|a|b", "folder:Игры|c|d"]));
+}
+
+#[test]
+fn ungroup_folder_preserves_all_apps_and_order() {
+    let v = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let pins = v(&["a", "folder:Work|b|c|d", "e"]);
+    assert_eq!(ungroup_folder(pins.clone(), "Work"), v(&["a", "b", "c", "d", "e"]));
+    // Single-app folder stays a folder until ungrouped.
+    let single = v(&["a", "folder:Solo|b", "c"]);
+    assert_eq!(folder(&single[1]), Some(("Solo", vec!["b"])));
+    assert_eq!(ungroup_folder(single, "Solo"), v(&["a", "b", "c"]));
+    // Unknown folder leaves pins unchanged.
+    assert_eq!(ungroup_folder(pins.clone(), "Missing"), pins);
+}
+
+#[test]
+fn center_makes_folder_edge_reorders_hysteresis_stops_jitter_and_folder_never_nests() {
+    let v = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let w = 600.0; // 6 cells of 100.0 each; cell 1 is x=100..200, y=30..122
+    let grid = v(&["a", "b", "c", "folder:Work|w"]);
+
+    // Edges of app `b` (cell 1) slide neighbours; centre targets `MakeFolder("b")`.
+    assert_eq!(grid_drop_with(&grid, "a", None, w, 110.0, 76.0, None), Some(PinDrop::Slot(0)));
+    assert_eq!(grid_drop_with(&grid, "a", None, w, 150.0, 76.0, None), Some(PinDrop::MakeFolder("b".into())));
+    assert_eq!(grid_drop_with(&grid, "a", None, w, 190.0, 76.0, None), Some(PinDrop::Slot(1)));
+
+    // Hysteresis on boundary (ENTER_X=0.25..0.75, STAY_X=0.17..0.83):
+    // Approaching from Slot: x=122 (frac_x=0.22) stays Slot, x=126 enters MakeFolder.
+    let slot = PinDrop::Slot(0);
+    assert_eq!(grid_drop_with(&grid, "a", None, w, 122.0, 76.0, Some(&slot)), Some(PinDrop::Slot(0)));
+    let entered = grid_drop_with(&grid, "a", None, w, 126.0, 76.0, Some(&slot));
+    assert_eq!(entered, Some(PinDrop::MakeFolder("b".into())));
+    // Small wiggle back across 0.25 to x=120 (frac_x=0.20) stays MakeFolder without oscillating!
+    assert_eq!(grid_drop_with(&grid, "a", None, w, 120.0, 76.0, entered.as_ref()), Some(PinDrop::MakeFolder("b".into())));
+    // Moving past STAY_X (x=115, frac_x=0.15) leaves MakeFolder cleanly.
+    let left = grid_drop_with(&grid, "a", None, w, 115.0, 76.0, entered.as_ref());
+    assert_eq!(left, Some(PinDrop::Slot(0)));
+    // Wiggling back to x=120 stays Slot (no bounce back into MakeFolder!).
+    assert_eq!(grid_drop_with(&grid, "a", None, w, 120.0, 76.0, left.as_ref()), Some(PinDrop::Slot(0)));
+
+    // Dragging an app onto itself never makes a folder.
+    assert_eq!(grid_drop_with(&grid, "a", None, w, 50.0, 76.0, None), Some(PinDrop::Slot(0)));
+
+    // Dragging a folder onto an app or another folder NEVER creates or nests a folder.
+    assert_eq!(grid_drop_with(&grid, "folder:Work|w", None, w, 150.0, 76.0, None), Some(PinDrop::Slot(1)));
+    assert_eq!(grid_drop_with(&grid, "folder:Work|w", None, w, 50.0, 76.0, None), Some(PinDrop::Slot(0)));
+}
+
+#[test]
+fn random_sequence_of_folder_actions_never_loses_or_duplicates_apps() {
+    let mut pins: Vec<String> = (0..10).map(|i| format!("app{i}")).collect();
+    let expected: std::collections::BTreeSet<String> = pins.iter().cloned().collect();
+    let mut seed: u64 = 0x5EED_F01D_CAFE_1234;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    let check = |pins: &[String]| {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut folder_keys = std::collections::BTreeSet::new();
+        for p in pins {
+            if let Some((name, apps)) = folder(p) {
+                assert!(!name.is_empty() && !name.contains('|'), "bad folder key: {p}");
+                assert!(folder_keys.insert(name.to_lowercase()), "duplicate folder key: {name}");
+                for a in apps {
+                    assert!(seen.insert(a.to_string()), "duplicate app {a} in {pins:?}");
+                }
+            } else {
+                assert!(seen.insert(p.clone()), "duplicate app {p} in {pins:?}");
+            }
+        }
+        assert_eq!(seen, expected, "apps lost or changed in {pins:?}");
+    };
+    for _ in 0..400 {
+        let all_apps: Vec<String> = (0..10).map(|i| format!("app{i}")).collect();
+        let top_apps: Vec<String> = pins.iter().filter(|p| folder(p).is_none()).cloned().collect();
+        let fnames: Vec<String> = folders(&pins).into_iter().map(str::to_string).collect();
+        match next() % 7 {
+            0 if !top_apps.is_empty() => {
+                let target = top_apps[next() % top_apps.len()].clone();
+                let dragged = all_apps[next() % all_apps.len()].clone();
+                let name = next_folder_name_with(&pins, "Папка");
+                if let Some((next_pins, _)) = make_folder(pins.clone(), &target, &dragged, &name) {
+                    pins = next_pins;
+                }
+            }
+            1 if !fnames.is_empty() => {
+                let fname = fnames[next() % fnames.len()].clone();
+                let app = all_apps[next() % all_apps.len()].clone();
+                pins = put(pins, &app, &fname);
+            }
+            2 => {
+                let app = all_apps[next() % all_apps.len()].clone();
+                pins = take_out(pins, &app);
+            }
+            3 if !fnames.is_empty() => {
+                let fname = fnames[next() % fnames.len()].clone();
+                let cand = match next() % 4 {
+                    0 => format!("Set {}", next() % 12),
+                    1 => "bad|name".into(),
+                    2 => "   ".into(),
+                    _ => format!("  Group {}  ", next() % 6),
+                };
+                if let Ok((next_pins, _)) = rename_folder(pins.clone(), &fname, &cand) {
+                    pins = next_pins;
+                }
+            }
+            4 if !fnames.is_empty() => {
+                let fname = fnames[next() % fnames.len()].clone();
+                pins = ungroup_folder(pins, &fname);
+            }
+            5 if !pins.is_empty() => {
+                let item = pins[next() % pins.len()].clone();
+                let to = next() % pins.len();
+                pins = move_on_grid(pins, &item, to);
+            }
+            6 if !fnames.is_empty() => {
+                let fname = fnames[next() % fnames.len()].clone();
+                let items = folder_items(&pins, &fname);
+                if !items.is_empty() {
+                    let app = items[next() % items.len()].clone();
+                    let to = next() % items.len();
+                    pins = move_in_folder(pins, &fname, &app, to);
+                }
+            }
+            _ => {}
+        }
+        check(&pins);
+    }
+}
+
+#[test]
+fn start_folder_ui_spots_preview_rename_and_drag_return_bar() {
+    use windows::Win32::System::WinRT::*;
+    let _ = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })
+    };
+    let gfx = smooth_compose::Gfx::new().unwrap();
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: true, accent: None };
+    let mut st = State::new(Default::default(), look);
+    st.cfg.bar.start_pins = Some(["a", "b", "folder:Work|c|d"].map(String::from).to_vec());
+    let ctx = Ctx { apps: 4, monitor: 0, w: 1280.0, h: 720.0, zoom: 1.0 };
+    let probe = |st: &State| {
+        let mut out = Out::default();
+        let _ = gfx.offscreen(604, 300, 1.0, |p| {
+            let mut ui = Ui::new(p, st, ctx);
+            body(&mut ui);
+            out = ui.out;
+        });
+        out
+    };
+
+    // Main grid: folder has right-click menu; preview_folder sets PinTile::preview_folder.
+    st.lifted = Some("a".into());
+    st.folder_preview = Some("b".into());
+    let out = probe(&st);
+    assert!(out.spots.iter().any(|s| matches!(&s.alt, Act::Open(What::Menu(Menu::StartFolder(n))) if n == "Work")));
+    assert!(out.sprites.iter().any(|s| s.key == "start-pin:b" && matches!(s.draw, Drawn::PinTile { preview_folder: true, .. })));
+    assert!(out.sprites.iter().any(|s| s.key == "start-pin:a" && matches!(s.draw, Drawn::PinTile { lifted: true, preview_folder: false, .. })));
+
+    // Main grid: inline folder rename shows Field::FolderName and hides static folder label.
+    st.lifted = None;
+    st.folder_preview = None;
+    st.renaming_folder = Some("Work".into());
+    st.field = Some(Field::FolderName);
+    let out = probe(&st);
+    assert!(out.spots.iter().any(|s| matches!(s.act, Act::Field(Field::FolderName))));
+    assert!(out.sprites.iter().any(|s| s.key == "start-folder:Work" && matches!(s.draw, Drawn::FolderTile { editing: true, .. })));
+
+    // Open folder: clicking title renames when idle; dragging restores full-width back/ungroup bar.
+    st.renaming_folder = None;
+    st.field = Some(Field::Search);
+    st.folder = Some("Work".into());
+    let idle = probe(&st);
+    assert!(idle.spots.iter().any(|s| matches!(&s.act, Act::RenameFolder(n) if n == "Work")));
+    assert!(idle.spots.iter().any(|s| matches!(s.act, Act::Folder(None))));
+
+    st.lifted = Some("c".into());
+    let dragging = probe(&st);
+    assert!(!dragging.spots.iter().any(|s| matches!(s.act, Act::RenameFolder(_))));
+    let back = dragging.spots.iter().find(|s| matches!(s.act, Act::Folder(None))).expect("back bar");
+    assert!(back.r.w > 400.0, "drag return bar must span the full header");
 }

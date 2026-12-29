@@ -682,6 +682,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Sound => tr("Sound"),
         Island::Discord => tr("Discord"),
         Island::Desktop => tr("Show desktop"),
+        Island::Notes => tr("Notes"),
         Island::Folder => tr("Folder"),
     }
 }
@@ -706,6 +707,7 @@ fn quick_tile_meta(tile: QuickTile) -> (char, &'static str, &'static str) {
         QuickTile::NightLight => (g::NIGHT, tr("Night light"), tr("Open Windows Night light settings")),
         QuickTile::Cast => (g::CAST, tr("Cast"), tr("Connect to a wireless display")),
         QuickTile::Accessibility => (g::ACCESS, tr("Accessibility"), tr("Open Windows accessibility settings")),
+        QuickTile::Notes => (g::NOTE, tr("Notes"), tr("Open notes")),
         QuickTile::Clipboard => (g::STASH, tr("Clipboard"), tr("Open clipboard history and emoji (Win+V)")),
         QuickTile::Desktop => (g::SCREEN, tr("Desktop"), tr("Minimise or restore all windows")),
         QuickTile::Lock => (g::LOCK, tr("Lock"), tr("Lock your Windows session")),
@@ -795,6 +797,7 @@ fn island_glyph(i: Island) -> char {
         Island::Sound => g::VOLUME[3],
         Island::Discord => g::HEADPHONES,
         Island::Desktop => g::SCREEN,
+        Island::Notes => g::NOTE,
         Island::Folder => g::FOLDER,
     }
 }
@@ -844,7 +847,8 @@ fn order(l: &mut List) {
 
 /// All islands that can be taken off, each with its switch under it. They keep their places here whether
 /// they are on the bar or not; those that are off are pale.
-fn switches(l: &mut List) {
+/// `out`: those that are on but have no room.
+fn switches(l: &mut List, out: &[Island]) {
     let columns = ((l.a.w - 16.0) / 108.0).floor().clamp(3.0, 5.0) as usize;
     const HIGH: f32 = 92.0;
     let all: Vec<Island> = Island::ALL.iter().copied().filter(|i| !matches!(i, Island::Tray | Island::Apps)).collect();
@@ -869,8 +873,15 @@ fn switches(l: &mut List) {
         ui.p.fill_gradient(q, 13.0, &[(0.0, tint.alpha(if on { 0.15 } else { 0.04 })), (1.0, c.card)], false);
         ui.p.stroke(q, 13.0, 1.0, if on { tint.alpha(0.23) } else { c.line });
         let ink = if on { c.text } else { c.faint };
-        ui.p.icon(island_glyph(i), rect(q.x, q.y + 9.0, q.w, 20.0), 18.0, if on { tint } else { c.faint });
-        ui.center(name, rect(q.x + 3.0, q.y + 33.0, q.w - 6.0, 18.0), fitting(ui.p, name, 12.0, 600, q.w - 6.0), 600, ink);
+        // Three lines where there are two otherwise, so that nothing moves when it comes and goes.
+        let tight = on && out.contains(&i);
+        let up = if tight { 4.0 } else { 0.0 };
+        ui.p.icon(island_glyph(i), rect(q.x, q.y + 9.0 - up, q.w, 20.0), 18.0, if on { tint } else { c.faint });
+        if tight {
+            let says = tr("No room");
+            ui.center(says, rect(q.x + 3.0, q.y + 43.0, q.w - 6.0, 14.0), fitting(ui.p, says, 10.5, 600, q.w - 6.0), 600, c.warn);
+        }
+        ui.center(name, rect(q.x + 3.0, q.y + 33.0 - 1.5 * up, q.w - 6.0, 18.0), fitting(ui.p, name, 12.0, 600, q.w - 6.0), 600, ink);
         ui.knob(rect(q.cx() - 21.0, q.bottom() - 32.0, 42.0, 23.0), on, name);
         ui.spot(q, name, 12.0, Act::Set(Rc::new(move |c| c.bar.show(i, !on)))).role = Role::Toggle(on);
         mark_switch(ui, defaults().bar.shows(i));
@@ -1134,7 +1145,11 @@ fn rows(l: &mut List, p: Page) {
             l.note(tr("Drag to reorder. Start and app icons always stay on the bar."));
             order(l);
             l.section(tr("What to show"));
-            switches(l);
+            let out = crate::layout::left_out(l.ui.st, l.ui.p.shared());
+            switches(l, &out);
+            if !out.is_empty() {
+                l.note(tr("Not all islands fit on the screen. Lower the size of the bar or the gap between islands, or take another one off."));
+            }
             let at = |to: DiscordPlace, on: bool| Rc::new(move |c: &mut Config| {
                 c.bar.discord = DiscordPlace::Island;
                 c.bar.show(Island::Discord, on);
@@ -1258,7 +1273,7 @@ fn rows(l: &mut List, p: Page) {
             if cfg.bar.quick_tiles != QuickTile::DEFAULT {
                 l.button(
                     tr("Reset tiles"),
-                    tr("Restore the default 8 quick settings buttons"),
+                    tr("Restore the default quick settings buttons"),
                     tr("Reset"),
                     Act::Set(Rc::new(|c| c.bar.quick_tiles = QuickTile::DEFAULT.to_vec())),
                 );
@@ -1353,6 +1368,12 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Alarms"));
             l.pick(tr("Snooze"), "", picks!(cfg.home.alarm_snooze, home.alarm_snooze; tr("5 min") => 5, tr("10 min") => 10, tr("15 min") => 15));
             l.note(tr("Alarms only ring while the PC is awake and the bar is running. They will not ring if the computer is turned off or asleep."));
+            l.section(tr("Notes"));
+            l.pick(tr("Text size"), "", picks!(cfg.home.note_size, home.note_size; "S" => 14, "M" => 16, "L" => 19));
+            let books = &st.notebook.books;
+            let name = books.iter().find(|b| b.id == cfg.home.note_book).or(books.first());
+            l.button(tr("Notebook for new notes"), name.map_or("", |b| &b.name), tr("Choose…"), Act::Open(What::Menu(Menu::DefaultBook(0))));
+            l.button(tr("Notes"), tr("Stored only on this PC"), tr("Open notes"), Act::Open(What::Notes));
         }
         Page::Clocks => {
             l.section(tr("Time format and second clock"));
@@ -1405,6 +1426,21 @@ fn rows(l: &mut List, p: Page) {
             } else {
                 l.row(tr("Search history"), tr("Nothing remembered yet"), 0.0);
             }
+            l.section(tr("Start right-click menu"));
+            l.note(tr("Choose which Windows items appear when right-clicking Start. Smooth Plus settings and refresh always stay."));
+            for item in StartMenuItem::ALL {
+                let label = super::menu::system_item_label(item, st.has_wt);
+                let on = cfg.search.shows_start_menu(item);
+                l.switch(label, "", on, true, Act::Set(Rc::new(move |c| c.search.toggle_start_menu(item))));
+            }
+            if cfg.search.has_hidden_start_menu() {
+                l.button(
+                    tr("Restore all items"),
+                    tr("Show all 17 Windows items again"),
+                    tr("Reset all"),
+                    Act::Set(Rc::new(|c| c.search.reset_start_menu())),
+                );
+            }
             l.section(tr("Good to know"));
             l.note(tr("Try 12 + 8, timer 10 or a search starting with yt, gh, wiki or maps."));
         }
@@ -1455,7 +1491,7 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::Keys => {
             l.section(tr("Shortcuts handled by Smooth Plus"));
-            l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+B, Win+N, Win+S, Win+Ctrl+V, Ctrl+Esc"), cfg.general.win_key, defaults().general.win_key, |c| c.general.win_key ^= true);
+            l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+B, Win+N, Win+Alt+N, Win+S, Win+Ctrl+V, Ctrl+Esc"), cfg.general.win_key, defaults().general.win_key, |c| c.general.win_key ^= true);
             l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del closes"), cfg.general.alt_tab, defaults().general.alt_tab, |c| c.general.alt_tab ^= true);
             l.toggle(tr("Volume keys"), tr("Show volume changes on the music island."), cfg.general.media_keys, defaults().general.media_keys, |c| c.general.media_keys ^= true);
             l.button("Win+V", tr("Manage clipboard history and screenshot search"), tr("Clipboard"), Act::Open(What::Settings(Page::Clipboard)));
@@ -1468,6 +1504,7 @@ fn rows(l: &mut List, p: Page) {
                 ("Win + A", tr("Quick settings")),
                 ("Win + B", tr("Apps in the background")),
                 ("Win + N", tr("Notifications")),
+                ("Win + Alt + N", tr("New note")),
                 ("Win + Ctrl + V", tr("Volume mixer")),
                 ("Win + V", tr("What you copied")),
                 ("Alt + Tab", tr("Switch windows")),
@@ -1615,11 +1652,14 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Delete custom themes"), "", cfg.confirm.theme, defaults().confirm.theme, |c| c.confirm.theme ^= true);
             l.toggle(tr("Delete app sets"), "", cfg.confirm.set, defaults().confirm.set, |c| c.confirm.set ^= true);
             l.toggle(tr("Clear clipboard"), "", cfg.confirm.stash_clear, defaults().confirm.stash_clear, |c| c.confirm.stash_clear ^= true);
+            l.toggle(tr("Delete notebooks"), "", cfg.confirm.delete_book, defaults().confirm.delete_book, |c| c.confirm.delete_book ^= true);
+            l.toggle(tr("Permanently delete notes"), "", cfg.confirm.erase_note, defaults().confirm.erase_note, |c| c.confirm.erase_note ^= true);
+            l.toggle(tr("Empty the notes bin"), "", cfg.confirm.empty_bin, defaults().confirm.empty_bin, |c| c.confirm.empty_bin ^= true);
             l.toggle(tr("Clear notifications"), "", cfg.confirm.notes_clear, defaults().confirm.notes_clear, |c| c.confirm.notes_clear ^= true);
         }
         Page::Backup => {
             l.section(tr("Backup and restore"));
-            l.button(tr("Create a backup"), tr("You choose the folder and the name"), tr("Save…"), Act::SaveFile);
+            l.button(tr("Create a backup"), tr("Includes notes. Choose the folder and file name."), tr("Save…"), Act::SaveFile);
             l.button(tr("Load from a file"), tr("The bar becomes what it was when the file was saved"), tr("Choose a file…"), Act::LoadFile);
             if st.before_file.is_some() {
                 l.button(tr("Go back to what it was before loading"), "", tr("Bring back"), Act::BeforeFile);
@@ -1627,7 +1667,7 @@ fn rows(l: &mut List, p: Page) {
             if !st.filed.is_empty() {
                 l.note(&st.filed);
             }
-            l.note(tr("Includes settings, themes, pins, app sets, tasks, events and screen time. Clipboard contents and search history stay on this PC."));
+            l.note(tr("Includes settings, themes, pins, app sets, tasks, events, notes and screen time. Clipboard contents and search history stay on this PC."));
         }
         Page::About => {
             l.section(smooth_core::NAME);
@@ -2443,6 +2483,9 @@ mod navigation_tests {
             "Hold the pointer at the edge",
             "How long to hold",
             "Hold the pointer at the bar's edge to bring it out without disturbing the game.",
+            "No room",
+            "Not all islands fit on the screen. Lower the size of the bar or the gap between islands, or take another one off.",
+            "Restore the default quick settings buttons",
         ] {
             assert!(smooth_core::i18n::known(key), "missing translation for {key}");
         }
@@ -2462,5 +2505,50 @@ mod navigation_tests {
             }
             assert!(seen.iter().all(|v| *v));
         }
+    }
+
+    #[test]
+    fn search_settings_lists_all_start_menu_toggles_and_shows_reset_only_when_hidden() {
+        use windows::Win32::System::WinRT::*;
+        let (_q, gfx) = unsafe {
+            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+            let q = CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+            .unwrap();
+            (q, smooth_compose::Gfx::new().unwrap())
+        };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.has_wt = true;
+        let ctx = Ctx { apps: 4, monitor: 0, w: 1280.0, h: 800.0, zoom: 1.0 };
+        let collect = |st: &State| -> Vec<Spot> {
+            let mut spots = vec![];
+            let _ = gfx.offscreen(760, 2200, 1.0, |p| {
+                let mut ui = Ui::new(p, st, ctx);
+                body(&mut ui, Page::Search);
+                spots = ui.out.spots;
+            });
+            spots
+        };
+
+        let all_on = collect(&st);
+        for item in StartMenuItem::ALL {
+            let label = super::super::menu::system_item_label(item, true);
+            assert!(all_on.iter().any(|s| s.label == label && matches!(s.role, Role::Toggle(true))), "missing {label}");
+        }
+        assert!(!all_on.iter().any(|s| s.label == tr("Reset all")), "reset button must be hidden by default");
+
+        st.cfg.search.set_start_menu(StartMenuItem::EventViewer, false);
+        let with_hidden = collect(&st);
+        let reset = with_hidden.iter().find(|s| s.label == tr("Reset all")).expect("reset button visible when hidden");
+        if let Act::Set(f) = &reset.act {
+            f(&mut st.cfg);
+        } else {
+            panic!("expected Act::Set on Reset all button");
+        }
+        assert!(!st.cfg.search.has_hidden_start_menu());
     }
 }

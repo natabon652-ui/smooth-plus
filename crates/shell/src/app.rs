@@ -35,6 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
+    NoteScroll,
+    NoteSave,
+    NoteUndo,
     Minute,
     Second,
     Discord,
@@ -52,6 +55,8 @@ pub enum Tick {
     Tip,
     Peek,
     PinBack,
+    /// Holding a dragged Start app over the centre of another app shows the folder backdrop.
+    PinFolder,
     /// The pointer left a preview.
     Unhover,
     /// Nothing has come of what was started.
@@ -281,6 +286,7 @@ const DEVICE_POLL: Duration = Duration::from_secs(60);
 pub struct Unsaved {
     pub config: bool,
     pub todos: bool,
+    pub notebook: bool,
     pub own: bool,
     pub stash: bool,
     pub emoji: bool,
@@ -636,6 +642,7 @@ impl App {
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
+        st.has_wt = util::has_windows_terminal();
         let to = Services {
             audio: audio::start(link.post(Msg::Sound), link.post(Msg::AppVolume)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
@@ -735,6 +742,11 @@ impl App {
         };
         a.tidy();
         a.look();
+        a.st.notebook = store::load(&file("notes.json"));
+        if a.st.notebook.tidy(None) {
+            a.unsaved.notebook = true;
+            a.after(Tick::Save, 500);
+        }
         a.windows();
         a.build(false)?;
         a.take_over();
@@ -1062,6 +1074,10 @@ impl App {
         if self.st.toast.is_none() || self.st.ringing.is_some() {
             return false;
         }
+        if self.st.toast.as_ref().is_some_and(|t| matches!(t.to, To::Memo(_)))
+            && self.shown.panel.as_ref().is_some_and(|p| p.hosts == Some(Island::Pill)) {
+            return true;
+        }
         // What comes in the meantime is shown when the answer is done.
         if self.st.answering() {
             return true;
@@ -1144,6 +1160,12 @@ impl App {
                     self.snapshot_session();
                 }
                 self.check_alarms();
+                if self.st.notebook.expire(self.st.now) {
+                    self.st.note_rows();
+                    self.unsaved.notebook = true;
+                    self.after(Tick::Save, 500);
+                    self.dirty |= topic::VIEW;
+                }
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
             }
             Tick::Discord => {
@@ -1228,6 +1250,7 @@ impl App {
                 }
                 if self.st.toast.as_ref().is_some_and(|t| t.timer.expired(now)) {
                     self.st.toast = None;
+                    self.remind_note(self.st.now);
                 }
                 if self.st.replying.as_ref().is_some_and(|r| matches!(r.stage, ReplyStage::Sent(t) if t <= now)) {
                     self.st.replying = None;
@@ -1262,6 +1285,13 @@ impl App {
                 }
             }
             Tick::Haul => self.haul(),
+            Tick::NoteSave => self.save_notes(),
+            Tick::NoteUndo => {
+                self.st.pad.undo = None;
+                self.st.gentle = true;
+                self.dirty |= topic::VIEW;
+            }
+            Tick::NoteScroll => self.note_scroll(),
             Tick::Look => {
                 self.look_around();
                 self.after(Tick::Look, 2000);
@@ -1288,6 +1318,7 @@ impl App {
                 }
             }
             Tick::PinBack => self.pin_back(),
+            Tick::PinFolder => self.pin_folder(),
             Tick::Unhover => {
                 if self.soft {
                     self.close(false);
@@ -1504,6 +1535,7 @@ impl App {
                 self.after(Tick::Cover, 1500);
             }
             Ev::Ending => {
+                self.leave_note();
                 self.stop_peek();
                 self.ending = true;
                 self.cancel(Tick::Session);
@@ -2297,6 +2329,7 @@ impl App {
             }
             if self.shown.panel.as_ref().is_some_and(|p| p.monitor == id) {
                 self.stop_peek();
+                if self.panel() == Some(&What::Notes) { self.save_notes(); }
                 reopen_panel = self.shown.panel.take();
             }
             if self.shown.menu.as_ref().is_some_and(|p| p.monitor == id) {
@@ -2350,6 +2383,10 @@ impl App {
     }
 
     pub fn start_over(&mut self) {
+        if self.panel() == Some(&What::Notes) {
+            self.leave_note();
+            self.set_field(None);
+        }
         self.stop_peek();
         self.edge_hold = EdgeHold::Idle;
         let (desk, desk_at) = (self.shown.desk.take(), self.shown.desk_at);
@@ -3503,7 +3540,7 @@ impl App {
         if fresh {
             self.switch_cursor = matches!(what, What::Switcher).then(|| self.pointer());
         }
-        if fresh || was {
+        if fresh || was || what == What::Notes {
             self.prepare(&what);
         }
         if self.viewing_notes() {
@@ -3519,6 +3556,9 @@ impl App {
             self.cancel_reply_quiet();
         }
         self.stop_peek();
+        if self.panel() == Some(&What::Notes) && what != What::Notes {
+            self.leave_note();
+        }
         let mut p = Panel::new(what, monitor, from);
         p.grows = crate::overlay::grows_from(&self.st, &p.what);
         p.hosts = crate::overlay::hosted_by(&self.st, &p.what);
@@ -3546,8 +3586,16 @@ impl App {
         match w {
             What::Start => {
                 self.st.drafts.insert(Field::Search, TextBox::default());
+                self.st.drafts.remove(&Field::FolderName);
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.st.folder = None;
+                self.st.renaming_folder = None;
+                self.st.folder_error = None;
+                self.st.pin_preview = None;
+                self.st.pin_drop = None;
+                self.st.folder_preview = None;
+                self.st.pin_land.set(None);
+                self.st.cargo_instant.set(false);
                 self.st.letters = false;
                 self.st.jump.set(None);
                 self.set_field(Some(Field::Search));
@@ -3556,6 +3604,7 @@ impl App {
                     jobs::recent(&self.link);
                 }
             }
+            What::Notes => self.open_notes(),
             What::Clips => self.open_clips(),
             What::Home => {
                 self.st.day = self.st.today();
@@ -3602,6 +3651,9 @@ impl App {
                     self.st.autostart = crate::install::autostart();
                 }
                 self.st.claude_ready = crate::install::claude_ready();
+                if !self.run.hands_off {
+                    self.st.has_wt = util::has_windows_terminal();
+                }
             }
             _ => {}
         }
@@ -3613,6 +3665,7 @@ impl App {
         self.close_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
+        if p.what == What::Notes { self.leave_note(); }
         if self.st.home_replying() {
             self.cancel_reply_quiet();
         }
@@ -3620,6 +3673,18 @@ impl App {
         if !self.soft || self.shown.desk.is_none() {
             self.commit_field();
             self.set_field(None);
+        }
+        if p.what == What::Start {
+            self.cancel(Tick::PinBack);
+            self.cancel(Tick::PinFolder);
+            self.st.renaming_folder = None;
+            self.st.folder_error = None;
+            self.st.pin_preview = None;
+            self.st.pin_drop = None;
+            self.st.folder_preview = None;
+            self.st.pin_land.set(None);
+            self.st.cargo_instant.set(false);
+            self.st.drafts.remove(&Field::FolderName);
         }
         self.forget_password();
         if matches!(p.what, What::Welcome(_)) && !self.st.trial && !self.st.cfg.general.welcomed {
@@ -3650,6 +3715,9 @@ impl App {
         }
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, from: Rect) {
+        if matches!(what, What::Menu(Menu::System)) && !self.run.hands_off {
+            self.st.has_wt = util::has_windows_terminal();
+        }
         self.stop_peek();
         self.clear_app_volume();
         self.clear_tray_menu();
@@ -4101,6 +4169,7 @@ impl App {
             self.unsaved.alarms = true;
             self.after(Tick::Save, 400);
         }
+        if self.st.ring_next.is_empty() { self.remind_note(local_now); }
         // One at a time. One that nobody has turned off and that has gone quiet makes room for the next.
         match &self.st.ringing {
             _ if self.st.ring_next.is_empty() => return,
@@ -4389,6 +4458,7 @@ impl App {
             return;
         }
         self.set_field(None);
+        self.save_notes();
         let text = save.then(|| (format!("{} {}.toml", smooth_core::NAME, self.st.today().key()), self.all_settings()));
         self.choosing = true;
         self.aside();
@@ -4403,7 +4473,7 @@ impl App {
             let bytes = std::fs::read(p).ok().filter(|b| b.len() < 4 << 20)?;
             Some((id.clone(), Image::new(&p.file_name()?.to_string_lossy(), &bytes)))
         };
-        let more = More { made: st.today().key(), todos: st.todos.clone(), events: st.own.clone(), screen: st.screen.clone(), pictures: st.cfg.bar.icons.iter().filter_map(picture).collect() };
+        let more = More { made: st.today().key(), todos: st.todos.clone(), notes: Some(st.notebook.clone()), events: st.own.clone(), screen: st.screen.clone(), pictures: st.cfg.bar.icons.iter().filter_map(picture).collect() };
         backup::write(&st.cfg, &more).unwrap_or_default()
     }
     /// Take everything over from such a file. Anything else changes nothing.
@@ -4424,12 +4494,21 @@ impl App {
             }
         }
         cfg.general.welcomed = true;
-        more.join(&mut self.st.todos, &mut self.st.own, &mut self.st.screen);
+        self.merge_notes(more);
         (self.unsaved.todos, self.unsaved.own, self.unsaved.screen) = (true, true, true);
         self.st.before_file = Some(self.st.cfg.clone());
         self.replace_settings(cfg);
         self.st.filed = tr("Everything has been loaded from the file").into();
     }
+    fn merge_notes(&mut self, more: smooth_core::backup::More) {
+        self.leave_note();
+        self.unsaved.notebook |= more.notes.is_some();
+        more.join(&mut self.st.todos, &mut self.st.own, &mut self.st.screen, &mut self.st.notebook);
+        self.unsaved.notebook |= self.st.notebook.expire(self.st.now);
+        self.st.note_rows();
+        self.save_notes();
+    }
+
     /// Other settings altogether, kept at once.
     pub fn replace_settings(&mut self, mut cfg: Config) {
         // Permission for this machine is never imported from a backup.
@@ -4463,6 +4542,10 @@ impl App {
             // What is unsaved stays marked, so that it is written if the bar is kept.
             return;
         }
+        if self.unsaved.notebook && !self.waiting(Tick::NoteSave) {
+            self.save_notes();
+        }
+        let notebook = std::mem::take(&mut self.unsaved.notebook);
         let u = std::mem::take(&mut self.unsaved);
         let st = &self.st;
         let mut ok = true;
@@ -4507,9 +4590,11 @@ impl App {
             self.unsaved = u;
             self.later(Tick::Save, 30_000);
         }
+        self.unsaved.notebook = notebook;
     }
 
     pub fn quit(&mut self) {
+        self.leave_note();
         self.stop_peek();
         self.quit = true;
         self.st.discord.stop();
@@ -4547,6 +4632,7 @@ impl App {
         self.start_helper();
     }
     fn leave(&mut self) {
+        self.leave_note();
         self.controller.stop();
         self.stop_peek();
         keys::recording(false);
@@ -5062,6 +5148,207 @@ mod tests {
         (app, notes_rx, queue)
     }
 
+    #[test]
+    fn notes_survive_close_and_switch_but_blank_drafts_do_not() {
+        use crate::notes::{Action::*, Shelf};
+        let (mut app, _, _queue) = test_app();
+        let book = app.st.notebook.add_book("Trips".into());
+        app.open(What::Notes, Some(1), None);
+        app.memo_action(Browse(Shelf::Book(book)), 1);
+        app.memo_action(New, 1);
+        let id = app.st.pad.current.unwrap();
+        app.st.area.edit.insert("hello\nworld");
+        app.st.area.edit.place(3, false);
+        app.st.pad.scroll.set(96.);
+        app.close(false);
+        let changed = app.st.memo(id).unwrap().changed;
+        app.open(What::Notes, Some(1), None);
+        assert_eq!(app.st.pad.current, Some(id));
+        assert!(app.st.pad.shelf == Shelf::Book(book));
+        assert_eq!(app.st.pad.scroll.get(), 96.);
+        assert_eq!(app.st.area.edit.caret(), 3);
+        app.st.area.edit.undo();
+        assert!(app.st.area.edit.is_empty());
+        app.st.area.edit.redo();
+        app.memo_action(New, 1);
+        assert_eq!(app.st.memo(id).unwrap().changed, changed);
+        app.st.area.edit.undo();
+        assert!(app.st.area.edit.is_empty());
+        app.close(false);
+        assert_eq!(app.st.notebook.notes.len(), 1);
+        app.open(What::Notes, Some(1), None);
+        app.memo_action(Trash, 1);
+        assert_eq!(app.st.pad.undo, Some(id));
+        assert!(app.st.memo(id).unwrap().removed.is_some());
+        app.memo_action(Restore(id), 1);
+        assert!(app.st.memo(id).unwrap().removed.is_none());
+        assert_eq!(app.st.area.edit.text(), "hello\nworld");
+        app.memo_action(DeleteBook(book), 1);
+        assert!(app.st.memo(id).unwrap().removed.is_some());
+        assert!(!app.st.notebook.books.iter().any(|b| b.id == book));
+    }
+
+    #[test]
+    fn note_search_and_missed_reminder_open_by_id_without_history() {
+        use crate::notes::Action;
+        let (mut app, _, _queue) = test_app();
+        let id = app.st.notebook.add(1, 1);
+        let n = app.st.notebook.get_mut(id).unwrap();
+        n.text = "Weekend\nsecretword".into();
+        n.remind = Some(2);
+        let other = app.st.notebook.add(1, 9);
+        app.st.notebook.get_mut(other).unwrap().text = "Other".into();
+        app.remind_note(42);
+        assert_eq!(app.st.toast.take().unwrap().to, To::Memo(id));
+        app.remind_note(43);
+        assert!(app.st.toast.is_none());
+        let h = crate::search::results(&app.st, "secretword").into_iter().next().unwrap();
+        assert!(h.key.is_none());
+        assert!(matches!(h.act, Act::Memo(Action::Open(i)) if i == id));
+        app.act(h.act, app.keyboard());
+        assert_eq!(app.st.pad.current, Some(id));
+        assert_eq!(app.st.area.edit.text(), "Weekend\nsecretword");
+    }
+
+    #[test]
+    fn only_a_successful_note_write_clears_the_pending_status() {
+        let (mut app, _, _queue) = test_app();
+        app.memo_action(crate::notes::Action::New, 1);
+        app.st.area.edit.insert("Hello");
+        app.edited(Field::Note);
+        assert!(app.waiting(Tick::NoteSave) && app.st.pad.pending);
+        app.note_save_result(Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(app.st.pad.failed && app.unsaved.notebook && app.waiting(Tick::NoteSave));
+        app.note_save_result(Ok(()));
+        assert!(!app.st.pad.failed && !app.st.pad.pending && !app.unsaved.notebook && !app.waiting(Tick::NoteSave));
+        app.edited(Field::Note);
+        assert!(!app.waiting(Tick::NoteSave));
+    }
+
+    #[test]
+    fn restoring_notes_preserves_open_edits_and_both_versions() {
+        let (mut app, _, _queue) = test_app();
+        let id = app.st.notebook.add(1, 123);
+        app.st.notebook.get_mut(id).unwrap().text = "first".into();
+        let backup = app.all_settings();
+        app.open(What::Notes, Some(1), None);
+        app.st.area.edit.select_all();
+        app.st.area.edit.insert("current");
+        app.merge_notes(smooth_core::backup::read(&backup).unwrap().1);
+        assert_eq!(app.st.memo(id).unwrap().text, "current");
+        assert_eq!(app.st.area.edit.text(), "current");
+        assert_ne!(app.st.notebook.find("first")[0].id, id);
+        app.close(false);
+        assert_eq!(app.st.notebook.notes.len(), 2);
+    }
+
+    #[test]
+    fn note_panels_and_menus_fit_each_edge() {
+        use crate::ui::{Ctx, Ui};
+        use crate::{layout, views};
+        use smooth_core::config::Edge;
+        let (mut app, _, _queue) = test_app();
+        let st = &mut app.st;
+        let id = st.notebook.add(1, 123);
+        st.notebook.get_mut(id).unwrap().text = "Title\n☐ item".into();
+        st.note_rows();
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            st.cfg.bar.edge = edge;
+            for width in [480., 590., 780., 850., 1280.] {
+                let mut ctx = Ctx { apps: 0, monitor: 1, w: width, h: 480., zoom: 1. };
+                let host = crate::overlay::hosted_by(st, &What::Notes).unwrap();
+                assert_eq!(host, Island::Notes);
+                let sh = &app.gfx.shared;
+                let size = views::size(st, sh, layout::beside(st, ctx, host), &What::Notes);
+                let (_, page) = layout::around(st, sh, &mut ctx, host, size).unwrap();
+                assert!(page.x >= 0. && page.right() <= width && page.y >= 0. && page.bottom() <= ctx.h, "{edge:?} {page:?}");
+                for detail in [false, true] {
+                    st.pad.detail = detail;
+                    app.gfx.offscreen(page.w.ceil() as u32, page.h.ceil() as u32, 1., |p| {
+                        let mut ui = Ui::new(p, st, ctx);
+                        views::notes::draw(&mut ui);
+                        let mut areas: Vec<_> = ui.out.spots.iter().map(|s| s.r).collect();
+                        if let Some((r, _)) = ui.out.body { areas.push(r); }
+                        let text = ui.out.edits.iter().any(|e| e.0 == Field::Note);
+                        assert_eq!(text, page.w >= 560. || detail);
+                        assert_eq!(ui.out.body.is_some(), page.w >= 560. || !detail);
+                        for (i, a) in areas.iter().enumerate() {
+                            assert!(a.x >= 0. && a.y >= 0. && a.right() <= page.w && a.bottom() <= page.h);
+                            for b in &areas[..i] {
+                                assert!(a.x >= b.right() || b.x >= a.right() || a.y >= b.bottom() || b.y >= a.bottom(), "{edge:?}: {a:?}, {b:?}");
+                            }
+                        }
+                        for m in [Menu::Remind(id), Menu::EmptyBin, Menu::EraseNote(id)] {
+                            let size = views::size(st, sh, ctx, &What::Menu(m));
+                            for from in [areas[0], *areas.last().unwrap()] {
+                                let r = layout::by_button(st, ctx, from.offset(page.x, page.y), size, 7.);
+                                assert!(r.x >= 0. && r.right() <= width && r.y >= 0. && r.bottom() <= ctx.h);
+                                assert_eq!((r.w, r.h), size);
+                            }
+                        }
+                    }).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn note_editing_uses_visual_rows_and_publishes_the_plain_text() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        use smooth_core::config::Edge;
+        use crate::ui::{Ctx, Role, Ui};
+        let (mut app, _, _queue) = test_app();
+        app.set_field(Some(Field::Note));
+        let sample = "Header\nabcdef\nx\nabcdef\n☑ item\n👩‍👩‍👧\n";
+        app.st.area.edit.insert(sample);
+        let draw = |app: &App| {
+            let ctx = Ctx { apps: 0, monitor: 1, w: 240., h: 104., zoom: 1. };
+            app.gfx.offscreen(240, 104, 1., |p| {
+                let mut ui = Ui::new(p, &app.st, ctx);
+                ui.area(rect(0., 0., 240., 104.), Field::Note, "Notes");
+                assert!(matches!(ui.out.spots[0].role, Role::Field));
+                let c = ui.out.caret.unwrap();
+                assert!(c.y >= 4. && c.bottom() <= 100.01);
+            }).unwrap();
+        };
+        for edge in [Edge::Top, Edge::Left, Edge::Right, Edge::Bottom] {
+            app.st.cfg.bar.edge = edge;
+            for dark in [true, false] {
+                app.st.pal = smooth_core::color::Palette::new(dark, app.st.accent, 0.5);
+                draw(&app);
+            }
+        }
+        assert!(app.st.area.offset() > 0.);
+        app.st.area.edit.place(11, false);
+        app.note_key(VK_DOWN, false, false);
+        assert_eq!(app.st.area.edit.caret(), 15);
+        app.note_key(VK_DOWN, false, false);
+        assert_eq!(app.st.area.edit.caret(), 20);
+        app.note_key(VK_HOME, false, false);
+        app.note_key(VK_END, false, true);
+        assert_eq!(app.st.area.edit.selected(), "abcdef");
+        app.note_key(VK_NEXT, false, false);
+        assert!(app.st.area.edit.caret() >= sample.chars().count() - 1);
+        app.note_key(VK_PRIOR, false, false);
+        assert!(app.st.area.edit.caret() < 22);
+        app.note_key(VK_HOME, true, false);
+        draw(&app);
+        assert_eq!(app.st.area.offset(), 0.);
+        app.note_key(VK_END, true, true);
+        assert_eq!(app.st.area.edit.selected(), sample);
+        app.note_key(VK_TAB, false, false);
+        app.note_key(VK_RETURN, false, false);
+        assert_eq!(app.st.draft(Field::Note), "    \n");
+        app.note_key(VK_Z, true, false);
+        app.note_key(VK_Z, true, true);
+        assert_eq!(app.st.draft(Field::Note), "    \n");
+        app.note_key(VK_Z, true, false);
+        app.note_key(VK_Z, true, false);
+        assert_eq!(app.st.draft(Field::Note), sample);
+        app.note_key(VK_Y, true, false);
+        assert_eq!(app.st.draft(Field::Note), "    ");
+    }
+
     fn reply_note(id: u32, title: &str, body: &str) -> notify::Note {
         notify::Note {
             id,
@@ -5267,5 +5554,115 @@ mod tests {
         let resumed_frac = app.st.toast.as_ref().unwrap().timer.fraction(Instant::now());
         assert!(app.st.toast.as_ref().unwrap().timer.until.is_some());
         assert!((resumed_frac - held_frac).abs() < 0.05, "resumed {resumed_frac} jumped from held {held_frac}");
+    }
+
+    #[test]
+    fn shot_dismiss_clears_pill_without_removing_stash_or_breaking_drag() {
+        let (mut app, _, _queue) = test_app();
+        let pic = smooth_core::stash::Picture { w: 640, h: 360, bytes: 1234, shot: true };
+        app.st.stash.push(StashKind::Image("shot-keep.png".into()), 100, Some(pic));
+        let id = app.st.stash.items[0].id;
+        app.st.shot = Some(Shot { id, until: Instant::now() + Duration::from_secs(60), away: false });
+        assert_eq!(app.st.pill(), Pill::Shot);
+
+        let at = crate::acts::At { monitor: 1, slot: Slot::Bar(Island::Pill), from: Rect::default(), x: 0.0, y: 0.0 };
+        app.act(Act::ShotDismiss, at);
+        assert!(app.st.shot.is_none());
+        assert_ne!(app.st.pill(), Pill::Shot);
+        assert!(app.shown.panel.is_none());
+        assert!(app.st.stash.get(id).is_some());
+        assert_eq!(app.st.stash.items.len(), 1);
+        assert_ne!(app.dirty & topic::PILL, 0);
+
+        // When the screenshot is being dragged away (`away: true` without an incoming flight), dismiss does not disrupt it.
+        app.st.shot = Some(Shot { id, until: Instant::now() + Duration::from_secs(60), away: true });
+        app.act(Act::ShotDismiss, at);
+        assert!(app.st.shot.is_some());
+        assert!(app.st.stash.get(id).is_some());
+
+        // While flying into the pill (`Tick::Land` pending), dismiss cancels the flight cleanly and keeps the stash item.
+        app.at(Tick::Land, Instant::now() + Duration::from_secs(1));
+        app.act(Act::ShotDismiss, at);
+        assert!(app.st.shot.is_none());
+        assert!(!app.waiting(Tick::Land));
+        assert!(app.st.stash.get(id).is_some());
+    }
+
+    #[test]
+    fn start_folder_rename_escape_open_folder_and_ungroup_work_cleanly() {
+        use crate::views::start::{self, PinDrop, RenameError};
+        let (mut app, _, _queue) = test_app();
+        app.st.cfg.bar.start_pins = Some(["folder:Папка|a|b", "folder:Игры|c|d", "e"].map(String::from).to_vec());
+
+        // Start renaming "Папка": text is selected in full.
+        app.start_folder_rename("Папка".into());
+        assert_eq!(app.st.renaming_folder.as_deref(), Some("Папка"));
+        assert_eq!(app.st.field, Some(Field::FolderName));
+        let tb = app.st.drafts.get(&Field::FolderName).unwrap();
+        assert_eq!(tb.selected(), "Папка");
+
+        // Taken name shows hint and keeps field open.
+        app.st.drafts.insert(Field::FolderName, TextBox::new("Игры"));
+        assert!(!app.finish_folder_rename());
+        assert_eq!(app.st.folder_error, Some(RenameError::Taken));
+        assert_eq!(app.st.field, Some(Field::FolderName));
+        assert_eq!(app.st.renaming_folder.as_deref(), Some("Папка"));
+
+        // Pipe character shows hint and keeps field open.
+        app.st.drafts.insert(Field::FolderName, TextBox::new("Bad|Name"));
+        assert!(!app.finish_folder_rename());
+        assert_eq!(app.st.folder_error, Some(RenameError::Invalid));
+        assert_eq!(app.st.field, Some(Field::FolderName));
+
+        // Empty name leaves the previous name and closes the field.
+        app.st.drafts.insert(Field::FolderName, TextBox::new("   "));
+        assert!(app.finish_folder_rename());
+        assert!(app.st.renaming_folder.is_none());
+        assert_eq!(start::folders(&start::saved_pinned(&app.st)), vec!["Папка", "Игры"]);
+
+        // Escape key keeps the previous name without closing Start.
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        app.start_folder_rename("Папка".into());
+        app.st.drafts.insert(Field::FolderName, TextBox::new("Другое"));
+        app.input(Ev::Key(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0));
+        assert!(app.st.renaming_folder.is_none());
+        assert!(app.shown.panel.is_some());
+        assert_eq!(app.st.field, Some(Field::Search));
+        assert_eq!(start::folders(&start::saved_pinned(&app.st)), vec!["Папка", "Игры"]);
+
+        // Renaming an open folder updates st.folder key too so it stays open.
+        app.st.folder = Some("Папка".into());
+        app.start_folder_rename("Папка".into());
+        app.st.drafts.insert(Field::FolderName, TextBox::new("  Работа  "));
+        assert!(app.finish_folder_rename());
+        assert_eq!(app.st.folder.as_deref(), Some("Работа"));
+        assert_eq!(start::saved_pinned(&app.st), ["folder:Работа|a|b", "folder:Игры|c|d", "e"]);
+
+        // Ungrouping an open folder closes it and restores apps in order at its position.
+        let at = crate::acts::At { monitor: 1, slot: Slot::Pop, from: Rect::default(), x: 0.0, y: 0.0 };
+        app.act(Act::UngroupFolder("Работа".into()), at);
+        assert!(app.st.folder.is_none());
+        assert_eq!(start::saved_pinned(&app.st), ["a", "b", "folder:Игры|c|d", "e"]);
+
+        // Tick::PinFolder enables folder_preview only while holding over the target's centre.
+        let saved_before = start::saved_pinned(&app.st);
+        app.st.lifted = Some("a".into());
+        app.st.pin_drop = Some(PinDrop::MakeFolder("b".into()));
+        app.grab = crate::input::Grab::Pin("a".into(), 1, Slot::Pop);
+        app.tick(Tick::PinFolder);
+        assert_eq!(app.st.folder_preview.as_deref(), Some("b"));
+
+        // Escape while dragging a pin cancels preview and restores saved pins unchanged.
+        app.st.pin_preview = Some(["b", "a", "folder:Игры|c|d", "e"].map(String::from).to_vec());
+        app.after(Tick::PinFolder, 250);
+        app.after(Tick::PinBack, 400);
+        app.input(Ev::Key(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0));
+        assert!(app.st.lifted.is_none());
+        assert!(app.st.pin_preview.is_none());
+        assert!(app.st.pin_drop.is_none());
+        assert!(app.st.folder_preview.is_none());
+        assert!(!app.waiting(Tick::PinFolder));
+        assert!(!app.waiting(Tick::PinBack));
+        assert_eq!(start::saved_pinned(&app.st), saved_before);
     }
 }

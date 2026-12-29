@@ -86,6 +86,23 @@ pub fn read(owner: isize) -> Option<Clip> {
     read_changed(owner, &mut 0)
 }
 
+/// Explicit plain-text paste. Don't read bitmap data or apply the history's byte limit.
+/// Two UTF-16 units per scalar (also enough for CRLF), plus one to detect truncation.
+pub fn paste_text(owner: isize, limit: usize) -> Option<String> {
+    unsafe {
+        let _open = Open::new(owner)?;
+        let g = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0);
+        let p = GlobalLock(g) as *const u16;
+        if p.is_null() {
+            return None;
+        }
+        let n = (GlobalSize(g) / 2).min(limit.saturating_add(1).saturating_mul(2));
+        let text = crate::util::text(std::slice::from_raw_parts(p, n));
+        let _ = GlobalUnlock(g);
+        (!text.is_empty()).then_some(text)
+    }
+}
+
 /// Several notifications may refer to the same clipboard contents. Check while
 /// open, before copying or decoding a potentially large bitmap. Zero is unknown.
 pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {

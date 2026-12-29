@@ -364,6 +364,7 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
             Q::NightLight => (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
             Q::Cast => (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
             Q::Accessibility => (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
+            Q::Notes => (g::NOTE, tr("Notes"), None, Act::Open(What::Notes)),
             Q::Clipboard => (g::STASH, tr("Clipboard"), None, Act::Open(What::Clips)),
             Q::Desktop => (g::SCREEN, tr("Desktop"), Some(!st.desktop.is_empty()), Act::ShowDesktop),
             Q::Lock => (g::LOCK, tr("Lock"), None, st.session_act(Session::Lock)),

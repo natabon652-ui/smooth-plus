@@ -21,6 +21,9 @@ const SHOT_H: f32 = 34.0;
 const SHOT_GAP: f32 = 6.0;
 /// How tall it is at least in a bar at the side.
 const SHOT_TALL: f32 = 50.0;
+/// The cover in full media view, and the minimum size of a spinning record disc.
+const MEDIA_ART: f32 = 30.0;
+const SIDE_MEDIA_ART: f32 = 32.0;
 pub const SHOT_ROUND: f32 = 10.0;
 pub const CODE_SIZE: (f32, f32) = (400.0, 196.0);
 pub const APP_VOLUME_SIZE: (f32, f32) = (264.0, 62.0);
@@ -127,14 +130,14 @@ pub fn draw(ui: &mut Ui, i: Island) {
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
         let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
-        s.alt = Act::Open(What::Menu(Menu::Bar));
+        s.alt = Act::Open(What::Menu(if i == Island::Notes { Menu::NotesBar } else { Menu::Bar }));
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
         s.tip = match i {
             Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
             Island::Language => Some(s.detail.clone()),
-            Island::Desktop => Some(whole.0.clone()),
+            Island::Notes | Island::Desktop => Some(whole.0.clone()),
             Island::Folder => Some(if column { whole.0.clone() } else { st.bar_folder_root() }),
             Island::Pill if column => Some(match st.pill() {
                 Pill::Idle => greeting(st),
@@ -209,6 +212,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 Some((
                     format!("{}: {}. {}", t.note.app, t.note.title, t.note.body),
                     match &t.to {
+                        To::Memo(id) => Act::Memo(crate::notes::Action::Open(*id)),
                         To::Sender => Act::NoteOpen(t.note.id),
                         To::Thread(id) => Act::Agent(id.clone()),
                         To::Update => Act::Open(What::Update),
@@ -227,6 +231,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             _ => Some((tr("Home").to_string(), Act::Toggle(What::Home))),
         },
         Island::Language => st.typing_in().map(|_| (tr("Keyboard language").to_string(), Act::NextLanguage)),
+        Island::Notes => Some((tr("Notes").into(), Act::Toggle(What::Notes))),
         Island::Desktop => Some((if st.desktop.is_empty() { tr("Show desktop") } else { tr("Restore windows") }.to_string(), Act::ShowDesktop)),
         Island::Folder => Some((st.bar_folder_name(), Act::Toggle(What::Widget(Island::Folder)))),
         Island::Sound => w("Volume mixer"),
@@ -523,8 +528,8 @@ fn side_pill(f: &mut Flow, st: &State, ctx: Ctx) {
         Pill::Media => {
             let Some(t) = &st.track else { return };
             f.gap(8.0);
-            f.add(32.0, |ui, r| {
-                let b = r.center(32.0, 32.0);
+            f.add(SIDE_MEDIA_ART, |ui, r| {
+                let b = r.center(SIDE_MEDIA_ART, SIDE_MEDIA_ART);
                 match &st.cover {
                     Some(k) if st.cfg.bar.music_record => ui.out.record = Some((b, RecordArt::Cover(k.1.clone()))),
                     Some(k) => ui.p.image(&k.1, b, 10.0, 1.0),
@@ -599,7 +604,9 @@ fn side_pill(f: &mut Flow, st: &State, ctx: Ctx) {
             f.add(place.h, |ui, r| shot_picture(ui, st, r.center(place.w, place.h)));
             f.gap(2.0);
             f.caption(tr("Shot"), 10.0, c.text);
-            f.gap(9.0);
+            f.gap(4.0);
+            shot_dismiss(f);
+            f.gap(5.0);
         }
         Pill::Next(i) => {
             let min = (st.events[i].start - st.now + 59) / 60;
@@ -622,6 +629,10 @@ fn side(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             if let Some(l) = st.typing_in() {
                 f.add(44.0, |ui, r| ui.center(&l.short, r, 12.0, 600, c.text));
             }
+            return;
+        }
+        Island::Notes => {
+            f.add(H, |ui, r| ui.p.icon(g::NOTE, r, 16., c.text));
             return;
         }
         Island::Desktop => {
@@ -851,6 +862,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             f.gap(11.0);
             f.add(w, |ui, r| ui.center(&l.short, r, 12.5, 600, c.text));
             return f.gap(11.0);
+        }
+        Island::Notes => {
+            f.add(H, |ui, r| ui.p.icon(g::NOTE, r, 16., c.text));
+            return;
         }
         Island::Desktop => {
             let col = if st.desktop.is_empty() { c.text } else { c.accent };
@@ -1089,7 +1104,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         let a = r.center(36.0, 32.0);
         ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
-        s.alt = Act::Open(What::Menu(Menu::Power));
+        s.alt = Act::Open(What::Menu(Menu::System));
         s.pic = Some(START.into());
     });
     let tasks = st.tasks_on(ctx.monitor);
@@ -1205,6 +1220,17 @@ fn shot_picture(ui: &Ui, st: &State, r: Rect) {
     }
 }
 
+fn shot_dismiss(f: &mut Flow) {
+    let c = f.c;
+    f.add(30.0, |ui, r| {
+        let box_r = r.center(30.0, 30.0);
+        let fill = c.text.alpha(if c.dark { 0.10 } else { 0.07 });
+        ui.p.circle(box_r.cx(), box_r.cy(), 13.0, fill);
+        ui.p.icon(g::CLOSE, box_r, 11.5, c.text.alpha(0.78));
+        ui.icon_spot(box_r, tr("Dismiss"), 15.0, Act::ShotDismiss);
+    });
+}
+
 fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     if st.small() {
@@ -1214,12 +1240,15 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
             f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color_on(st, c))));
             return f.gap(11.0);
         }
+        let playing = st.track.is_some() && st.pill() == Pill::Media;
+        let cover = st.cover.as_ref().filter(|_| playing && st.cfg.bar.music == Music::Cover);
+        let record = st.cfg.bar.music_record && (cover.is_some() || playing && st.cfg.bar.music == Music::Small);
         let icon = st.cfg.bar.icon_size;
+        let disc = if f.column { SIDE_MEDIA_ART } else { MEDIA_ART };
+        let size = if record { icon.max(disc) } else { icon };
         f.gap(11.0);
-        f.add(icon, |ui, r| {
-            let r = r.center(icon, icon);
-            let playing = st.track.is_some() && st.pill() == Pill::Media;
-            let cover = st.cover.as_ref().filter(|_| playing && st.cfg.bar.music == Music::Cover);
+        f.add(size, |ui, r| {
+            let r = r.center(size, size);
             if let Some(k) = cover {
                 if st.cfg.bar.music_record {
                     ui.out.record = Some((r, RecordArt::Cover(k.1.clone())));
@@ -1273,8 +1302,8 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
         Pill::Media => {
             let Some(t) = &st.track else { return };
             f.gap(8.0);
-            f.add(30.0, |ui, r| {
-                let r = r.center(30.0, 30.0);
+            f.add(MEDIA_ART, |ui, r| {
+                let r = r.center(MEDIA_ART, MEDIA_ART);
                 match &st.cover {
                     Some(k) if st.cfg.bar.music_record => ui.out.record = Some((r, RecordArt::Cover(k.1.clone()))),
                     Some(k) => ui.p.image(&k.1, r, 9.0, 1.0),
@@ -1457,6 +1486,7 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
             let (n, to) = (&t.note, &t.to);
             f.gap(16.0);
             f.add(32.0, |ui, r| match (to, smooth_core::color::Color::parse(&n.body)) {
+                (To::Memo(_), _) => ui.p.icon(g::NOTE, r, 20., c.accent),
                 (To::Devices(kind), _) => ui.p.icon(super::quick::device_glyph(*kind), r, 19.0, c.warn),
                 (_, _) if !n.aumid.is_empty() || n.face.is_some() => ui.sender(n, r.center(34.0, 34.0)),
                 (_, Some(picked)) => ui.p.fill(r.center(30.0, 30.0), 9.0, picked),
@@ -1507,7 +1537,9 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
                 ui.text(title, rect(r.x, r.cy() - 17.0, r.w, 18.0), 13.0, 600, c.text);
                 ui.text(sub, rect(r.x, r.cy(), r.w, 16.0), 11.5, 400, c.dim);
             });
-            f.gap(20.0);
+            f.gap(10.0);
+            shot_dismiss(f);
+            f.gap(5.0);
         }
         Pill::Code => {
             let Some(k) = &st.code else { return };

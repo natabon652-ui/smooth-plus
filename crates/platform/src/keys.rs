@@ -28,6 +28,7 @@ pub enum Key {
     Sound,
     /// Win+V: what was copied.
     Clips,
+    NewNote,
     /// Alt+Tab pressed; true goes backwards.
     Switch(bool),
     /// Alt released: go to the chosen window.
@@ -299,6 +300,11 @@ impl Machine {
             return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Start) };
         }
         if self.win {
+            if on.win && self.alt && !ctrl && !self.shift && vk == 0x4E {
+                self.kept = true;
+                self.alt_kept = true;
+                return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::NewNote) };
+            }
             if !self.alt {
                 let k = if ctrl {
                     match vk {
@@ -648,6 +654,9 @@ mod tests {
         const ESC: u16 = VK_ESCAPE.0;
         const N: u16 = 0x4E;
         const V: u16 = 0x56;
+        let keys = [(LWIN, true), (VK_LMENU.0, true), (N, true), (N, true), (N, false), (VK_LMENU.0, false), (LWIN, false)];
+        let v = run(&mut Machine::default(), &ALL, &keys);
+        assert_eq!(v.iter().filter_map(|x| x.key).collect::<Vec<_>>(), [Key::NewNote]);
         // Win+N opens notifications without triggering Start on release.
         let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (N, true), (N, true), (N, false), (LWIN, false)]);
         assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::Notes) });

@@ -3,6 +3,7 @@
 //! It is the file of the settings with one more section. So an old `config.toml` can be loaded as well, and somebody
 //! who opens it can read it. What was copied is not in it: there may be passwords among that.
 use crate::config::Config;
+use crate::notes::Notes;
 use crate::store::{OwnEvent, ScreenTime, Todo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,6 +15,8 @@ pub struct More {
     /// The day it was saved on.
     pub made: String,
     pub todos: Vec<Todo>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "write_notes")]
+    pub notes: Option<Notes>,
     pub events: Vec<OwnEvent>,
     pub screen: ScreenTime,
     /// The pictures chosen for apps, which would be missing on another computer.
@@ -39,6 +42,18 @@ impl Image {
 
 const PART: &str = "backup";
 
+// Future JSON fields can contain null or integers outside TOML's signed range.
+// In that case keep the entire part as JSON instead of losing fields or failing the backup.
+fn write_notes<S: serde::Serializer>(part: &Option<Notes>, serializer: S) -> Result<S::Ok, S::Error> {
+    let Some(notes) = part else { return serializer.serialize_none() };
+    if let Ok(value) = toml::Value::try_from(notes) {
+        if value.clone().try_into::<Notes>().as_ref().ok() == Some(notes) {
+            return value.serialize(serializer);
+        }
+    }
+    serializer.serialize_str(&serde_json::to_string(notes).map_err(serde::ser::Error::custom)?)
+}
+
 pub fn write(cfg: &Config, more: &More) -> Option<String> {
     let mut t = toml::Table::try_from(cfg).ok()?;
     t.insert(PART.into(), toml::Value::try_from(more).ok()?);
@@ -56,13 +71,20 @@ pub fn read(text: &str) -> Option<(Config, More)> {
     fn part<T: Default + for<'a> Deserialize<'a>>(t: &toml::Table, k: &str) -> T {
         t.get(PART).and_then(|m| m.get(k)).and_then(|v| v.clone().try_into().ok()).unwrap_or_default()
     }
-    let more = More { made: part(&t, "made"), todos: part(&t, "todos"), events: part(&t, "events"), screen: part(&t, "screen"), pictures: part(&t, "pictures") };
+    let notes = match t.get(PART).and_then(|m| m.get("notes")) {
+        Some(toml::Value::String(json)) => serde_json::from_str(json).ok(),
+        _ => part(&t, "notes"),
+    };
+    let more = More { made: part(&t, "made"), todos: part(&t, "todos"), notes, events: part(&t, "events"), screen: part(&t, "screen"), pictures: part(&t, "pictures") };
     Some((cfg, more))
 }
 
 impl More {
     /// What is not there yet comes back. Nothing that has been added since is lost.
-    pub fn join(self, todos: &mut Vec<Todo>, events: &mut Vec<OwnEvent>, screen: &mut ScreenTime) {
+    pub fn join(self, todos: &mut Vec<Todo>, events: &mut Vec<OwnEvent>, screen: &mut ScreenTime, notes: &mut Notes) {
+        if let Some(other) = self.notes {
+            notes.join(other);
+        }
         for t in self.todos {
             // Ticked off or not, it is the same.
             if !todos.iter().any(|x| x.text == t.text && x.day == t.day) {
@@ -104,6 +126,7 @@ mod tests {
         screen.add(Date::new(2026, 12, 27), "app", 90);
         let more = More {
             made: "2026-12-27".into(),
+            notes: Some(Notes::default()),
             todos: vec![Todo { text: "Купить хлеб".into(), done: true, day: Date::new(2026, 12, 27) }],
             events: vec![OwnEvent { title: "Обед".into(), start: 1_800_000_000 }],
             screen,
@@ -154,7 +177,7 @@ mod tests {
         screen.add(day, "app", 200);
         screen.add(day, "other", 5);
         for _ in 0..2 {
-            more.clone().join(&mut todos, &mut events, &mut screen);
+            more.clone().join(&mut todos, &mut events, &mut screen, &mut Notes::default());
         }
         assert_eq!((todos.len(), &todos[1], todos[0].done, events.len()), (2, &new, false, 1));
         assert_eq!(screen.total(day), 205);

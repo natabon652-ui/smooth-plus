@@ -3,6 +3,42 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.1.1
+
+<!-- en -->
+
+### Main changes
+
+- Notes: notebooks, to-do lists, reminders, search, and a bin that keeps deleted notes for 30 days. Open them with Win+Alt+N, from their island on the bar, or from the button in quick settings.
+- Folders in Start: drag one pinned app onto another to create a folder, rename it right away or later, or ungroup it back.
+
+### Minor changes and fixes
+
+- The live picture of a window grows and fades together with its card.
+- Sliders follow the pointer without lag.
+- In Settings → Islands and icons → What to show, enabled islands that do not fit on the screen are marked “No room”.
+- The key helper will update along with the bar, so Windows may ask for permission once.
+- The spinning music disc keeps its full size in the compact cover and icon views too.
+- The screenshot island now has a close button to dismiss it right away while keeping the screenshot in clipboard history.
+- Right-clicking Start opens the Windows system menu; any of its items can be turned off under Settings → Start and search.
+
+<!-- ru -->
+
+### Главное, что поменялось
+
+- Заметки: блокноты, списки дел, напоминания, поиск и корзина, в которой удалённое хранится 30 дней. Открываются по Win+Alt+N, с отдельного островка на панели или кнопкой в быстрых настройках.
+- Папки в «Пуске»: перетащите одну закреплённую программу на другую, чтобы создать папку, переименуйте её сразу или позже либо разберите обратно.
+
+### Мелкие изменения и исправления
+
+- Живая картинка окна растёт и гаснет вместе с окошком.
+- Ползунки идут за мышью без задержки.
+- В «Настройки → Островки и значки → Что показывать» у включённых островков, которым не хватает места на экране, появилась подпись «Не помещается».
+- Помощник клавиш обновится вместе с панелью — Windows может один раз спросить разрешение.
+- Крутящийся диск музыки теперь такого же размера и в компактных видах «Обложка» и «Значок».
+- На островке «Снимок экрана» появился крестик — снимок можно сразу убрать с панели, при этом он остаётся в буфере обмена.
+- Правый клик по значку «Пуск» открывает системное меню Windows; любые его пункты можно убрать в «Настройки → Пуск и поиск».
+
 ## 0.1.0
 
 <!-- en -->

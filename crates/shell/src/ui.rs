@@ -90,6 +90,7 @@ pub mod g {
     pub const CAST: char = '\u{EC15}';
     pub const PICKER: char = '\u{EF3C}';
     pub const ACCESS: char = '\u{E776}';
+    pub const NOTE: char = '\u{E70B}';
     pub const EDIT: char = '\u{E70F}';
     pub const KEY: char = '\u{E8D7}';
     pub const SEND: char = '\u{E724}';
@@ -170,9 +171,9 @@ pub enum Drawn {
     /// An island in the settings: its sign, its name, and whether it is being held.
     Chip(char, String, bool),
     /// A pinned app tile in Start: rendered as a sprite so neighbours glide on springs while reordering.
-    PinTile { icon: Option<Rc<Bitmap>>, name: String, lifted: bool },
+    PinTile { icon: Option<Rc<Bitmap>>, name: String, lifted: bool, preview_folder: bool },
     /// A pinned folder tile in Start: up to four mini-icons and its label.
-    FolderTile { name: String, icons: Vec<(Option<Rc<Bitmap>>, String)>, lifted: bool },
+    FolderTile { name: String, icons: Vec<(Option<Rc<Bitmap>>, String)>, lifted: bool, editing: bool },
 }
 fn same_opt_bmp(a: &Option<Rc<Bitmap>>, b: &Option<Rc<Bitmap>>) -> bool {
     match (a, b) {
@@ -189,12 +190,17 @@ impl PartialEq for Drawn {
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) => true,
             (Drawn::Chip(a, b, x), Drawn::Chip(c, d, y)) => a == c && b == d && x == y,
-            (Drawn::PinTile { icon: a, name: na, lifted: la }, Drawn::PinTile { icon: b, name: nb, lifted: lb }) => {
-                same_opt_bmp(a, b) && na == nb && la == lb
-            }
-            (Drawn::FolderTile { name: na, icons: ia, lifted: la }, Drawn::FolderTile { name: nb, icons: ib, lifted: lb }) => {
+            (
+                Drawn::PinTile { icon: a, name: na, lifted: la, preview_folder: pa },
+                Drawn::PinTile { icon: b, name: nb, lifted: lb, preview_folder: pb },
+            ) => same_opt_bmp(a, b) && na == nb && la == lb && pa == pb,
+            (
+                Drawn::FolderTile { name: na, icons: ia, lifted: la, editing: ea },
+                Drawn::FolderTile { name: nb, icons: ib, lifted: lb, editing: eb },
+            ) => {
                 na == nb
                     && la == lb
+                    && ea == eb
                     && ia.len() == ib.len()
                     && ia.iter().zip(ib).all(|((ba, s1), (bb, s2))| same_opt_bmp(ba, bb) && s1 == s2)
             }
@@ -694,20 +700,30 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
             let s = r.h * 0.285;
             logo(p, c, r.center(s * 2.0 + 2.0, s * 2.0 + 2.0), s);
         }
-        Drawn::PinTile { icon, name, lifted } => {
+        Drawn::PinTile { icon, name, lifted, preview_folder } => {
             let q = r.inset(4.0, 3.0);
             let pic = rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0);
             if *lifted {
                 p.fill(pic, 11.0, c.track);
             } else {
-                match icon {
-                    Some(b) => p.image_fit(b, pic, 1.0),
-                    None => letter(p, c, name, pic),
+                if *preview_folder {
+                    let back = rect(q.cx() - 24.0, q.y + 8.0, 48.0, 48.0);
+                    p.fill(back, 12.0, c.track);
+                    let mr = rect(back.x + 6.0, back.y + 6.0, 17.0, 17.0);
+                    match icon {
+                        Some(b) => p.image_fit(b, mr, 1.0),
+                        None => letter(p, c, name, mr),
+                    }
+                } else {
+                    match icon {
+                        Some(b) => p.image_fit(b, pic, 1.0),
+                        None => letter(p, c, name, pic),
+                    }
                 }
                 p.text(name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), Ui::style(12.0, 400, c.text, Align::Center));
             }
         }
-        Drawn::FolderTile { name, icons, lifted } => {
+        Drawn::FolderTile { name, icons, lifted, editing } => {
             let q = r.inset(4.0, 3.0);
             let back = rect(q.cx() - 24.0, q.y + 8.0, 48.0, 48.0);
             p.fill(back, 12.0, c.track);
@@ -722,7 +738,9 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
                         None => letter(p, c, app_name, mr),
                     }
                 }
-                p.text(name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), Ui::style(12.0, 400, c.text, Align::Center));
+                if !*editing {
+                    p.text(name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), Ui::style(12.0, 400, c.text, Align::Center));
+                }
             }
         }
     }

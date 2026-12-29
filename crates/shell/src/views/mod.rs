@@ -1,6 +1,7 @@
 //! What each piece of glass shows. Views only read the state; clicking returns an `Act`.
 pub mod bar;
 pub mod clips;
+pub mod notes;
 pub mod home;
 pub mod menu;
 pub mod quick;
@@ -61,6 +62,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Home => tr("Home").into(),
         What::Start => tr("Start").into(),
         What::Code => tr("Login code").into(),
+        What::Notes => tr("Notes").into(),
         What::Clips => tr("Clipboard").into(),
         What::Shot => tr("Screenshot").into(),
         What::Update => tr("New version").into(),
@@ -79,6 +81,10 @@ pub fn title(st: &State, w: &What) -> String {
         What::Menu(Menu::RestoreSession) => tr("Restore previous windows").into(),
         What::Menu(Menu::Session(s)) => menu::session_question(*s).into(),
         What::Menu(Menu::StashClear) => tr("Clear clipboard?").into(),
+        What::Menu(Menu::RemoveBook(_)) => tr("Delete notebook?").into(),
+        What::Menu(Menu::EmptyBin) => tr("Empty the bin?").into(),
+        What::Menu(Menu::EraseNote(_)) => tr("Delete permanently?").into(),
+        What::Menu(Menu::Remind(_)) => tr("Remind me").into(),
         What::Menu(Menu::NotesClear) => tr("Clear notifications?").into(),
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
@@ -109,12 +115,13 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
-        What::Island(I::Folder) => VIEW,
+        What::Island(I::Folder | I::Notes) => VIEW,
         What::Widget(I::Folder) => VIEW | ICONS | CLOCK,
         What::Widget(_) => VIEW,
         What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Code => PILL | VIEW,
+        What::Notes => EDIT | VIEW | CLOCK,
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Update => UPDATE | VIEW,
@@ -204,6 +211,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Home => home::size(st, ctx),
         What::Start => start::size(st, ctx),
         What::Code => bar::CODE_SIZE,
+        What::Notes => notes::size(st, ctx),
         What::Clips => clips::size(ctx),
         What::Shot => clips::shot_size(st),
         What::Update => update::size(st, sh, ctx),
@@ -270,6 +278,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Start => start::draw(ui),
         What::Lifted => start::lifted(ui),
         What::Code => bar::code(ui),
+        What::Notes => notes::draw(ui),
         What::Clips => clips::draw(ui),
         What::Shot => clips::shot(ui),
         What::Update => update::draw(ui),
@@ -296,10 +305,12 @@ pub fn body(ui: &mut Ui, w: &What) {
     match w {
         What::Home => home::body(ui),
         What::Start => start::body(ui),
+        What::Notes => notes::body(ui),
         What::Clips => clips::body(ui),
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
         What::Update => update::body(ui),
+        What::Menu(m) => menu::body(ui, m),
         What::Widget(_) | What::Weather | What::Downloads | What::Windows(_) => widgets::body(ui, w),
         _ => {}
     }

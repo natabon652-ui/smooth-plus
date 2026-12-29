@@ -193,12 +193,18 @@ impl App {
     }
     /// The pointer has moved: what it is on is selected.
     pub fn point_clip(&mut self) {
-        if self.panel() != Some(&What::Clips) || self.shown.menu.is_some() {
+        if !matches!(self.panel(), Some(What::Clips | What::Notes)) || self.shown.menu.is_some() {
             return;
         }
         let Some((h, slot, Some(place @ Place::Body(_)))) = self.hover else { return };
         let Some(act) = self.screens.iter().find(|s| s.input == h).and_then(|s| s.spot(slot, place)).map(|(s, _)| s.act.clone()) else { return };
         match act {
+            Act::Memo(crate::notes::Action::Row(id)) => {
+                if let Some(i) = self.st.pad.rows.iter().position(|&i| self.st.notebook.notes[i].id == id).filter(|i| *i != self.st.pad.selected) {
+                    self.st.pad.selected = i;
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Act::Paste(id) => {
                 if let Some(i) = self.st.clips.iter().position(|c| *c == id).filter(|i| *i != self.st.selected) {
                     self.st.selected = i;
@@ -477,6 +483,13 @@ impl App {
             self.dirty |= topic::PILL | topic::NOTES;
             self.thin_out();
         }
+    }
+    /// Hide the screenshot from the pill without deleting it from clipboard history or breaking a drag in progress.
+    pub fn dismiss_shot(&mut self) {
+        if self.taking.is_some() || self.st.shot.is_some_and(|s| s.away && self.flight.is_none() && !self.waiting(Tick::Land)) {
+            return;
+        }
+        self.drop_shot();
     }
     /// Is this the Snipping Tool telling what the pill already shows?
     pub fn told_by_shot(&self, aumid: &str) -> bool {

@@ -169,8 +169,8 @@ impl Live {
         match &self.part.is {
             Is::Level { .. } | Is::Line { .. } => {
                 // It runs to its new place, without a bounce at the end, and to a finger that comes down far from it.
-                // From then on it stays under the finger.
-                let loose = cx.st.finger.is_none_or(|t| t.elapsed() < Duration::from_millis(260));
+                // From then on, or as soon as that moves, it stays under the finger.
+                let loose = cx.st.finger.is_none_or(|f| f.runs(Instant::now()));
                 let on = cx.motion.retreat().filter(|_| was.is_some() && loose);
                 if was.is_none_or(|w| (w.r.w, w.r.h) != (self.part.r.w, self.part.r.h)) {
                     self.cut.SetCornerRadius(Vector2 { X: r.h / 2.0, Y: r.h / 2.0 })?;

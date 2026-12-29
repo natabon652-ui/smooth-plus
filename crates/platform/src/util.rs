@@ -376,6 +376,46 @@ pub fn edit(path: &str) -> bool {
 pub fn reveal(path: &str) {
     run("explorer.exe", &format!("/select,\"{path}\""), false);
 }
+/// Windows system directory (e.g. `C:\Windows\System32`), cached once.
+pub fn system_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let mut buf = [0u16; 260];
+        let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        if n > 0 && n < buf.len() {
+            PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+        } else {
+            PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32")
+        }
+    })
+}
+/// Full path to a file inside the Windows system folder (for `.msc` consoles, etc.).
+pub fn system_file(name: &str) -> String {
+    system_dir().join(name).to_string_lossy().into_owned()
+}
+/// Cheap check for Windows Terminal's App Execution Alias without spawning processes.
+pub fn has_windows_terminal() -> bool {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join(r"Microsoft\WindowsApps\wt.exe"))
+        .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
+}
+/// Open the standard Windows "Run" dialog (`Shell.Application` -> `FileRun`), without key simulation.
+pub fn run_dialog() {
+    let _ = std::thread::Builder::new().name("run-dialog".into()).stack_size(512 * 1024).spawn(|| unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let ok = (|| -> Result<()> {
+            let shell: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
+            shell.FileRun()
+        })()
+        .is_ok();
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        if !ok {
+            let _ = open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}");
+        }
+    });
+}
 
 /// Ask Windows for the right to bring a window forward. It is granted to whoever sent the last input.
 pub fn earn_foreground() {

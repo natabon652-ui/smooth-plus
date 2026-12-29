@@ -239,6 +239,21 @@ mod tests {
         assert_eq!(changes(log, Version(0, 7, 0), true), []);
     }
     #[test]
+    fn current_version_has_changelog_in_both_languages() {
+        let log = include_str!("../../../CHANGELOG.md");
+        for ru in [false, true] {
+            let notes = changes(log, Version::own(), ru);
+            assert!(notes.iter().any(|n| matches!(n, Note::Head(_))), "missing headings for ru={ru}");
+            assert!(notes.iter().any(|n| matches!(n, Note::Item(_))), "missing items for ru={ru}");
+            for n in &notes {
+                let text = match n {
+                    Note::Head(t) | Note::Item(t) | Note::Text(t) => t.to_lowercase(),
+                };
+                assert!(!text.contains("пилюл") && !text.contains("копилк"), "forbidden word in {text}");
+            }
+        }
+    }
+    #[test]
     fn told_once() {
         let mut m = Memory::default();
         assert!(m.tell(Version(0, 3, 0)) && !m.tell(Version(0, 3, 0)) && !m.tell(Version(0, 2, 9)) && m.tell(Version(0, 3, 1)));
