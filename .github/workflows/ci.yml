@@ -25,7 +25,7 @@ jobs:
             target
           key: check-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --release --locked -p smooth-core -p smooth-shell -p smooth-motion -p smooth-compose -p smooth-shapes
-      - run: cargo test --release --locked -p smooth-platform --lib -- keys:: lang:: stats:: zones::
+      - run: 'cargo test --release --locked -p smooth-platform --lib -- keys:: lang:: stats:: zones::'
 
   release:
     runs-on: windows-latest

@@ -2,6 +2,12 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # For a tag that is there already but has no release.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag, like v0.1.0
+        required: true
 
 permissions:
   contents: write
@@ -16,9 +22,11 @@ jobs:
         shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: The tag, the program, the changelog and the place agree
         run: |
           v="${TAG#v}"
@@ -28,7 +36,7 @@ jobs:
           grep -q '[^[:space:]]' notes.md
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo test --release --locked -p smooth-core -p smooth-shell -p smooth-motion -p smooth-compose -p smooth-shapes
-      - run: cargo test --release --locked -p smooth-platform --lib -- keys:: lang:: stats:: zones::
+      - run: 'cargo test --release --locked -p smooth-platform --lib -- keys:: lang:: stats:: zones::'
       - run: cargo build --release --locked -p smooth-shell
       - name: It says what it should
         run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
