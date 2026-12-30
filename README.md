@@ -9,6 +9,8 @@
 Smooth Plus делается отдельно, с автором оригинала и с Microsoft не связана. Описание исходной программы:
 [docs/README-smooth-0.5.0.md](docs/README-smooth-0.5.0.md). Что изменено: [CHANGELOG.md](CHANGELOG.md).
 
+![Пуск, главная панель и быстрые настройки](docs/images/plus/windows-ru.png)
+
 ## 🔥 Гиперкастомизация
 
 Собери панель под себя. Почти всё меняется мышкой, и результат видно сразу.
@@ -17,10 +19,14 @@ Smooth Plus делается отдельно, с автором оригина�
 - 💾 **Свои темы.** Настроил, назвал, сохранил, переключаешь одним щелчком.
 - 🧭 **Любая сторона экрана:** сверху, снизу, слева, справа.
 - 🖥️ **Каждый монитор живёт своей жизнью:** своё место, своя тема, свой размер.
-- 🧩 **17 островков.** Двигай, прячь, меняй местами, закрепляй.
+- 🧩 **19 островков.** Двигай, прячь, меняй местами, закрепляй.
 - 🎚️ **Ползунки на всё:** масштаб, расстояние, закругление, тень и её мягкость, скорость и упругость анимаций.
 - ✨ **Единая форма значков** на панели, в «Пуске» и в окошках.
 - ⚡ **Быстрые настройки из твоих кнопок:** выбери нужные и расставь как хочешь.
+
+![Семь оформлений и светлая тема](docs/images/plus/themes-ru.png)
+
+![Окно настроек](docs/images/plus/settings-ru.png)
 
 ## 🚀 Крутые фишки
 
@@ -32,6 +38,10 @@ Smooth Plus делается отдельно, с автором оригина�
 - 🪟 **Одно сочетание клавиш, и всё на местах:** нужные программы открылись и встали, как ты настроил.
 - ⏪ **Перезагрузил ПК, а окна вернулись** одной кнопкой.
 - 🔍 **Найди скриншот по тексту на нём.** Работает без интернета.
+
+![Звонок Discord, сообщение, ответ и счётчики на панели](docs/images/plus/features-ru.png)
+
+![Заметки и буфер обмена](docs/images/plus/notes-clipboard-ru.png)
 
 > Всё это добавлено к Smooth 0.5.0. Стекло, «Пуск» с поиском, живые окна в Alt+Tab и Win+V с картинками достались от оригинала.
 
@@ -69,6 +79,8 @@ This is a changed version of [Smooth](https://github.com/fursonek/smooth) 0.5.0;
 Changed since 26 December 2026. Smooth Plus is made separately and is not connected with the author of the original or with Microsoft.
 About the original program: [docs/README-smooth-0.5.0.md](docs/README-smooth-0.5.0.md). What has changed: [CHANGELOG.md](CHANGELOG.md).
 
+![Start, the home panel and quick settings](docs/images/plus/windows-en.png)
+
 ## 🔥 Make it yours
 
 Build the bar you want. Almost everything is done with the mouse, and you see the result at once.
@@ -77,10 +89,14 @@ Build the bar you want. Almost everything is done with the mouse, and you see th
 - 💾 **Themes of your own.** Set it up, name it, save it, switch with one click.
 - 🧭 **Any side of the screen:** top, bottom, left, right.
 - 🖥️ **Each monitor has a life of its own:** its own place, theme and size.
-- 🧩 **17 islands.** Move them, hide them, swap them, lock them.
+- 🧩 **19 islands.** Move them, hide them, swap them, lock them.
 - 🎚️ **Sliders for everything:** scale, gaps, corners, the shadow and its softness, the speed and bounce of animations.
 - ✨ **One shape for all icons** on the bar, in Start and in the panels.
 - ⚡ **Quick settings made of your buttons:** pick the ones you need and arrange them as you like.
+
+![Seven designs and the light theme](docs/images/plus/themes-en.png)
+
+![The settings](docs/images/plus/settings-en.png)
 
 ## 🚀 Cool things
 
@@ -92,6 +108,10 @@ Build the bar you want. Almost everything is done with the mouse, and you see th
 - 🪟 **One shortcut, everything in place:** the programs you need open and stand where you put them.
 - ⏪ **Restart the PC and bring your windows back** with one button.
 - 🔍 **Find a screenshot by the text on it.** Works without the internet.
+
+![A Discord call, a message, a reply and badges on the bar](docs/images/plus/features-en.png)
+
+![Notes and the clipboard](docs/images/plus/notes-clipboard-en.png)
 
 > All of this was added to Smooth 0.5.0. The glass, Start with search, live windows in Alt+Tab and Win+V with pictures come from the original.
 
