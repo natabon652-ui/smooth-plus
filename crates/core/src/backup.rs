@@ -128,7 +128,7 @@ mod tests {
             made: "2026-12-27".into(),
             notes: Some(Notes::default()),
             todos: vec![Todo { text: "Купить хлеб".into(), done: true, day: Date::new(2026, 12, 27) }],
-            events: vec![OwnEvent { title: "Обед".into(), start: 1_800_000_000 }],
+            events: vec![OwnEvent { all_day: None, title: "Обед".into(), start: 1_800_000_000 }],
             screen,
             pictures: BTreeMap::from([("app".to_string(), Image::new("x.png", &[0, 7, 255, 128]))]),
         };

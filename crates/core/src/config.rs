@@ -88,6 +88,10 @@ choice!(
     MemoryShows { Ram, All }
 );
 choice!(
+    /// What the graphics card island tells: load, temperature, or both.
+    GpuShows { Both, Load, Heat }
+);
+choice!(
     /// How much of the bar the music takes: its cover with the title, a coloured icon alone, or the cover alone.
     Music { Full, Small, Cover, Dots }
 );
@@ -289,6 +293,7 @@ pub enum Island {
     Apps,
     Memory,
     Cpu,
+    Gpu,
     Disk,
     Network,
     Ai,
@@ -318,6 +323,7 @@ impl Island {
         Island::Apps,
         Island::Memory,
         Island::Cpu,
+        Island::Gpu,
         Island::Disk,
         Island::Network,
         Island::Ai,
@@ -544,10 +550,13 @@ pub struct Bar {
     pub middle_click_closes: bool,
     pub labels: bool,
     pub peek: bool,
+    /// Show taskbar badges and progress bars on app icons.
+    pub marks: bool,
     pub show_downloads: bool,
     pub device_battery: bool,
     pub disk: DiskShows,
     pub memory: MemoryShows,
+    pub gpu: GpuShows,
     pub music: Music,
     /// Where the buttons of a Discord call are.
     pub discord: DiscordPlace,
@@ -690,6 +699,7 @@ pub struct Home {
     pub todo: bool,
     pub notifications: bool,
     pub calendar: bool,
+    pub event_reminder: i64,
     pub focus_minutes: i64,
     /// Minutes to postpone a ringing alarm when Snooze is clicked.
     pub alarm_snooze: i64,
@@ -773,6 +783,7 @@ pub struct Feeds {
     pub github: String,
     pub calendars: Vec<String>,
     pub clipboard: bool,
+    pub skip_secrets: bool,
     pub screenshot_ocr: bool,
 }
 
@@ -854,7 +865,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Language, Sound, Discord, Status, Pill, Apps, Ai, Folder, Notes, Desktop],
+            order: vec![Disk, Memory, Cpu, Gpu, Language, Sound, Discord, Status, Pill, Apps, Ai, Folder, Notes, Desktop],
             locked: false,
             centre: Centre::Row,
             all_screens: true,
@@ -872,10 +883,12 @@ impl Default for Bar {
             middle_click_closes: false,
             labels: true,
             peek: true,
+            marks: true,
             show_downloads: true,
             device_battery: true,
             disk: DiskShows::Free,
             memory: MemoryShows::Ram,
+            gpu: GpuShows::Both,
             music: Music::Full,
             discord: DiscordPlace::Island,
             music_record: false,
@@ -888,7 +901,7 @@ impl Default for Bar {
             start_pins: None,
             tray_pins: vec![],
             quick_tiles: QuickTile::DEFAULT.to_vec(),
-            hidden: vec![],
+            hidden: vec![Gpu],
             scale: 1.0,
             gap: 8.0,
         }
@@ -896,7 +909,7 @@ impl Default for Bar {
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25, alarm_snooze: 5, note_size: 16, note_book: 0 }
+        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, event_reminder: 10, focus_minutes: 25, alarm_snooze: 5, note_size: 16, note_book: 0 }
     }
 }
 impl Default for WeatherCfg {
@@ -926,7 +939,7 @@ impl Default for Games {
 }
 impl Default for Feeds {
     fn default() -> Self {
-        Self { github: String::new(), calendars: vec![], clipboard: true, screenshot_ocr: true }
+        Self { github: String::new(), calendars: vec![], clipboard: true, skip_secrets: true, screenshot_ocr: true }
     }
 }
 
@@ -1135,6 +1148,12 @@ impl Config {
         if !c.screens.is_empty() && t.get("bar").and_then(|v| v.as_table()).is_none_or(|b| !b.contains_key("per_screen")) {
             c.bar.per_screen = true;
         }
+        // Hand-written configs with `bar.hidden` but no `bar.order` inherit the default order, where `gpu` starts hidden.
+        if let Some(b) = t.get("bar").and_then(|v| v.as_table()) {
+            if b.contains_key("hidden") && !b.contains_key("order") && !c.bar.hidden.contains(&Island::Gpu) {
+                c.bar.hidden.push(Island::Gpu);
+            }
+        }
         c.repair();
         c
     }
@@ -1251,6 +1270,8 @@ mod tests {
     fn screenshot_ocr_respects_old_clipboard_preferences_and_round_trips() {
         let mut cfg = Config::parse("[feeds]\ngithub = 'sample'\nclipboard = false\ncalendars = ['local']");
         assert!(cfg.feeds.screenshot_ocr);
+        assert!(cfg.feeds.skip_secrets);
+        cfg.feeds.skip_secrets = false;
         assert!(!cfg.feeds.recognizes_shots());
         assert_eq!(cfg.feeds.calendars, ["local"]);
         assert_eq!(cfg.feeds.github, "sample");
@@ -1391,6 +1412,17 @@ mod tests {
         assert!(c.bar.peek && !c.bar.labels && c.bar.middle_click_closes);
         c.bar.peek = false;
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn marks_default_on_and_preserve_old_bar_preferences() {
+        let mut c = Config::parse("[bar]\nlabels = false\npeek = false\nmiddle_click_closes = true");
+        assert!(c.bar.marks && !c.bar.labels && !c.bar.peek && c.bar.middle_click_closes);
+        c.bar.marks = false;
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        let file = crate::backup::write(&c, &Default::default()).unwrap();
+        let (restored, _) = crate::backup::read(&file).unwrap();
+        assert!(!restored.bar.marks);
     }
 
     #[test]
@@ -1933,5 +1965,60 @@ quick_tiles = ["clipboard", "display"]"#);
         cfg.search.reset_start_menu();
         assert!(!cfg.search.has_hidden_start_menu());
         assert!(StartMenuItem::ALL.iter().all(|&i| cfg.search.shows_start_menu(i)));
+    }
+
+    #[test]
+    fn gpu_island_defaults_off_preserves_old_configs_and_persists() {
+        use Island::*;
+        // Fresh default config has Gpu in order next to Cpu, hidden by default, and bar.gpu = "both".
+        let mut fresh = Config::default();
+        assert!(!fresh.bar.shows(Gpu));
+        assert_eq!(fresh.bar.gpu, GpuShows::Both);
+        assert!(fresh.bar.order.windows(2).any(|w| w == [Cpu, Gpu]));
+        assert_eq!(Config::parse(&toml::to_string_pretty(&fresh).unwrap()), fresh);
+
+        // Old config with explicit order: Gpu does NOT appear on its own, order and hidden stay untouched.
+        let mut old = Config::parse(r#"[bar]
+order = ["disk", "memory", "cpu", "language", "sound", "discord", "status", "pill", "apps", "notes"]
+hidden = ["disk"]"#);
+        assert!(!old.bar.shows(Gpu));
+        assert!(!old.bar.order.contains(&Gpu));
+        assert_eq!(old.bar.hidden, [Disk]);
+        assert_eq!(old.bar.gpu, GpuShows::Both);
+
+        // Old config with hidden only (no order) also keeps Gpu hidden.
+        let hidden_only = Config::parse("[bar]\nhidden = [\"disk\"]\n");
+        assert!(!hidden_only.bar.shows(Gpu));
+        assert!(!hidden_only.bar.shows(Disk));
+
+        // Enabling Gpu on fresh config restores it right after Cpu; enabling on old config turns it on.
+        fresh.bar.show(Gpu, true);
+        assert!(fresh.bar.shows(Gpu));
+        assert!(fresh.bar.shown().windows(2).any(|w| w == [Cpu, Gpu]));
+
+        old.bar.show(Gpu, true);
+        assert!(old.bar.shows(Gpu));
+        old.bar.gpu = GpuShows::Load;
+        let text = toml::to_string_pretty(&old).unwrap();
+        assert!(text.contains("gpu = \"load\""));
+        let round = Config::parse(&text);
+        assert!(round.bar.shows(Gpu));
+        assert_eq!(round.bar.gpu, GpuShows::Load);
+
+        // Backup/restore file keeps Island::Gpu and bar.gpu.
+        old.bar.gpu = GpuShows::Heat;
+        let file = crate::backup::write(&old, &Default::default()).unwrap();
+        let (restored, _) = crate::backup::read(&file).unwrap();
+        assert_eq!(restored.bar.gpu, GpuShows::Heat);
+        assert!(restored.bar.shows(Gpu));
+        assert_eq!(restored.bar.order, old.bar.order);
+
+        // Config::also merges bar.gpu cleanly.
+        let mut kept = Config::default();
+        let was = old.clone();
+        old.bar.gpu = GpuShows::Load;
+        kept.also(&was, &old);
+        assert_eq!(kept.bar.gpu, GpuShows::Load);
+        assert!(!kept.bar.shows(Gpu));
     }
 }

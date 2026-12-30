@@ -8,6 +8,8 @@ use std::fmt;
 pub const REPO: &str = "natabon652-ui/smooth-plus";
 /// Whether there is a place to ask.
 pub const OURS: bool = !REPO.is_empty();
+/// Where people can support the work on this version. Empty: no button for it.
+pub const SUPPORT: &str = "https://donatex.gg/donate/arturik";
 /// The file of a release that is the program.
 const FILE: &str = "smooth.exe";
 /// Nothing this program has a reason to be bigger than.

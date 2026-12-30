@@ -76,12 +76,13 @@ pub fn put(pins: Vec<String>, id: &str, name: &str) -> Vec<String> {
     }
     v
 }
-/// The pins with this app right after the folder it was in.
+/// A header or menu release has no chosen cell. Leave the other pins where they are.
 pub fn take_out(pins: Vec<String>, id: &str) -> Vec<String> {
-    let Some(at) = pins.iter().position(|p| folder(p).is_some_and(|f| f.1.contains(&id))) else { return pins };
+    if folder_of(&pins, id).is_none() {
+        return pins;
+    }
     let mut v = without(pins, id);
-    let at = (at + 1).min(v.len());
-    v.insert(at, id.into());
+    v.push(id.into());
     v
 }
 /// The apps currently listed inside folder `name`.
@@ -153,6 +154,75 @@ pub struct PinLand {
     pub from: (f32, f32),
     pub slot: usize,
     pub app: String,
+}
+
+impl PinLand {
+    /// Only the first four apps stay on the plate. Later ones sink into its centre
+    /// at the same size, even though they start smaller when a folder is ungrouped.
+    pub fn target(&self, tile: Rect) -> Rect {
+        let back = folder_back(tile);
+        if self.slot < 4 {
+            folder_slot(back, self.slot)
+        } else {
+            let mini = folder_slot(back, 0);
+            back.center(mini.w, mini.h)
+        }
+    }
+}
+
+pub fn folder_back(tile: Rect) -> Rect {
+    rect(tile.cx() - 24.0, tile.y + 11.0, 48.0, 48.0)
+}
+
+/// The same picture for drawing, landing and leaving, in the scroller's coordinates.
+pub fn folder_slot(back: Rect, slot: usize) -> Rect {
+    if slot < 4 {
+        rect(back.x + 6.0 + (slot % 2) as f32 * 19.0, back.y + 6.0 + (slot / 2) as f32 * 19.0, 17.0, 17.0)
+    } else {
+        back.center(10.0, 10.0)
+    }
+}
+
+/// One-shot handoff from the pointer to a Start tile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PinOut {
+    pub app: String,
+    /// Release point in the destination main body's scrolled coordinates.
+    pub from: (f32, f32),
+}
+
+/// The lifted card stays centred on this desktop pixel for the whole fade.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PinMelt {
+    pub app: String,
+    pub at: (i32, i32),
+}
+
+/// Planned flight trajectory in body-viewport coordinates (logical units, before scale).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PinFlightPlan {
+    pub start: (f32, f32),
+    pub end: (f32, f32),
+    /// Whether the destination tile's icon is inside the visible scroll viewport.
+    pub visible: bool,
+}
+
+/// Compute start and end icon centres for an app flying from a list or folder
+/// onto `tile` without changing `scroll`. When `tile` is outside the visible scroll viewport, `end`
+/// aims for the nearest viewport edge and `visible` is `false` so the icon fades out there.
+pub fn plan_pin_flight(from: (f32, f32), tile: Rect, scroll: f32, view_h: f32) -> PinFlightPlan {
+    let q = tile.inset(4.0, 3.0);
+    let pic = rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0);
+    let start = (from.0, from.1 - scroll);
+    let visible = pic.bottom() > scroll + 4.0 && pic.y < scroll + view_h - 4.0;
+    let end_y = if visible {
+        pic.cy() - scroll
+    } else if pic.bottom() <= scroll + 4.0 {
+        12.0f32.min(view_h * 0.5)
+    } else {
+        (view_h - 12.0).max(view_h * 0.5)
+    };
+    PinFlightPlan { start, end: (pic.cx(), end_y), visible }
 }
 
 /// Whether `pins` already has a folder with this name (case-insensitive).
@@ -276,6 +346,16 @@ const ENTER_Y: (f32, f32) = (0.14, 0.86);
 const STAY_X: (f32, f32) = (0.17, 0.83);
 const STAY_Y: (f32, f32) = (0.06, 0.94);
 
+pub fn grid_bottom(count: usize) -> f32 {
+    HEAD + count.div_ceil(COLS).max(1) as f32 * TILE
+}
+
+pub fn unpin_preview(saved: &[String], id: &str, from_grid: bool, point: Option<(f32, f32, f32)>) -> Option<Vec<String>> {
+    let (x, y, width) = point?;
+    (from_grid && !id.starts_with("folder:") && x >= 0.0 && x < width && y >= grid_bottom(saved.len())
+        && saved.iter().any(|p| p == id)).then(|| without(saved.to_vec(), id))
+}
+
 /// Resolve a pointer position inside Start's scrolled body against the unshifted base grid `items`,
 /// with boundary hysteresis given `prev`.
 pub fn grid_drop_with(
@@ -287,8 +367,7 @@ pub fn grid_drop_with(
     by: f32,
     prev: Option<&PinDrop>,
 ) -> Option<PinDrop> {
-    let rows = items.len().div_ceil(COLS).max(1);
-    let bottom = HEAD + rows as f32 * TILE;
+    let bottom = grid_bottom(items.len());
     if body_w <= 0.0 || bx < 0.0 || bx >= body_w || by < HEAD || by >= bottom {
         return None;
     }
@@ -458,12 +537,18 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         let list = st.results.iter().take(ROWS).map(|h| CARD + h.more.len() as f32 * LINE).fold(list, f32::max);
         return (800.0f32.min(ctx.w - 24.0), PAD + 48.0 + 12.0 + list + 12.0 + 20.0 + PAD);
     }
-    let pins = pinned(st).len().div_ceil(COLS).clamp(1, 3) as f32;
+    let pins = layout_count(st).div_ceil(COLS).clamp(1, 3) as f32;
     let recent = if st.cfg.search.recent { st.recent.len().min(6).div_ceil(2) as f32 } else { 0.0 };
     // Pins, recent files and the beginning of all apps, so that it is clear there is more below.
     let apps = if listed(st).is_empty() { 0.0 } else { 34.0 + 2.4 * TILE };
     let list = 30.0 + pins * TILE + added_height(st) + if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 } + apps;
     (640.0, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
+}
+
+// Keep the viewport and scroll range stable while the preview closes a row.
+fn layout_count(st: &State) -> usize {
+    let count = pinned(st).len();
+    if st.lifted.is_some() { count.max(saved_pinned(st).len()) } else { count }
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -480,8 +565,7 @@ pub fn draw(ui: &mut Ui) {
     if let Some((_, apps)) = opened(st) {
         ui.out.body = Some((a, 30.0 + apps.len().div_ceil(COLS).max(1) as f32 * TILE));
     }
-    let list = 30.0
-        + pinned(st).len().div_ceil(COLS).max(1) as f32 * TILE
+    let list = grid_bottom(layout_count(st))
         + added_height(st)
         + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 }
         + if listed(st).is_empty() { 0.0 } else { 34.0 + lettered(st).len() as f32 * LETTER + listed(st).len() as f32 * LINE_APP };
@@ -519,7 +603,7 @@ fn recent(st: &State) -> usize {
 /// The size of an app on the pointer.
 pub const LIFTED: (f32, f32) = (60.0, 60.0);
 pub fn lifted(ui: &mut Ui) {
-    let Some(id) = ui.st.lifted.as_deref() else { return };
+    let Some(id) = ui.st.lifted.as_deref().or_else(|| ui.st.pin_melt.as_ref().map(|m| m.app.as_str())) else { return };
     if let Some((_, apps)) = folder(id) {
         folder_picture(ui, ui.p.area().center(48.0, 48.0), &apps);
         return;
@@ -528,25 +612,28 @@ pub fn lifted(ui: &mut Ui) {
     ui.start_app(key, ui.p.area().center(40.0, 40.0));
 }
 
-/// The name of a folder being written: a soft pill in the colour of the accent, without a frame.
+fn folder_field_rect(bounds: Rect, text: f32, centred: bool) -> Rect {
+    let w = (text + 20.0).max(if centred { 48.0 } else { 120.0 }).min(bounds.w);
+    if centred { bounds.center(w, bounds.h) } else { Rect { w, ..bounds } }
+}
+
+/// Keep the text on the same baseline and centre as the finished label.
 fn compact_folder_field(ui: &mut Ui, r: Rect, size: f32, invalid: bool, centred: bool) {
     let c = ui.c;
+    let text = ui.st.draft(Field::FolderName);
+    let w = ui.p.measure(if text.is_empty() { tr("Folder name") } else { text }, size, 400);
+    let r = folder_field_rect(r, w, centred);
     let q = r.h / 2.0;
-    let tint = if invalid { c.bad } else { c.accent };
-    ui.p.fill(r, q, tint.alpha(0.2));
+    ui.p.fill(r, q, c.raised);
     if invalid {
-        ui.p.stroke(r, q, 1.0, tint.alpha(0.7));
+        ui.p.stroke(r, q, 1.0, c.bad.alpha(0.7));
     }
     let s = ui.spot(r, tr("Folder name"), q, Act::Field(Field::FolderName));
     s.role = Role::Field;
     s.glow = None;
-    let mut a = r.inset(8.0, 0.0);
+    let mut a = r.inset(if centred { 5.0 } else { 10.0 }, 0.0);
     if centred {
-        // The name stands where it will stay when the field is gone.
-        let text = ui.st.drafts.get(&Field::FolderName).map_or("", |t| t.text.as_str());
-        let w = ui.p.measure(if text.is_empty() { tr("Folder name") } else { text }, size, 400);
-        let free = ((a.w - w) / 2.0).max(0.0);
-        a = rect(a.x + free, a.y, a.w - free, a.h);
+        a.cut_left(((a.w - w) / 2.0).max(0.0));
     }
     ui.edit(a, Field::FolderName, tr("Folder name"), size);
 }
@@ -576,6 +663,9 @@ fn folder_tile(ui: &mut Ui, r: Rect, pin: &str, name: &str, apps: &[&str]) {
     let s = ui.spot(q, name, 16.0, Act::Folder(Some(name.into())));
     s.alt = Act::Open(What::Menu(Menu::StartFolder(name.into())));
     s.drag = if editing { None } else { Some(pin.into()) };
+    if editing {
+        s.glow = None;
+    }
     let lifted = ui.st.lifted.as_deref().is_some_and(|l| l == pin || folder(l).is_some_and(|f| f.0 == name));
     let icons = if lifted {
         vec![]
@@ -607,8 +697,13 @@ fn folder_picture(ui: &mut Ui, back: Rect, apps: &[&str]) {
     }
     for (n, id) in apps.iter().take(4).enumerate() {
         let key = ui.st.cfg.bar.icons.get(*id).map_or(*id, |s| s.as_str());
-        ui.start_app(key, rect(back.x + 6.0 + (n % 2) as f32 * 19.0, back.y + 6.0 + (n / 2) as f32 * 19.0, 17.0, 17.0));
+        ui.start_app(key, folder_slot(back, n));
     }
+}
+
+fn row_icon(ui: &mut Ui, id: &str, pic: Rect) {
+    let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
+    ui.start_app(key, pic);
 }
 
 pub fn body(ui: &mut Ui) {
@@ -631,9 +726,9 @@ pub fn body(ui: &mut Ui) {
         if out {
             ui.text(tr("Hold here to go back or drop to ungroup"), head, 14.0, 600, c.accent);
         } else if st.renaming_folder.as_deref() == Some(name.as_str()) {
-            let field_w = (head.w * 0.45).clamp(150.0, 240.0);
-            let field_r = head.cut_left(field_w).inset(0.0, 2.0);
-            compact_folder_field(ui, field_r, 13.5, st.folder_error.is_some(), false);
+            let field_w = (head.w * 0.45).clamp(120.0, 240.0).min(head.w);
+            let field_r = head.cut_left(field_w).inset(0.0, 2.0).offset(-4.0, 0.0);
+            compact_folder_field(ui, field_r, 14.0, st.folder_error.is_some(), false);
             if let Some(err) = st.folder_error {
                 head.cut_left(10.0);
                 ui.text(err.hint(), head, 12.0, 500, c.bad);
@@ -690,8 +785,7 @@ pub fn body(ui: &mut Ui) {
                 s.alt = Act::Open(What::Menu(Menu::StartApp(id.clone())));
                 s.drag = Some(id.clone());
                 r.cut_left(8.0);
-                let key = st.cfg.bar.icons.get(id).map_or(id.as_str(), |s| s.as_str());
-                ui.start_app(key, r.cut_left(28.0).center(26.0, 26.0));
+                row_icon(ui, id, r.cut_left(28.0).center(26.0, 26.0));
                 r.cut_left(10.0);
                 ui.text(&name, r, 12.5, 400, c.text);
             }
@@ -724,8 +818,7 @@ pub fn body(ui: &mut Ui) {
             s.alt = Act::Open(What::Menu(Menu::StartApp(id.clone())));
             s.drag = Some(id.clone());
             let mut r = q.inset(12.0, 0.0);
-            let key = ui.st.cfg.bar.icons.get(&id).map_or(id.as_str(), |s| s.as_str());
-            ui.start_app(key, r.cut_left(28.0).center(24.0, 24.0));
+            row_icon(ui, &id, r.cut_left(28.0).center(24.0, 24.0));
             r.cut_left(14.0);
             ui.text(&name, r, 13.0, 400, ui.c.text);
         }
@@ -842,7 +935,7 @@ fn an_app_goes_into_a_folder_and_comes_out_again() {
     // Nothing gets lost when it is there already or the folder is gone.
     assert_eq!(put(pins.clone(), "a", "Games"), pins);
     assert_eq!(put(pins.clone(), "c", "Gone"), pins);
-    assert_eq!(take_out(pins.clone(), "a"), v(&["folder:Games|b", "a", "c", "folder:Empty", "d"]));
+    assert_eq!(take_out(pins.clone(), "a"), v(&["folder:Games|b", "c", "folder:Empty", "d", "a"]));
     assert_eq!(take_out(pins.clone(), "c"), pins);
 }
 
@@ -989,6 +1082,48 @@ fn unique_folder_names_and_validation_with_pipes_and_spaces() {
     let (same, key) = rename_folder(pins, "Папка", "  папка  ").unwrap();
     assert_eq!(key, "папка");
     assert_eq!(same, v(&["folder:папка|a|b", "folder:Игры|c|d"]));
+}
+
+#[test]
+fn folder_field_fits_the_label_and_stays_inside_the_tile_or_header() {
+    let bounds = rect(504.0, 183.0, 92.0, 20.0);
+    for (text, width) in [(0.0, 48.0), (36.0, 56.0), (60.0, 80.0), (200.0, 92.0), (8.0, 48.0)] {
+        let field = folder_field_rect(bounds, text, true);
+        assert_eq!(field.w, width);
+        assert_eq!(field.center_point(), (550.0, 193.0));
+    }
+    let head = rect(36.0, 2.0, 240.0, 26.0);
+    for (text, width) in [(8.0, 120.0), (116.0, 136.0), (300.0, 240.0)] {
+        assert_eq!(folder_field_rect(head, text, false), Rect { w: width, ..head });
+    }
+}
+
+#[test]
+fn ungroup_starts_in_the_four_miniatures_then_the_middle_across_rows() {
+    let tile = rect(500.0, 214.0, 100.0, TILE);
+    let back = folder_back(tile);
+    let expected = [
+        rect(532.0, 231.0, 17.0, 17.0), rect(551.0, 231.0, 17.0, 17.0),
+        rect(532.0, 250.0, 17.0, 17.0), rect(551.0, 250.0, 17.0, 17.0),
+    ];
+    for count in [1, 2, 4, 5, 12] {
+        let apps: Vec<_> = (0..count).map(|i| format!("id{i}")).collect();
+        let mut pins = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        pins.push(format!("folder:Work|{}", apps.join("|")));
+        pins.push("last".into());
+        let after = ungroup_folder(pins, "Work");
+        assert_eq!(&after[..5], ["a", "b", "c", "d", "e"]);
+        assert_eq!(&after[5..5 + count], apps.as_slice());
+        assert_eq!(&after[5 + count..], ["last"]);
+        for i in 0..count {
+            let from = folder_slot(back, i);
+            if i < 4 {
+                assert_eq!(from, expected[i]);
+            } else {
+                assert_eq!(from, rect(545.0, 244.0, 10.0, 10.0));
+            }
+        }
+    }
 }
 
 #[test]
@@ -1161,6 +1296,7 @@ fn start_folder_ui_spots_preview_rename_and_drag_return_bar() {
     st.field = Some(Field::FolderName);
     let out = probe(&st);
     assert!(out.spots.iter().any(|s| matches!(s.act, Act::Field(Field::FolderName))));
+    assert!(out.spots.iter().any(|s| matches!(&s.act, Act::Folder(Some(n)) if n == "Work") && s.glow.is_none()));
     assert!(out.sprites.iter().any(|s| s.key == "start-folder:Work" && matches!(s.draw, Drawn::FolderTile { editing: true, .. })));
 
     // Open folder: clicking title renames when idle; dragging restores full-width back/ungroup bar.
@@ -1176,4 +1312,39 @@ fn start_folder_ui_spots_preview_rename_and_drag_return_bar() {
     assert!(!dragging.spots.iter().any(|s| matches!(s.act, Act::RenameFolder(_))));
     let back = dragging.spots.iter().find(|s| matches!(s.act, Act::Folder(None))).expect("back bar");
     assert!(back.r.w > 400.0, "drag return bar must span the full header");
+}
+
+#[test]
+fn drag_back_uses_saved_last_row_even_when_the_preview_loses_it() {
+    let pins = ["a", "b", "c", "d", "e", "f", "g"].map(String::from);
+    let bottom = grid_bottom(pins.len());
+    let preview = unpin_preview(&pins, "a", true, Some((550.0, bottom, 600.0))).unwrap();
+    assert_eq!(preview, ["b", "c", "d", "e", "f", "g"]);
+    assert_eq!(grid_bottom(preview.len()), bottom - TILE);
+    assert!(unpin_preview(&pins, "a", true, Some((550.0, bottom - 1.0, 600.0))).is_none());
+    assert_eq!(grid_drop(&pins, "a", None, 600.0, 550.0, bottom - 1.0), Some(PinDrop::Slot(6)));
+    assert!(unpin_preview(&pins, "a", true, Some((-1.0, bottom, 600.0))).is_none());
+}
+
+#[test]
+fn pin_out_flight_plan_targets_tile_when_visible_and_viewport_edge_when_scrolled_out() {
+    // Tile at row 0, col 1: icon sits at x=130..170 (cx=150), y=45..85 (cy=65).
+    let row0 = rect(100.0, 30.0, 100.0, 92.0);
+    let p = plan_pin_flight((200.0, 15.0), row0, 0.0, 300.0);
+    assert!(p.visible);
+    assert_eq!(p.start, (200.0, 15.0));
+    assert_eq!(p.end, (150.0, 65.0));
+
+    // Tile below the visible viewport: fly toward the bottom edge and fade out, scroll untouched.
+    let row4 = rect(200.0, 30.0 + 4.0 * 92.0, 100.0, 92.0);
+    let below = plan_pin_flight((120.0, 14.0), row4, 0.0, 300.0);
+    assert!(!below.visible);
+    assert_eq!(below.start, (120.0, 14.0));
+    assert_eq!(below.end, (250.0, 288.0));
+
+    // Tile scrolled above the viewport: fly toward the top edge and fade out.
+    let above = plan_pin_flight((120.0, 214.0), row0, 200.0, 300.0);
+    assert!(!above.visible);
+    assert_eq!(above.start, (120.0, 14.0));
+    assert_eq!(above.end, (150.0, 12.0));
 }

@@ -60,6 +60,20 @@ const SNIPPING: &str = "Microsoft.ScreenSketch_";
 /// How many large pictures stay in memory while the list is open.
 const LARGE: usize = 12;
 
+pub fn retire_pictures(stash: &smooth_core::stash::Stash, gone: Vec<String>) {
+    let ours = file("stash");
+    for p in gone {
+        let path = std::path::Path::new(&p);
+        if path.starts_with(&ours) && !stash.items.iter().any(|i| i.face() == Some(p.as_str())) {
+            let _ = std::fs::remove_file(path);
+            // Its folder goes with it; one that is not empty stays by itself.
+            if let Some(dir) = path.parent().filter(|d| *d != ours) {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
 impl App {
     /// Something was copied somewhere.
     pub fn copied(&mut self, c: Copied) {
@@ -70,6 +84,9 @@ impl App {
             }
         }
         if !self.st.cfg.feeds.clipboard {
+            return;
+        }
+        if self.st.cfg.feeds.skip_secrets && matches!(&c.kind, StashKind::Text(t) if smooth_core::secrets::looks_secret(t)) {
             return;
         }
         let shot = c.picture.is_some_and(|p| p.shot);
@@ -101,6 +118,15 @@ impl App {
     pub fn forget_pictures(&mut self, gone: Vec<String>) {
         self.to.ocr.changed();
         self.scan_shots();
+        self.to.text_copy.drop_missing(&self.st.stash);
+        if self.st.text_copy.as_ref().is_some_and(|c| self.st.stash.get(c.id).is_none()) {
+            self.st.text_copy = None;
+            self.cancel(Tick::OcrCopy);
+        }
+        if self.st.qr_item.is_some_and(|id| self.st.stash.get(id).is_none()) {
+            self.st.qr_item = None;
+        }
+        self.st.qr_cache.borrow_mut().retain(|id, _| self.st.stash.get(*id).is_some());
         let ours = file("stash");
         for p in gone {
             let path = std::path::Path::new(&p);
@@ -108,10 +134,9 @@ impl App {
                 let mut icons = self.st.icons.borrow_mut();
                 icons.remove(&format!("preview:{p}"));
                 icons.remove(&format!("{BIG}{p}"));
-                let _ = std::fs::remove_file(path);
-                // Its folder goes with it; one that is not empty stays by itself.
-                if let Some(dir) = path.parent().filter(|d| *d != ours) {
-                    let _ = std::fs::remove_dir(dir);
+                // A failed save must leave the previous history's pictures usable.
+                if self.clipboard_history.writable() {
+                    self.clipboard_history.retired_pictures.push(p);
                 }
             }
         }
@@ -155,6 +180,94 @@ impl App {
         // After cancellation or a failure, the normal fullscreen check resumes the queue.
     }
 
+    /// Explicitly recognize real lines from a picture and copy them to the Windows clipboard.
+    /// Runs even when background screenshot OCR is off or a full-screen window is active.
+    pub fn copy_text_from_image(&mut self, id: u64) {
+        let Some(StashKind::Image(path)) = self.st.stash.get(id).map(|i| i.kind.clone()) else { return };
+        let sequence = if self.run.hands_off { 0 } else { clipboard::sequence() };
+        let Some(copy) = self.to.text_copy.dispatch(&self.link, id, path, sequence) else { return };
+        self.cancel(Tick::OcrCopy);
+        self.st.text_copy = Some(copy);
+        self.st.gentle = true;
+        self.dirty |= topic::LISTS;
+    }
+
+    pub fn copied_text(&mut self, reply: crate::jobs::ocr::TextReply) {
+        if !self.to.text_copy.take_reply(reply.token, reply.id, &self.st.stash) {
+            if self.st.text_copy.as_ref().is_some_and(|c| c.token == reply.token) {
+                self.st.text_copy = None;
+                self.dirty |= topic::LISTS;
+            }
+            return;
+        }
+        let hands_off = self.run.hands_off;
+        let host = self.link_host();
+        let (stage, copied) = crate::jobs::ocr::resolve_copy_result(reply.result, |text| {
+            if hands_off {
+                clipboard::WriteChecked::Written
+            } else {
+                clipboard::write_if_unchanged(host, reply.sequence, &clipboard::Clip::Text(text.into()))
+            }
+        });
+        if let Some(text) = copied {
+            self.copied(Copied { kind: StashKind::Text(text), picture: None, small: None });
+        }
+        let until = Instant::now() + stage.linger();
+        self.st.text_copy = Some(crate::jobs::ocr::TextCopy {
+            id: reply.id,
+            token: reply.token,
+            stage,
+            until: Some(until),
+        });
+        self.st.gentle = true;
+        self.at(Tick::OcrCopy, until);
+        self.dirty |= topic::LISTS;
+        if !self.shows_text_copy(reply.id) {
+            self.say(stage.label(), "");
+        }
+    }
+
+    fn shows_text_copy(&self, id: u64) -> bool {
+        match self.panel() {
+            Some(What::Shot) => self.st.shot.is_some_and(|s| s.id == id),
+            Some(What::Clips) => {
+                if self.st.sort == Sort::Pictures {
+                    self.st.clips.contains(&id)
+                } else {
+                    self.st.clips.get(self.st.selected) == Some(&id)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Toggle the QR code preview for a copied link item.
+    pub fn toggle_qr(&mut self, id: u64, monitor: isize) {
+        let Some(item) = self.st.stash.get(id).cloned() else { return };
+        let Some(qr) = self.st.qr_for(&item) else { return };
+        if !clips::qr_fits_on(&self.st, monitor, qr.size) {
+            return;
+        }
+        if self.panel() != Some(&What::Clips) {
+            self.open(What::Clips, Some(monitor), None);
+        }
+        if !self.st.clips.contains(&id) {
+            self.st.drafts.insert(Field::Clips, TextBox::default());
+            self.st.sort = Sort::All;
+            self.list_clips();
+        }
+        let Some(idx) = self.st.clips.iter().position(|&c| c == id) else { return };
+        if self.st.selected == idx && self.st.qr_item == Some(id) {
+            self.st.qr_item = None;
+        } else {
+            self.st.selected = idx;
+            self.st.qr_item = Some(id);
+            self.reveal = true;
+        }
+        self.st.gentle = true;
+        self.dirty |= topic::VIEW | topic::LISTS;
+    }
+
     // The list.
 
     /// Look up what the list shows, and stay with what was selected.
@@ -164,6 +277,7 @@ impl App {
             st.emoji_sections = smooth_core::emoji::sections(st.draft(Field::Clips), &st.recent_emojis);
             let n = smooth_core::emoji::total(&st.emoji_sections);
             st.selected = st.selected.min(n.saturating_sub(1));
+            st.qr_item = None;
             self.dirty |= topic::LISTS;
             return;
         }
@@ -171,9 +285,13 @@ impl App {
         st.clips = st.stash.find_with_ocr(st.draft(Field::Clips), st.sort, st.cfg.feeds.recognizes_shots());
         let at = on.and_then(|o| st.clips.iter().position(|c| *c == o));
         st.selected = at.unwrap_or(st.selected.min(st.clips.len().saturating_sub(1)));
+        if st.sort == Sort::Pictures || st.clips.get(st.selected).copied() != st.qr_item {
+            st.qr_item = None;
+        }
         self.dirty |= topic::LISTS;
     }
     pub fn open_clips(&mut self) {
+        self.st.qr_item = None;
         self.st.drafts.insert(Field::Clips, TextBox::default());
         self.st.now = util::local_now();
         self.sort_clips(Sort::All);
@@ -185,6 +303,7 @@ impl App {
     }
     /// Another list: begin at its top.
     pub fn first_clip(&mut self) {
+        self.st.qr_item = None;
         self.st.clips.clear();
         self.list_clips();
         self.st.selected = if self.st.sort == Sort::Emoji { 0 } else { self.st.newest() };
@@ -208,6 +327,7 @@ impl App {
             Act::Paste(id) => {
                 if let Some(i) = self.st.clips.iter().position(|c| *c == id).filter(|i| *i != self.st.selected) {
                     self.st.selected = i;
+                    self.st.qr_item = None;
                     self.dirty |= topic::VIEW;
                 }
             }
@@ -300,7 +420,10 @@ impl App {
                 return true;
             }
         };
-        self.st.selected = to;
+        if to != self.st.selected {
+            self.st.selected = to;
+            self.st.qr_item = None;
+        }
         self.reveal = true;
         self.dirty |= topic::VIEW;
         true

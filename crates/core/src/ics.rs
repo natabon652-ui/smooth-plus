@@ -9,6 +9,15 @@ pub struct Event {
     pub start: i64,
     pub end: i64,
     pub all_day: bool,
+    pub reminder: Reminder,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reminder {
+    pub uid: String,
+    pub utc: Option<i64>,
+    pub offset: Option<i64>,
+    pub link: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -21,10 +30,12 @@ struct Raw<'a> {
     length: Option<i64>,
     rule: String,
     skip: Vec<i64>,
-    extra: Vec<i64>,
+    extra: Vec<(i64, Option<i64>)>,
     recurrence_id: Option<i64>,
     uid: String,
     cancelled: bool,
+    offset: Option<i64>,
+    link: Option<String>,
 }
 
 fn unescape(s: &str) -> String {
@@ -180,11 +191,24 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
     let mut raws: Vec<Raw> = Vec::new();
     let mut cur: Option<Raw> = None;
     let mut nested = 0;
+    let mut alarm = false;
     for (name, params, val) in unfolded.lines().filter_map(property) {
         match (name.as_str(), val) {
             ("BEGIN", "VEVENT") => cur = Some(Raw::default()),
             ("END", "VEVENT") => raws.extend(cur.take()),
-            ("BEGIN", _) if cur.is_some() => nested += 1,
+            ("BEGIN", _) if cur.is_some() => {
+                if nested == 0 { alarm = val.eq_ignore_ascii_case("VALARM"); }
+                nested += 1;
+            }
+            ("TRIGGER", _) if nested == 1 && alarm => {
+                let end = params.split(';').any(|p| p.replace('"', "").eq_ignore_ascii_case("RELATED=END"));
+                if let Some(r) = cur.as_mut().filter(|r| !end && r.offset.is_none()) {
+                    r.offset = match val.strip_prefix('-') {
+                        Some(v) => length(v).map(|s| -s),
+                        None => length(val),
+                    };
+                }
+            }
             ("END", _) if cur.is_some() => nested -= 1,
             _ => {}
         }
@@ -192,12 +216,21 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
         match name.as_str() {
             "SUMMARY" => r.title = unescape(val),
             "LOCATION" => r.place = unescape(val),
+            "URL" | "CONFERENCE" | "X-GOOGLE-CONFERENCE" | "X-MICROSOFT-SKYPETEAMSMEETINGURL" => {
+                if let Some(link) = crate::event_reminders::https(&unescape(val)) {
+                    r.link = Some(link.into());
+                }
+            }
+            "DESCRIPTION" if r.link.is_none() => r.link = crate::event_reminders::https(&unescape(val)).map(str::to_owned),
             "DTSTART" => r.start = read(params, val),
             "DTEND" => r.end = local(params, val),
             "DURATION" => r.length = length(val),
             "RRULE" => r.rule = val.to_string(),
             "EXDATE" => r.skip.extend(val.split(',').filter_map(|v| local(params, v))),
-            "RDATE" => r.extra.extend(val.split(',').filter_map(|v| local(params, v))),
+            "RDATE" => r.extra.extend(val.split(',').filter_map(|v| {
+                let (t, _, zone) = read(params, v)?;
+                Some((here(t, zone), zone.map(|z| z.utc(t))))
+            })),
             "RECURRENCE-ID" => r.recurrence_id = local(params, val),
             "UID" => r.uid = val.to_string(),
             "STATUS" => r.cancelled = val.eq_ignore_ascii_case("CANCELLED"),
@@ -214,19 +247,20 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
         let start = here(first, zone);
         let len = (r.end.or(r.length.map(|l| start + l)).unwrap_or(start + if all_day { DAY } else { 0 }) - start).max(0);
         let mut seen = std::collections::HashSet::new();
-        let mut include = |s: i64| {
+        let mut include = |s: i64, utc| {
             if !seen.insert(s) {
                 return;
             }
             let gone = r.skip.contains(&s) || r.recurrence_id.is_none() && moved.iter().any(|m| m.0 == r.uid && m.1 == s);
             if !gone && s < hi && (s + len > lo || s >= lo) {
-                out.push(Event { title: r.title.clone(), place: r.place.clone(), start: s, end: s + len, all_day });
+                let reminder = Reminder { uid: r.uid.clone(), utc, offset: r.offset, link: r.link.clone() };
+                out.push(Event { reminder, title: r.title.clone(), place: r.place.clone(), start: s, end: s + len, all_day });
             }
         };
-        for &s in &r.extra {
-            include(s);
+        for &(s, utc) in &r.extra {
+            include(s, utc);
         }
-        let mut push = |t: i64| include(here(t, zone));
+        let mut push = |t: i64| include(here(t, zone), zone.map(|z| z.utc(t)));
         if r.rule.is_empty() || r.recurrence_id.is_some() {
             push(first);
         } else {

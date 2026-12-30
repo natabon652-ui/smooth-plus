@@ -18,6 +18,8 @@ struct Item {
     act: Act,
     bad: bool,
     arrow: bool,
+    disabled: bool,
+    tip: Option<String>,
 }
 const ROW: f32 = 34.0;
 const GAP: f32 = 9.0;
@@ -119,12 +121,12 @@ fn system_item(st: &State, item: StartMenuItem) -> Item {
         StartMenuItem::PowerOptions => (g::BOLT, Act::Url("ms-settings:powersleep".into()), false),
         StartMenuItem::InstalledApps => (g::APPS, Act::Url("ms-settings:appsfeatures".into()), false),
     };
-    Item { glyph, label, act, bad: false, arrow }
+    Item { glyph, label, act, bad: false, arrow, disabled: false, tip: None }
 }
 
 fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
-    let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false, arrow: false });
-    let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true, arrow: false });
+    let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false, arrow: false, disabled: false, tip: None });
+    let bad = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: true, arrow: false, disabled: false, tip: None });
     // In every menu that opens on the bar itself.
     let settings = || i(g::SETTINGS, tr("Settings of Smooth Plus"), Act::Open(What::Settings(Page::General)));
     let refresh = || i(g::DOWNLOAD, tr("Refresh the bar"), Act::Reload);
@@ -150,6 +152,11 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             }
             v.push(None);
             v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
+            // A standalone executable supplies its own name and icon. A Steam URI needs the catalogue.
+            if st.app(id).is_some() || (!game && id.contains(":\\") && id.to_ascii_lowercase().ends_with(".exe")) || start::is_pinned(st, id) {
+                let (glyph, label, act) = search::start_pin(st, id);
+                v.push(i(glyph, label, act));
+            }
             v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });
             v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
             if open {
@@ -191,18 +198,18 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
         Menu::Folders(id) => {
             let all = start::pinned(st);
             let inside = start::folder_of(&all, id);
-            let mut v = vec![Some(Item { glyph: QUESTION, label: tr("Which folder?").into(), act: Act::None, bad: false, arrow: false }), None];
+            let mut v = vec![Some(Item { glyph: QUESTION, label: tr("Which folder?").into(), act: Act::None, bad: false, arrow: false, disabled: false, tip: None }), None];
             v.extend(start::folders(&all).into_iter().filter(|f| Some(*f) != inside).map(|f| i(g::FOLDER, f, Act::ToFolder(id.clone(), f.into()))));
             v
         }
         Menu::Uninstall(id) => {
             // The question comes first, right under the pointer, so a second click hits nothing.
-            let first = Item { glyph: QUESTION, label: question(st, id), act: Act::None, bad: false, arrow: false };
+            let first = Item { glyph: QUESTION, label: question(st, id), act: Act::None, bad: false, arrow: false, disabled: false, tip: None };
             vec![Some(first), None, bad(g::DELETE, tr("Uninstall"), Act::Uninstall(id.clone())), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::Explorer | Menu::Quit | Menu::Unsaved => {
             // Here too the pointer is on the question first.
-            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false });
+            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false, disabled: false, tip: None });
             if matches!(m, Menu::Unsaved) {
                 return vec![
                     says(QUESTION, tr("Save the changes?")),
@@ -220,19 +227,19 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             vec![says(QUESTION, ask), says(NOTE, note), None, yes, i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::Theme(name) => {
-            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false });
+            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false, disabled: false, tip: None });
             let gone = name.clone();
             let delete = Act::Set(Rc::new(move |c| c.drop_theme(&gone)));
             vec![says(QUESTION, theme_question(name)), says(NOTE, tr("It cannot be brought back").into()), None, bad(g::DELETE, tr("Delete"), delete), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::Set(name) => {
-            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false });
+            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false, disabled: false, tip: None });
             let gone = name.clone();
             let delete = Act::Set(Rc::new(move |c| c.drop_set(&gone)));
             vec![says(QUESTION, set_question(name)), says(NOTE, tr("The set cannot be brought back").into()), None, bad(g::DELETE, tr("Delete"), delete), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::RestoreSession => {
-            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false });
+            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false, disabled: false, tip: None });
             let note = st.history.previous.as_ref().map_or_else(String::new, |p| {
                 let count = smooth_core::i18n::plural(p.windows.len() as u64, "window", "windows", ["окно", "окна", "окон"]);
                 format!("{} · {count}", session_when(st, p.at))
@@ -247,7 +254,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             ]
         }
         Menu::Session(s) => {
-            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false });
+            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false, disabled: false, tip: None });
             let (note, yes) = match *s {
                 Session::Lock => (tr("You will need to sign in again"), i(g::LOCK, tr("Lock"), Act::Session(Session::Lock))),
                 Session::Sleep => (tr("Your open apps will stay as they are"), i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep))),
@@ -258,7 +265,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             vec![says(QUESTION, session_question(*s)), says(NOTE, note), None, yes, i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::StashClear => {
-            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false });
+            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false, disabled: false, tip: None });
             vec![
                 says(QUESTION, tr("Clear clipboard?")),
                 says(NOTE, tr("Pinned items will stay")),
@@ -327,7 +334,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             rows
         }
         Menu::NotesClear => {
-            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false });
+            let says = |glyph, label: &str| Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false, disabled: false, tip: None });
             vec![
                 says(QUESTION, tr("Clear notifications?")),
                 says(NOTE, tr("They also disappear from Windows notifications")),
@@ -441,9 +448,35 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                         v.push(i(g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())));
                     }
                 }
-                StashKind::Text(_) if x.link().is_some() => v.extend(x.link().map(|l| i(g::GLOBE, tr("Open link"), Act::Url(l.into())))),
+                StashKind::Text(_) if x.link().is_some() => {
+                    if let Some(l) = x.link() {
+                        v.push(i(g::GLOBE, tr("Open link"), Act::Url(l.into())));
+                        let fits = st.qr_for(x).is_some_and(|q| crate::views::clips::qr_fits_on(st, monitor, q.size));
+                        if fits && st.qr_shown_for(*id) {
+                            v.push(i(g::LINK, tr("Link"), Act::StashQr(*id)));
+                        } else if fits {
+                            v.push(i(g::QR, tr("QR code"), Act::StashQr(*id)));
+                        } else {
+                            v.push(Some(Item {
+                                glyph: g::QR,
+                                label: tr("QR code").into(),
+                                act: Act::None,
+                                bad: false,
+                                arrow: false,
+                                disabled: true,
+                                tip: Some(tr("Link is too long").into()),
+                            }));
+                        }
+                    }
+                }
                 StashKind::Image(p) => {
-                    v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))])
+                    let busy = st.text_copy_busy(*id);
+                    v.extend([
+                        i(if busy { g::MORE } else { g::TEXT }, if busy { tr("Reading text…") } else { tr("Copy text") }, if busy { Act::None } else { Act::StashCopyText(*id) }),
+                        i(g::WINDOW, tr("Open"), Act::Url(p.clone())),
+                        i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())),
+                        i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone())),
+                    ])
                 }
                 _ => {}
             }
@@ -514,12 +547,19 @@ fn paint_rows(ui: &mut Ui, mut a: smooth_core::Rect, v: Vec<Option<Item>>, row: 
             continue;
         }
         let s = ui.spot(r, &i.label, 11.0, i.act);
+        if i.disabled {
+            s.glow = None;
+        }
+        if let Some(tip) = i.tip {
+            s.tip = Some(tip);
+        }
         if let Act::Memo(Action::Browse(Shelf::Book(id))) = s.act {
             s.alt = Act::Open(What::Menu(Menu::Book(id)));
         }
         let mut q = r.inset(11.0, 0.0);
-        let col = if i.bad { c.bad } else { c.text };
-        ui.p.icon(i.glyph, q.cut_left(16.0), 14.0, if i.bad { c.bad } else { c.dim });
+        let col = if i.disabled { c.faint } else if i.bad { c.bad } else { c.text };
+        let icon_col = if i.disabled { c.faint } else if i.bad { c.bad } else { c.dim };
+        ui.p.icon(i.glyph, q.cut_left(16.0), 14.0, icon_col);
         q.cut_left(12.0);
         if i.arrow {
             ui.p.icon(g::RIGHT, q.cut_right(14.0), 11.0, c.dim);
@@ -579,6 +619,32 @@ mod tests {
         let bar = items(&st, 0, &Menu::Bar);
         assert!(bar.iter().flatten().any(|it| matches!(&it.act, Act::RestartExplorer)));
         assert!(bar.iter().flatten().any(|it| matches!(&it.act, Act::Quit)));
+    }
+
+    #[test]
+    fn app_menu_start_pin_is_independent_of_the_bar() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.apps.push(smooth_platform::apps::App { id: "notes".into(), name: "Notes".into(), ..Default::default() });
+        st.cfg.bar.pins = Some(vec!["other".into()]);
+        for (id, pins, expected) in [
+            ("notes", vec![], Some(true)),
+            ("notes", vec!["notes"], Some(false)),
+            ("notes", vec!["folder:Work|other|notes"], Some(false)),
+            (r"C:\Tools\Notes.exe", vec![], Some(true)),
+            ("steam://rungameid/42", vec![], None),
+        ] {
+            st.cfg.bar.start_pins = Some(pins.into_iter().map(String::from).collect());
+            let rows = items(&st, 0, &Menu::App(id.into()));
+            let mut acts = rows.iter().flatten().map(|item| &item.act);
+            assert!(acts.any(|a| matches!(a, Act::Pin(key) if key == id)));
+            let next = acts.next();
+            match expected {
+                Some(on) => assert!(matches!(next, Some(Act::StartPin(key, flag)) if key == id && *flag == on)),
+                None => assert!(!matches!(next, Some(Act::StartPin(..)))),
+            }
+            assert_eq!(st.pins(), ["other"]);
+        }
     }
 
     #[test]
@@ -862,5 +928,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stash_menu_offers_copy_text_for_images_only_and_guards_busy() {
+        use smooth_core::stash::Picture;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.stash.push(StashKind::Text("hello".into()), 1, None);
+        let text_id = st.stash.items[0].id;
+        st.stash.push(StashKind::Image(r"C:\stash\pic.png".into()), 2, Some(Picture { w: 100, h: 80, bytes: 500, shot: false }));
+        let pic_id = st.stash.items[0].id;
+
+        assert!(!items(&st, 0, &Menu::Stash(text_id)).iter().flatten().any(|it| matches!(it.act, Act::StashCopyText(_))));
+        let pic_rows: Vec<Item> = items(&st, 0, &Menu::Stash(pic_id)).into_iter().flatten().collect();
+        assert!(pic_rows.iter().any(|it| it.label == tr("Copy text") && matches!(it.act, Act::StashCopyText(x) if x == pic_id)));
+
+        st.text_copy = Some(crate::jobs::ocr::TextCopy::preview(pic_id, crate::jobs::ocr::TextStage::Busy));
+        let busy_rows: Vec<Item> = items(&st, 0, &Menu::Stash(pic_id)).into_iter().flatten().collect();
+        assert!(!busy_rows.iter().any(|it| matches!(it.act, Act::StashCopyText(_))));
+        assert!(busy_rows.iter().any(|it| it.label == tr("Reading text…") && matches!(it.act, Act::None)));
+
+        for key in ["Copy text", "Reading text…", "Copied", "No text found", "You already copied something else", "No recognition language in Windows", "Could not read text"] {
+            assert!(smooth_core::i18n::known(key), "missing translation for {key}");
+            let ru = smooth_core::i18n::ru(key).unwrap();
+            assert!(!ru.to_lowercase().contains("пилюл") && !ru.to_lowercase().contains("копилк"), "forbidden word in {ru}");
+        }
+    }
+
+    #[test]
+    fn stash_menu_offers_qr_for_links_and_disables_too_long_links() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.stash.push(StashKind::Text("plain text".into()), 1, None);
+        let text_id = st.stash.items[0].id;
+        st.stash.push(StashKind::Text("https://www.rust-lang.org/learn".into()), 2, None);
+        let link_id = st.stash.items[0].id;
+        st.stash.push(StashKind::Text(format!("https://example.com/{}", "a".repeat(1300))), 3, None);
+        let long_id = st.stash.items[0].id;
+
+        assert!(!items(&st, 0, &Menu::Stash(text_id)).iter().flatten().any(|it| matches!(it.act, Act::StashQr(_)) || it.label == tr("QR code")));
+
+        let link_rows: Vec<Item> = items(&st, 0, &Menu::Stash(link_id)).into_iter().flatten().collect();
+        assert!(link_rows.iter().any(|it| it.label == tr("QR code") && !it.disabled && matches!(it.act, Act::StashQr(x) if x == link_id)));
+
+        st.clips = vec![link_id];
+        st.selected = 0;
+        st.qr_item = Some(link_id);
+        let active_rows: Vec<Item> = items(&st, 0, &Menu::Stash(link_id)).into_iter().flatten().collect();
+        assert!(active_rows.iter().any(|it| it.label == tr("Link") && !it.disabled && matches!(it.act, Act::StashQr(x) if x == link_id)));
+
+        let long_rows: Vec<Item> = items(&st, 0, &Menu::Stash(long_id)).into_iter().flatten().collect();
+        let long_qr = long_rows.iter().find(|it| it.label == tr("QR code")).expect("pale QR item");
+        assert!(long_qr.disabled);
+        assert!(matches!(long_qr.act, Act::None));
+        assert_eq!(long_qr.tip.as_deref(), Some(tr("Link is too long")));
     }
 }

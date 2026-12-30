@@ -8,8 +8,15 @@ static RUSSIAN: AtomicBool = AtomicBool::new(false);
 pub fn set_russian(on: bool) {
     RUSSIAN.store(on, Ordering::Relaxed);
 }
+thread_local! {
+    static HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+/// Another language for this thread only. Tests run side by side and must not change each other's words.
+pub fn set_russian_here(on: Option<bool>) {
+    HERE.set(on);
+}
 pub fn russian() -> bool {
-    RUSSIAN.load(Ordering::Relaxed)
+    HERE.get().unwrap_or_else(|| RUSSIAN.load(Ordering::Relaxed))
 }
 
 fn table() -> &'static HashMap<&'static str, &'static str> {

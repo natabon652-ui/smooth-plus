@@ -54,6 +54,7 @@ pub enum Tick {
     Cover,
     Tip,
     Peek,
+    FileHover,
     PinBack,
     /// Holding a dragged Start app over the centre of another app shows the folder backdrop.
     PinFolder,
@@ -63,6 +64,8 @@ pub enum Tick {
     Passing,
     /// Put what was chosen where the user was writing.
     Paste,
+    /// Clear the brief feedback after copying text from a picture.
+    OcrCopy,
     /// The picture of a screenshot reaches the pill.
     Land,
     /// What is being dragged hangs straight again.
@@ -80,6 +83,7 @@ pub enum Tick {
     Rescan,
     Weather,
     Calendars,
+    EventReminder,
     Github,
     Limits,
     Agents,
@@ -288,6 +292,7 @@ pub struct Unsaved {
     pub todos: bool,
     pub notebook: bool,
     pub own: bool,
+    pub reminders: bool,
     pub stash: bool,
     pub emoji: bool,
     pub alarms: bool,
@@ -442,11 +447,12 @@ pub struct Services {
     pub net: Sender<net::Cmd>,
     pub notes: Sender<notify::Cmd>,
     pub light: Sender<power::Cmd>,
-    pub stats: Sender<Option<smooth_platform::stats::Top>>,
+    pub stats: Sender<jobs::StatsAsk>,
     downloads: Sender<()>,
     devices: Sender<()>,
     pub clips: Sender<()>,
     pub ocr: jobs::ocr::Queue,
+    pub text_copy: jobs::ocr::CopySlot,
     pub loader: Loader,
 }
 
@@ -484,6 +490,7 @@ pub struct App {
     pub dirty: u32,
     timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
+    pub clipboard_history: crate::history::History,
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
@@ -492,6 +499,7 @@ pub struct App {
     agents_at: Option<(u64, std::time::SystemTime)>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
+    pub file_hover: crate::drops::Hover,
     peek_hover: PeekHover,
     peek: wins::Peek,
     /// Where it is, on which input window.
@@ -543,6 +551,12 @@ pub struct App {
     device_notices: smooth_core::devices::Notices,
     listening: bool,
     used: (String, i64),
+    /// Events that were already announced, and whether one waits for a free island.
+    event_seen: smooth_core::event_reminders::Seen,
+    event_pending: bool,
+    /// Answers to older questions about the calendars are thrown away.
+    calendar_generation: u64,
+    local_offset: i64,
     /// The last notification shown, and when.
     said: (String, Instant),
     /// How many times in a row the screens could not be set up.
@@ -630,7 +644,12 @@ impl App {
         st.documents_dir = os::files::documents_dir();
         st.todos = store::load(&file("todos.json"));
         st.own = store::load(&file("events.json"));
-        st.stash = store::load(&file("stash.json"));
+        let (clipboard_history, stash) = if run.hands_off {
+            Default::default()
+        } else {
+            crate::history::History::load(&util::data_dir())
+        };
+        st.stash = stash;
         st.recent_emojis = store::load(&file("emoji.json"));
         st.alarms = store::load(&file("alarms.json"));
         st.screen = store::load(&file("screen.json"));
@@ -654,6 +673,7 @@ impl App {
             devices: jobs::devices(&link),
             clips: jobs::clips(&link),
             ocr: Default::default(),
+            text_copy: Default::default(),
             loader: Loader::new(&link),
         };
         let mut a = App {
@@ -671,11 +691,13 @@ impl App {
             dirty: topic::ALL,
             timers: vec![],
             unsaved: Unsaved::default(),
+            clipboard_history,
             lister: wins::Lister::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
+            file_hover: Default::default(),
             peek_hover: PeekHover::Idle,
             peek: wins::Peek::default(),
             pointer: None,
@@ -713,6 +735,10 @@ impl App {
             device_notices: Default::default(),
             listening: false,
             used: (String::new(), util::now()),
+            event_seen: store::load(&file("event-reminders.json")),
+            event_pending: false,
+            calendar_generation: 0,
+            local_offset: { let utc = util::now(); util::to_local(utc) - utc },
             said: (String::new(), Instant::now()),
             failed: 0,
             tray_click: None,
@@ -762,7 +788,7 @@ impl App {
         jobs::power(&a.link, None);
         let _ = a.to.light.send(power::Cmd::Refresh);
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::EventReminder, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
         a.arrived();
@@ -888,6 +914,7 @@ impl App {
                 let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
             }
         }
+        self.st.pin_melt = None;
         let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.take_off();
         if std::mem::take(&mut self.reveal) {
@@ -975,6 +1002,12 @@ impl App {
         }
     }
 
+    fn wants_gpu(&self) -> bool {
+        let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
+        let widget = matches!(self.shown.panel.as_ref().map(|p| &p.what), Some(What::Widget(Island::Gpu)));
+        widget || bar && self.st.cfg.bar.shows(Island::Gpu)
+    }
+
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
         self.sync_discord();
@@ -986,13 +1019,15 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
-        let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network);
+        let gpu_want = widget == Some(Island::Gpu) || bar && self.st.cfg.bar.shows(Island::Gpu);
+        let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network);
         let stats = widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.shown().iter().any(measured);
         if stats && !self.waiting(Tick::Stats) {
-            // Real numbers as soon as possible: the processor's load needs two looks.
+            // Real numbers as soon as possible: the processor's and card's load need two looks.
+            let warming = self.st.cpu.len() < 2 || gpu_want && self.st.gpu_load.len() < 2 && (!self.st.gpu_probed || self.st.gpu.is_some());
             self.after(
                 Tick::Stats,
-                if self.st.cpu.len() < 2 {
+                if warming {
                     250
                 } else if widget.is_some() {
                     1000
@@ -1023,6 +1058,9 @@ impl App {
             t.timer.hold(hold, now);
         }
         self.schedule_pill_tick(now);
+        if self.event_pending && !self.event_blocked() {
+            self.after(Tick::EventReminder, 0);
+        }
         let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
         if dance != self.listening {
             self.listening = dance;
@@ -1036,6 +1074,7 @@ impl App {
             }
         }
         self.sync_records();
+        self.sync_marks();
         self.sync_toast_ring();
     }
 
@@ -1074,7 +1113,7 @@ impl App {
         if self.st.toast.is_none() || self.st.ringing.is_some() {
             return false;
         }
-        if self.st.toast.as_ref().is_some_and(|t| matches!(t.to, To::Memo(_)))
+        if self.st.toast.as_ref().is_some_and(|t| matches!(t.to, To::Memo(_) | To::Event(..)))
             && self.shown.panel.as_ref().is_some_and(|p| p.hosts == Some(Island::Pill)) {
             return true;
         }
@@ -1141,10 +1180,53 @@ impl App {
         }
     }
 
+    /// Pause or resume indeterminate `Busy` icon progress bars on every screen.
+    fn sync_marks(&self) {
+        let base = !self.motion.reduced && self.visible && !self.ending && !self.game;
+        for s in &self.screens {
+            let animated = base && !self.covered.contains(&s.m.id) && s.side.shows(Island::Apps);
+            s.sync_marks(animated, self.motion);
+        }
+    }
+
+    /// Keep a visible tooltip over an app icon up to date as its progress percentage changes.
+    fn sync_mark_tip(&mut self) {
+        let Some((win, slot, Some(place))) = self.hover else { return };
+        if !matches!(slot, Slot::Bar(Island::Apps) | Slot::Pop) {
+            return;
+        }
+        let Some(n) = self.screens.iter().position(|s| s.input == win) else { return };
+        if slot == Slot::Pop && !self.screens[n].surface(slot).is_some_and(|s| s.what == What::Widget(Island::Apps)) {
+            return;
+        }
+        let mon = self.screens[n].m.id;
+        let id = match self.screens[n].spot(slot, place).map(|(s, _)| &s.act) {
+            Some(Act::App(id)) => id.clone(),
+            _ => return,
+        };
+        let Some(tip) = &mut self.shown.tip else { return };
+        if tip.monitor != mon {
+            return;
+        }
+        let name = self.st.app_name(&id);
+        let progress = self.st.tasks_on(mon).iter().find(|t| t.id == id).and_then(|t| self.st.app_mark(t)).and_then(|m| m.progress);
+        let next = crate::views::bar::app_tip(&name, progress);
+        if slot == Slot::Pop && next == name {
+            self.shown.tip = None;
+        } else if tip.what != What::Tip(next.clone()) {
+            tip.what = What::Tip(next);
+        }
+    }
+
     /// What time it is, here and where the second clock is.
     fn look_at_clocks(&mut self) {
         let utc = util::now();
         self.st.now = util::to_local(utc);
+        if self.local_offset != self.st.now - utc {
+            self.local_offset = self.st.now - utc;
+            self.later(Tick::EventReminder, 0);
+            self.later(Tick::Calendars, 0);
+        }
         let g = &self.st.cfg.general;
         let there = g.elsewhere.as_ref().filter(|_| g.clocks == smooth_core::config::Clocks::Two);
         self.st.ahead = there.and_then(|t| util::zone_ahead(&t.zone, utc)).map(|s| utc + s - self.st.now);
@@ -1216,7 +1298,7 @@ impl App {
                     Some(What::Widget(Island::Cpu)) => Some(Top::Cpu),
                     _ => None,
                 };
-                let _ = self.to.stats.send(top);
+                let _ = self.to.stats.send(jobs::StatsAsk { top, gpu: self.wants_gpu() });
                 self.language();
             }
             Tick::Language => {
@@ -1270,6 +1352,13 @@ impl App {
                 self.dirty |= topic::PILL | topic::NOTES;
             }
             Tick::Paste => self.go_on_pasting(),
+            Tick::OcrCopy => {
+                if self.st.text_copy.as_ref().is_some_and(|c| c.expired(Instant::now())) {
+                    self.st.text_copy = None;
+                    self.st.gentle = true;
+                    self.dirty |= topic::LISTS;
+                }
+            }
             Tick::Land => self.land(),
             Tick::Level => self.level(),
             Tick::Windows => {
@@ -1312,6 +1401,7 @@ impl App {
                 }
             }
             Tick::Tip => self.show_tip(),
+            Tick::FileHover => self.raise_under_file(),
             Tick::Peek => {
                 if matches!(self.peek_hover, PeekHover::Rest(..) | PeekHover::Show(_)) {
                     self.track_peek();
@@ -1371,10 +1461,12 @@ impl App {
                     self.after(Tick::Weather, 30 * 60_000);
                 }
             }
+            Tick::EventReminder => self.event_reminder(),
             Tick::Calendars => {
                 let urls = self.st.cfg.feeds.calendars.clone();
                 if !urls.is_empty() {
-                    jobs::calendars(&self.link, urls);
+                    self.calendar_generation += 1;
+                    jobs::calendars(&self.link, urls, self.calendar_generation);
                     self.after(Tick::Calendars, 30 * 60_000);
                 }
             }
@@ -1489,7 +1581,13 @@ impl App {
                 self.after(Tick::Display, 400);
             }
             Ev::Display => self.after(Tick::Display, 400),
+            Ev::ClockChanged => {
+                self.after(Tick::Minute, 0);
+                self.later(Tick::EventReminder, 0);
+                self.later(Tick::Calendars, 0);
+            }
             Ev::Resumed => {
+                self.later(Tick::EventReminder, 0);
                 self.power_changed();
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
@@ -1507,6 +1605,7 @@ impl App {
                 self.sync_discord();
                 if on && self.st.discord.active() { self.dirty |= topic::DISCORD_TIME; }
                 self.sync_records();
+                self.sync_marks();
                 self.sync_toast_ring();
                 self.schedule_devices();
                 self.schedule_game_edge();
@@ -1553,7 +1652,15 @@ impl App {
             }
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
-            Ev::Drop(h, files, text) => self.dropped(h, files, text),
+            Ev::Keep(item) => {
+                self.keep(item);
+                self.later(Tick::Unhover, 1200);
+            }
+            Ev::Drop(action, files) => {
+                if matches!(self.grab, crate::input::Grab::None) && self.taking.is_none() {
+                    crate::drops::start(&self.link, action, files);
+                }
+            }
             Ev::Drag(h, at) => self.dragged(h, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
             e => self.input(e),
@@ -1756,6 +1863,7 @@ impl App {
         if self.st.active != h {
             self.screen_time();
             self.st.active = h;
+            self.file_hover.activated(h);
             self.st.attention.remove(&h);
             self.dirty |= topic::APPS;
         }
@@ -1957,7 +2065,7 @@ impl App {
                 }
                 self.schedule_devices();
             }
-            Msg::Stats(s, top) => {
+            Msg::Stats(s, top, gpu) => {
                 st.cpu.push_back(s.cpu);
                 st.traffic.push_back((s.down as f32, s.up as f32));
                 while st.cpu.len() > 60 {
@@ -1970,11 +2078,25 @@ impl App {
                 if let Some(t) = top {
                     st.top = t;
                 }
+                if let Some(g) = gpu {
+                    st.gpu_probed = true;
+                    if let Some(ref card) = g {
+                        st.gpu_load.push_back(card.load);
+                        while st.gpu_load.len() > 60 {
+                            st.gpu_load.pop_front();
+                        }
+                    } else {
+                        st.gpu_load.clear();
+                    }
+                    st.gpu = g;
+                }
                 self.dirty |= topic::STATS;
             }
             Msg::Copied(c) => self.copied(c),
             Msg::Recognized(answer) => self.recognized(answer),
+            Msg::CopiedText(reply) => self.copied_text(reply),
             Msg::Dragged => self.drag_on(),
+            Msg::DropFailed => self.say(tr("Could not open or transfer the files"), ""),
             Msg::Taken(yes) => self.taken(yes),
             Msg::Icon(k, p) => {
                 // Whatever is still in use will be asked for again.
@@ -2069,8 +2191,10 @@ impl App {
                 st.towns = v;
                 self.dirty |= topic::VIEW;
             }
-            Msg::Events(v) => {
+            Msg::Events(generation, v) => {
+                if generation != self.calendar_generation { return; }
                 st.events = v;
+                self.later(Tick::EventReminder, 0);
                 self.dirty |= topic::AGENDA;
             }
             Msg::Github(v) => {
@@ -2208,6 +2332,7 @@ impl App {
         self.st.pals = next_pals;
         self.drift();
         self.sync_records();
+        self.sync_marks();
     }
     /// Lights move in the glass only when the design has some, and not while a game or a film covers a screen.
     fn drift(&self) {
@@ -2272,7 +2397,7 @@ impl App {
             self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
         }
         for s in &self.screens {
-            crate::drop::accept(s.input);
+            crate::drop::accept(s.input, &s.drops);
         }
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
         self.st.main = self.st.monitor;
@@ -2344,6 +2469,10 @@ impl App {
                 self.app_volume_at = None;
             }
             let win = self.screens[i].input;
+            if self.file_hover.icon.as_ref().is_some_and(|a| a.0 == win) {
+                self.file_hover.icon = None;
+                self.cancel(Tick::FileHover);
+            }
             if self.hover.is_some_and(|h| h.0 == win) {
                 self.hover = None;
             }
@@ -2356,7 +2485,7 @@ impl App {
             let m = self.screens[i].m.clone();
             match Overlay::new(&self.gfx, &self.st, &m) {
                 Ok(overlay) => {
-                    crate::drop::accept(overlay.input);
+                    crate::drop::accept(overlay.input, &overlay.drops);
                     self.screens[i] = overlay;
                     self.restyle_one(i);
                 }
@@ -2389,8 +2518,11 @@ impl App {
         }
         self.stop_peek();
         self.edge_hold = EdgeHold::Idle;
+        self.file_hover.icon = None;
+        self.cancel(Tick::FileHover);
         let (desk, desk_at) = (self.shown.desk.take(), self.shown.desk_at);
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
+        self.st.qr_item = None;
         (self.st.app_volume, self.app_volume_at) = (None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
@@ -2585,6 +2717,7 @@ impl App {
             }
         }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        self.file_hover.retain(&st.owner);
         self.sync_discord();
         if matches!(self.peek_hover, PeekHover::Show(h) | PeekHover::Rest(h, _) if !self.st.owner.contains_key(&h)) {
             self.stop_peek();
@@ -3066,6 +3199,7 @@ impl App {
         self.drift();
         self.aside();
         self.sync_records();
+        self.sync_marks();
         self.sync_discord();
         self.schedule_downloads();
         self.schedule_game_edge();
@@ -3366,7 +3500,11 @@ impl App {
         self.set_field(None);
         if self.shown.desk.is_none() {
             (self.st.kept, self.st.saved) = (Some(self.st.cfg.clone()), false);
+            self.st.undo.clear();
         }
+        self.st.drafts.insert(Field::FindSetting, TextBox::default());
+        self.st.find.target.set(None);
+        self.st.find.reveal.set(false);
         let fresh = self.shown.desk.as_ref().is_none_or(|p| p.what != what);
         if fresh {
             self.st.settings_from = None;
@@ -3383,18 +3521,39 @@ impl App {
         self.dirty |= topic::VIEW;
         self.take_keyboard(monitor);
     }
-    /// The settings are to be closed. What was changed is kept, without asking.
+    /// The settings are to be closed. What was only tried out needs an answer first: it is asked at the cross.
     pub fn leave_desk(&mut self) {
         self.set_field(None);
-        if self.st.unsaved() {
-            self.keep_changes();
+        let Some(monitor) = self.shown.desk.as_ref().map(|p| p.monitor) else { return };
+        if !self.st.unsaved() {
+            return self.close_desk();
         }
-        self.close_desk();
+        // It is asked where it can be seen.
+        if !self.run.hands_off {
+            if let Some(s) = self.screen(monitor) {
+                win::reveal_settings(s.settings_hwnd);
+            }
+        }
+        let (id, from) = self.desk_cross(monitor).unwrap_or((monitor, Rect::default()));
+        self.open_menu(What::Menu(Menu::Unsaved), id, from);
+    }
+    /// The cross of the settings: the screen it is on, and where.
+    fn desk_cross(&self, monitor: isize) -> Option<(isize, Rect)> {
+        let s = self.screen(monitor)?;
+        let (_, r) = s.surface(Slot::Desk)?.page.out.spots.iter().find(|x| matches!(x.act, Act::Close)).map(|x| ((), x.r))?;
+        let a = s.desk_screen_rect(r);
+        let t = self.screens.iter().find(|s| {
+            let m = &s.m;
+            (m.x..m.x + m.w).contains(&(a.cx() as i32)) && (m.y..m.y + m.h).contains(&(a.cy() as i32))
+        })?;
+        let k = t.scale;
+        Some((t.m.id, rect((a.x - t.m.x as f32) / k, (a.y - t.m.y as f32) / k, a.w / k, a.h / k)))
     }
     pub fn close_desk(&mut self) {
         self.set_field(None);
         self.set_recording(None);
         self.st.kept = None;
+        self.st.undo.clear();
         self.st.language_choices = false;
         self.st.edit_screen = None;
         self.st.edit_set = None;
@@ -3595,6 +3754,12 @@ impl App {
                 self.st.pin_drop = None;
                 self.st.folder_preview = None;
                 self.st.pin_land.set(None);
+                self.st.ungrouping.take();
+                self.st.pin_out.set(None);
+                self.st.pin_melt = None;
+                self.st.pin_appear.set(None);
+                self.st.pin_from_grid = false;
+                self.st.closing_folder.set(None);
                 self.st.cargo_instant.set(false);
                 self.st.letters = false;
                 self.st.jump.set(None);
@@ -3607,6 +3772,7 @@ impl App {
             What::Notes => self.open_notes(),
             What::Clips => self.open_clips(),
             What::Home => {
+                self.st.event_calendar = false;
                 self.st.day = self.st.today();
                 self.look_at_clocks();
             }
@@ -3638,7 +3804,7 @@ impl App {
                 self.st.screen_day = 0;
                 self.screen_time();
             }
-            What::Widget(Island::Memory | Island::Cpu | Island::Disk | Island::Network) => {
+            What::Widget(Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network) => {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
@@ -3666,6 +3832,7 @@ impl App {
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
         if p.what == What::Notes { self.leave_note(); }
+        if p.what == What::Clips { self.st.qr_item = None; }
         if self.st.home_replying() {
             self.cancel_reply_quiet();
         }
@@ -3683,6 +3850,12 @@ impl App {
             self.st.pin_drop = None;
             self.st.folder_preview = None;
             self.st.pin_land.set(None);
+            self.st.ungrouping.take();
+            self.st.pin_out.set(None);
+            self.st.pin_melt = None;
+            self.st.pin_appear.set(None);
+            self.st.pin_from_grid = false;
+            self.st.closing_folder.set(None);
             self.st.cargo_instant.set(false);
             self.st.drafts.remove(&Field::FolderName);
         }
@@ -3762,6 +3935,12 @@ impl App {
             notify::Event::Denied => {
                 self.st.notes_denied = true;
                 self.st.unseen.clear();
+            }
+            // Told, and in front of everything: nothing left to do.
+            notify::Event::Opened(n, ok) => {
+                if !ok || !self.sender_in_front(&n) {
+                    self.show_sender(&n);
+                }
             }
             notify::Event::Replied(id, ok) => {
                 let Some(where_) = self.st.replying.as_ref().filter(|r| r.note.id == id && r.stage == ReplyStage::Sending).map(|r| r.where_) else { return };
@@ -3946,6 +4125,28 @@ impl App {
         }
     }
 
+    /// The app a message came from, among those there are.
+    fn sender_app(&self, n: &notify::Note) -> String {
+        let id = self.st.sender(n);
+        // The name Discord sends under belongs to no app. When nothing says which Discord it was, the usual one.
+        if id == n.aumid && self.st.app(&id).is_none() && crate::official_discord(&n.aumid, &n.program, &n.app) {
+            if let Some(a) = self.st.apps.iter().find(|a| a.id.eq_ignore_ascii_case(crate::DISCORD)) {
+                return a.id.clone();
+            }
+        }
+        id
+    }
+    pub fn show_sender(&mut self, n: &notify::Note) {
+        if !n.aumid.is_empty() {
+            let id = self.sender_app(n);
+            self.show(&id);
+        }
+    }
+    fn sender_in_front(&self, n: &notify::Note) -> bool {
+        let id = self.sender_app(n);
+        self.st.owner.get(&wins::foreground()).is_some_and(|o| *o == id)
+    }
+
     fn tray(&mut self, e: tray::Event) {
         match e {
             tray::Event::Icons(v) => {
@@ -3962,6 +4163,21 @@ impl App {
                 self.st.tray = v;
                 self.sync_discord();
                 self.dirty |= topic::TRAY;
+            }
+            tray::Event::Marks(v) => {
+                if self.st.marks == v {
+                    return;
+                }
+                let before = self.st.cfg.bar.marks.then(|| self.st.task_marks());
+                self.st.marks = v;
+                if !self.st.cfg.bar.marks {
+                    return;
+                }
+                let after = self.st.task_marks();
+                if before.as_ref() != Some(&after) {
+                    self.dirty |= topic::MARKS;
+                    self.sync_mark_tip();
+                }
             }
             tray::Event::Balloon { hwnd, title, body } => {
                 let exe = self.st.tray.iter().find(|i| i.hwnd == hwnd).and_then(|i| util::process_path(tray::owner_pid(i))).unwrap_or_default();
@@ -4161,6 +4377,48 @@ impl App {
         self.dirty |= topic::TIMER | topic::PILL | topic::VIEW;
     }
 
+    fn event_blocked(&self) -> bool {
+        self.st.ringing.is_some() || self.st.answering() || !self.visible
+            || self.st.toast.as_ref().is_some_and(|t| t.timer.active(Instant::now()))
+    }
+
+    fn event_reminder(&mut self) {
+        use smooth_core::{date, event_reminders};
+        self.event_pending = false;
+        let utc = util::now();
+        let old = self.event_seen.len();
+        let cutoff = util::to_local(utc) - 7 * date::DAY;
+        self.event_seen.retain(|_, start| *start >= cutoff);
+        if self.event_seen.len() != old && !self.run.hands_off {
+            self.unsaved.reminders = true;
+            self.after(Tick::Save, 0);
+        }
+        let minutes = self.st.cfg.home.event_reminder;
+        let Some(r) = event_reminders::next(&self.st.events, &self.st.own, &self.event_seen, minutes, utc, &util::to_local) else { return };
+        if r.delay > 0 {
+            self.after(Tick::EventReminder, r.delay.min(400 * date::DAY) as u64 * 1000);
+            return;
+        }
+        if self.event_blocked() {
+            self.event_pending = true;
+            return;
+        }
+        self.event_seen.insert(r.key, r.start);
+        if !self.quiet() && !self.game && self.st.cfg.alerts.in_pill {
+            let title: String = r.title.chars().take(120).collect();
+            let body = event_reminders::body(r.start, r.left, r.all_day, r.place, self.st.h24());
+            let to = To::Event(date::Date::of(r.start), r.link.map(str::to_owned));
+            self.say(if title.is_empty() { tr("Calendar") } else { &title }, &body);
+            if let Some(t) = &mut self.st.toast { t.to = to; }
+            self.dirty |= topic::PILL;
+        }
+        if !self.run.hands_off {
+            self.unsaved.reminders = true;
+            self.after(Tick::Save, 0);
+        }
+        self.after(Tick::EventReminder, 0);
+    }
+
     fn check_alarms(&mut self) {
         let local_now = util::local_now();
         self.st.now = local_now;
@@ -4240,12 +4498,60 @@ impl App {
 
     // Settings and files.
 
+    fn settings_page(&self) -> Option<Page> {
+        match self.shown.desk.as_ref().map(|p| &p.what) {
+            Some(What::Settings(p)) => Some(*p),
+            _ => None,
+        }
+    }
+
     /// Change something in the settings themselves: it shows at once, and is kept with "Save".
     pub fn try_out(&mut self, f: impl FnOnce(&mut Config)) {
+        self.try_out_grouped(None, f);
+    }
+    /// Same as [`Self::try_out`], grouping consecutive edits of the same control into one undo step.
+    pub fn try_out_grouped(&mut self, group: Option<UndoGroup>, f: impl FnOnce(&mut Config)) {
+        let before = self.st.cfg.clone();
         let kept = self.st.kept.take();
         self.set(f);
         self.st.kept = kept;
+        let after = self.st.cfg.clone();
+        if before != after {
+            self.st.saved = false;
+            if let Some(page) = self.settings_page() {
+                self.st.undo.record(page, group, before, after, Instant::now());
+            }
+        }
+    }
+    /// Undo (`redo == false`) or redo (`redo == true`) one settings step, going to its page if another is open.
+    pub fn step_settings(&mut self, redo: bool) {
+        let Some(monitor) = self.shown.desk.as_ref().map(|p| p.monitor) else { return };
+        self.set_field(None);
+        let next = if redo { self.st.undo.redo(&self.st.cfg) } else { self.st.undo.undo(&self.st.cfg) };
+        let Some((target, page)) = next else { return };
+        self.set_recording(None);
+        self.st.language_choices = false;
+        self.acted = Some(Instant::now());
+        self.st.gentle = true;
+        let kept = self.st.kept.take();
+        self.set(|c| *c = target);
+        self.st.kept = kept;
         self.st.saved = false;
+        for (f, t) in [
+            (Field::Name, &self.st.cfg.general.name),
+            (Field::Font, &self.st.cfg.look.font),
+            (Field::Github, &self.st.cfg.feeds.github),
+        ] {
+            self.st.drafts.insert(f, TextBox::new(t));
+        }
+        if !self.st.draft(Field::FindSetting).is_empty() {
+            self.st.drafts.insert(Field::FindSetting, TextBox::default());
+        }
+        if self.settings_page() != Some(page) {
+            self.open(What::Settings(page), Some(monitor), None);
+        }
+        self.st.gentle = true;
+        self.dirty = topic::ALL;
     }
     /// Change the settings and do whatever follows from the change.
     pub fn set(&mut self, f: impl FnOnce(&mut Config)) {
@@ -4380,7 +4686,11 @@ impl App {
             self.st.towns.clear();
             self.later(Tick::Weather, 0);
         }
+        if was.home.event_reminder != now.home.event_reminder || was.feeds.calendars != now.feeds.calendars {
+            self.later(Tick::EventReminder, 0);
+        }
         if was.feeds.calendars != now.feeds.calendars {
+            self.calendar_generation += 1;
             self.st.events.clear();
             self.later(Tick::Calendars, 0);
         }
@@ -4397,7 +4707,7 @@ impl App {
             self.st.github.clear();
             self.later(Tick::Github, 0);
         }
-        if was.bar.memory != now.bar.memory {
+        if was.bar.memory != now.bar.memory || !was.bar.shows(Island::Gpu) && now.bar.shows(Island::Gpu) {
             self.later(Tick::Stats, 0);
         }
         if !now.bar.show_downloads || !now.bar.shows(Island::Status) {
@@ -4495,6 +4805,7 @@ impl App {
         }
         cfg.general.welcomed = true;
         self.merge_notes(more);
+        self.later(Tick::EventReminder, 0);
         (self.unsaved.todos, self.unsaved.own, self.unsaved.screen) = (true, true, true);
         self.st.before_file = Some(self.st.cfg.clone());
         self.replace_settings(cfg);
@@ -4513,9 +4824,16 @@ impl App {
     pub fn replace_settings(&mut self, mut cfg: Config) {
         // Permission for this machine is never imported from a backup.
         cfg.general.helper = self.st.cfg.general.helper;
+        let before = self.st.cfg.clone();
         // As after a click: the look turns softly into the new one.
         self.acted = Some(Instant::now());
         self.set(|c| *c = cfg);
+        let after = self.st.cfg.clone();
+        if before != after {
+            if let Some(page) = self.settings_page() {
+                self.st.undo.record(page, None, before, after, Instant::now());
+            }
+        }
         if self.st.kept.is_some() {
             self.st.kept = Some(self.st.cfg.clone());
         }
@@ -4546,8 +4864,8 @@ impl App {
             self.save_notes();
         }
         let notebook = std::mem::take(&mut self.unsaved.notebook);
-        let u = std::mem::take(&mut self.unsaved);
-        let st = &self.st;
+        let mut u = std::mem::take(&mut self.unsaved);
+        let st = &mut self.st;
         let mut ok = true;
         if u.config {
             ok &= st.cfg.save(&file("config.toml")).is_ok();
@@ -4555,11 +4873,15 @@ impl App {
         if u.todos {
             ok &= store::save(&file("todos.json"), &st.todos).is_ok();
         }
+        if u.reminders {
+            ok &= store::save(&file("event-reminders.json"), &self.event_seen).is_ok();
+        }
         if u.own {
             ok &= store::save(&file("events.json"), &st.own).is_ok();
         }
-        if u.stash {
-            ok &= store::save(&file("stash.json"), &st.stash).is_ok();
+        if u.stash && self.clipboard_history.save(&mut st.stash) {
+            u.stash = false;
+            crate::clips::retire_pictures(&st.stash, std::mem::take(&mut self.clipboard_history.retired_pictures));
         }
         if u.emoji {
             ok &= store::save(&file("emoji.json"), &st.recent_emojis).is_ok();
@@ -4585,9 +4907,14 @@ impl App {
                 ok &= store::save(&p, &st.search_history).is_ok();
             }
         }
+        let retry = u.stash && self.clipboard_history.writable();
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.
             self.unsaved = u;
+        } else {
+            self.unsaved.stash = u.stash;
+        }
+        if !ok || retry {
             self.later(Tick::Save, 30_000);
         }
         self.unsaved.notebook = notebook;
@@ -4667,8 +4994,9 @@ pub fn start(run: Run) -> Result<()> {
         unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
-    App::new(run)?.main_loop();
-    Ok(())
+    let result = App::new(run).map(|mut app| app.main_loop());
+    unsafe { windows::Win32::System::Ole::OleUninitialize() };
+    result
 }
 
 fn choose_screen(active: Option<isize>, cursor: isize, screens: &[isize], fallback: isize) -> isize {
@@ -4876,7 +5204,7 @@ mod tests {
         let at = |ms| t0 + Duration::from_millis(ms);
 
         let mut hold = EdgeHold::Idle;
-        // Disabled ("As now") never triggers.
+        // Disabled ("Stay hidden") never triggers.
         assert_eq!(hold.step(false, game_hold(0.3), &screen, None, probe((500, 0)), at(0)), EdgeHoldResult::Idle);
         assert_eq!(hold.step(false, game_hold(0.3), &screen, None, probe((500, 0)), at(1000)), EdgeHoldResult::Idle);
 
@@ -5006,7 +5334,7 @@ mod tests {
 
     #[test]
     fn vanish_and_reveal_preserve_as_now_and_toggle_clicks_for_hold_edge() {
-        // "As now": vanish depends only on game && covered, never on revealed.
+        // "Stay hidden": vanish depends only on game && covered, never on revealed.
         assert!(should_vanish(true, true, FullscreenBar::AsNow, false));
         assert!(should_vanish(true, true, FullscreenBar::AsNow, true));
         assert!(!should_vanish(true, false, FullscreenBar::AsNow, false));
@@ -5018,7 +5346,7 @@ mod tests {
         assert!(!should_vanish(true, false, FullscreenBar::HoldEdge, false));
         assert!(!should_vanish(false, true, FullscreenBar::HoldEdge, false));
 
-        // "As now" drops revealed on a covered screen (unless busy), matching existing behaviour.
+        // "Stay hidden" drops revealed on a covered screen (unless busy), matching existing behaviour.
         assert!(!keep_revealed(FullscreenBar::AsNow, true, true, true, false));
         assert!(keep_revealed(FullscreenBar::AsNow, true, true, false, true));
         assert!(keep_revealed(FullscreenBar::AsNow, false, false, true, false));
@@ -5059,6 +5387,7 @@ mod tests {
             devices: std::sync::mpsc::channel().0,
             clips: std::sync::mpsc::channel().0,
             ocr: Default::default(),
+            text_copy: Default::default(),
             loader: Loader::dummy(),
         };
         let app = App {
@@ -5076,11 +5405,13 @@ mod tests {
             dirty: 0,
             timers: vec![],
             unsaved: Unsaved::default(),
+            clipboard_history: Default::default(),
             lister: wins::Lister::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
+            file_hover: Default::default(),
             peek_hover: PeekHover::Idle,
             peek: wins::Peek::default(),
             pointer: None,
@@ -5118,6 +5449,10 @@ mod tests {
             device_notices: smooth_core::devices::Notices::default(),
             listening: false,
             used: (String::new(), 0),
+            event_seen: Default::default(),
+            event_pending: false,
+            calendar_generation: 0,
+            local_offset: 0,
             said: (String::new(), Instant::now() - Duration::from_secs(60)),
             failed: 0,
             tray_click: None,
@@ -5146,6 +5481,68 @@ mod tests {
             quit: false,
         };
         (app, notes_rx, queue)
+    }
+
+    #[test]
+    fn failed_clipboard_save_stays_dirty_and_retries_on_save_tick() {
+        struct DropDir(PathBuf);
+        impl Drop for DropDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let (mut app, _, _queue) = test_app();
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("smooth-save-{}-{time}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = DropDir(dir.clone());
+        app.clipboard_history = crate::history::History::load(&dir).0;
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = dir.join("stash.dat");
+        std::fs::write(&path, b"other session").unwrap();
+        let busy = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        app.unsaved.stash = true;
+        let before = Instant::now();
+        app.save();
+        assert!(app.unsaved.stash);
+        assert!(app.timers.iter().any(|&(tick, at)| tick == Tick::Save && at >= before + Duration::from_secs(30)));
+        drop(busy);
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), b"other session");
+        app.save();
+        assert!(!app.unsaved.stash);
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.path().extension().is_some_and(|ext| ext == "locked")));
+    }
+
+    #[test]
+    fn copied_secrets_are_skipped_but_deliberate_drops_are_kept() {
+        let (mut app, _, _queue) = test_app();
+        app.st.cfg.feeds.clipboard = true;
+        let item = StashKind::Text("password: A7b8C9d0".into());
+        let copied = || crate::jobs::Copied { kind: item.clone(), picture: None, small: None };
+        app.copied(copied());
+        assert!(app.st.stash.items.is_empty());
+        app.keep(item.clone());
+        assert_eq!(app.st.stash.items[0].kind, item);
+        app.st.cfg.feeds.skip_secrets = false;
+        app.st.stash.clear();
+        app.copied(copied());
+        assert_eq!(app.st.stash.items[0].kind, item);
+    }
+
+    #[test]
+    fn drag_leave_schedules_unhover_and_a_drop_extends_it() {
+        let (mut app, _, _queue) = test_app();
+        let deadline = |app: &App| app.timers.iter().find(|t| t.0 == Tick::Unhover).unwrap().1;
+        let before = Instant::now();
+        app.event(Ev::Drag(17, None));
+        assert!(deadline(&app) >= before + Duration::from_millis(350));
+        assert!(deadline(&app) <= Instant::now() + Duration::from_millis(350));
+        let item = smooth_core::stash::StashKind::Text("Привет".into());
+        let before = Instant::now();
+        app.event(Ev::Keep(item.clone()));
+        assert_eq!(app.st.stash.items[0].kind, item);
+        assert!(deadline(&app) >= before + Duration::from_millis(1200));
+        assert!(deadline(&app) <= Instant::now() + Duration::from_millis(1200));
     }
 
     #[test]
@@ -5186,6 +5583,27 @@ mod tests {
         app.memo_action(DeleteBook(book), 1);
         assert!(app.st.memo(id).unwrap().removed.is_some());
         assert!(!app.st.notebook.books.iter().any(|b| b.id == book));
+    }
+
+    #[test]
+    fn calendar_reminder_waits_for_a_free_island_and_opens_its_day() {
+        let (mut app, _, _queue) = test_app();
+        let start = util::local_now() + 300;
+        let day = smooth_core::date::Date::of(start);
+        app.st.cfg.home.calendar = false;
+        app.st.own.push(store::OwnEvent { title: "Call https://meet.example.org".into(), start, all_day: Some(false) });
+        app.say("Busy", "");
+        app.event_reminder();
+        assert!(app.event_pending && app.event_seen.is_empty());
+        app.st.toast = None;
+        app.event_reminder();
+        assert_eq!(app.st.toast.as_ref().unwrap().to, To::Event(day, Some("https://meet.example.org".into())));
+        app.act(Act::EventDay(day), app.keyboard());
+        assert_eq!(app.panel(), Some(&What::Home));
+        assert!(app.st.event_calendar && !app.st.cfg.home.calendar);
+        assert_eq!(app.st.day, day);
+        app.event_reminder();
+        assert!(app.st.toast.is_none());
     }
 
     #[test]
@@ -5664,5 +6082,514 @@ mod tests {
         assert!(!app.waiting(Tick::PinFolder));
         assert!(!app.waiting(Tick::PinBack));
         assert_eq!(start::saved_pinned(&app.st), saved_before);
+    }
+
+    #[test]
+    fn only_ungroup_on_the_animated_start_grid_arms_folder_flights() {
+        use crate::views::start::saved_pinned;
+        let (mut app, _, _queue) = test_app();
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        let at = crate::acts::At { monitor: 1, slot: Slot::Pop, from: Rect::default(), x: 0.0, y: 0.0 };
+        let pins = ["a", "folder:Work|b|c", "folder:More|d|e", "f"].map(String::from).to_vec();
+        app.st.cfg.bar.start_pins = Some(pins.clone());
+        app.act(Act::FromFolder("b".into()), at);
+        app.act(Act::UngroupFolder("Missing".into()), at);
+        assert!(app.st.ungrouping.take().is_empty());
+
+        for (reduced, open) in [(true, false), (false, true), (false, false)] {
+            app.motion.reduced = reduced;
+            app.st.folder = open.then(|| "Work".into());
+            app.st.cfg.bar.start_pins = Some(pins.clone());
+            app.act(Act::UngroupFolder("Work".into()), at);
+            assert!(app.st.folder.is_none());
+            assert_eq!(saved_pinned(&app.st), ["a", "b", "c", "folder:More|d|e", "f"]);
+            if reduced || open {
+                assert!(app.st.ungrouping.take().is_empty());
+            } else {
+                app.act(Act::UngroupFolder("More".into()), at);
+                assert_eq!(saved_pinned(&app.st), ["a", "b", "c", "d", "e", "f"]);
+                assert_eq!(app.st.ungrouping.take(), pins[1..3]);
+                assert!(app.st.ungrouping.take().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn ungroup_last_column_keeps_scroll_and_all_destinations_even_below_the_view() {
+        use crate::surface::{Cx, Surface};
+        use crate::ui::Ctx;
+        use smooth_compose::{glass::Shade, parts::Lens, Backdrop, GlassStyle};
+        let (mut app, _, _queue) = test_app();
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        let mut pins: Vec<_> = (0..24).map(|i| format!("id{i}")).collect();
+        pins[11] = "folder:Work|a|b|c|d|e|f|g|h|i|j|k|l".into();
+        app.st.cfg.bar.start_pins = Some(pins);
+        let lens = Lens::new(&app.gfx).unwrap();
+        let ctx = Ctx { w: 1280.0, h: 720.0, monitor: 1, apps: 0, zoom: 1.0 };
+        let scale = 1.5;
+        let style = GlassStyle::new(&app.gfx, Backdrop::Solid, scale, Shade { on: false, strength: 1.0, soft: 0.5 }).unwrap();
+        let r = rect(0.0, 0.0, 640.0, 300.0);
+        let cx = Cx { gfx: &app.gfx, st: &app.st, motion: app.motion, ctx, scale, base: scale, lens: &lens, changing_theme: false, pal: None };
+        let mut s = Surface::new(&cx, &style, (1920.0, 1080.0), &What::Start, r, (0.0, 0.0), 0.0).unwrap();
+        s.page.scroll_to(&cx, &What::Start, 100.0).unwrap();
+        let at = crate::acts::At { monitor: 1, slot: Slot::Pop, from: Rect::default(), x: 0.0, y: 0.0 };
+        app.act(Act::UngroupFolder("Work".into()), at);
+        let cx = Cx { gfx: &app.gfx, st: &app.st, motion: app.motion, ctx, scale, base: scale, lens: &lens, changing_theme: false, pal: None };
+        s.update(&cx, &style, &What::Start, r, topic::APPS, None).unwrap();
+        assert!(app.st.ungrouping.take().is_empty());
+        assert_eq!(s.page.scrolled(), 100.0);
+        for (i, id) in crate::views::start::saved_pinned(&app.st).iter().enumerate() {
+            let p = Place::Body(i);
+            assert!(matches!(&s.page.spot(p).unwrap().act, Act::Launch(key) if key == id));
+            if id == "l" {
+                assert!(!s.page.in_view(s.page.place(p).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn start_unpin_keeps_the_lifted_card_at_release_with_a_near_far_or_missing_row() {
+        use crate::overlay::Cargo;
+        use crate::surface::{px, Cx, Surface};
+        use crate::ui::Ctx;
+        use crate::views::start;
+        use smooth_compose::{glass::Shade, parts::Lens, Backdrop, GlassStyle};
+        let (mut app, _, _queue) = test_app();
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        app.st.cfg.search.all_apps = true;
+        app.st.apps = ('A'..='Z').map(|c| os::apps::App {
+            id: c.to_string(), name: c.to_string(), ..Default::default()
+        }).collect();
+        app.st.cfg.bar.start_pins = Some(["A", "Z", "missing"].map(String::from).to_vec());
+        assert!(start::letter_at(&app.st, 'A') < 300.0);
+        assert!(start::letter_at(&app.st, 'Z') > 1000.0);
+        assert!(app.st.app("missing").is_none());
+        let release = (-780, 450);
+        let origin = (-1920, 0);
+        let lens = Lens::new(&app.gfx).unwrap();
+        let ctx = Ctx { w: 1280.0, h: 720.0, monitor: 1, apps: 3, zoom: 1.0 };
+        for id in ["A", "Z", "missing"] {
+            app.last = release;
+            app.drop_pin_body(id.into(), true, Some((140.0, 156.0, 600.0)), None, None);
+            assert!(!start::is_pinned(&app.st, id));
+            assert!(app.st.pin_out.take().is_none());
+            assert!(!app.st.cargo_instant.take());
+            let plan = app.st.pin_melt.as_ref().unwrap();
+            assert_eq!(plan.app, id);
+            assert_eq!(plan.at, release);
+            for scale in [1.0, 1.25, 1.5] {
+                let start = Cargo::pin(release).bounds(origin, scale);
+                let end = Cargo::pin(plan.at).bounds(origin, scale);
+                assert_eq!(start, end);
+                let gfx = &app.gfx;
+                let style = GlassStyle::new(gfx, Backdrop::Solid, scale, Shade { on: false, strength: 1.0, soft: 0.5 }).unwrap();
+                let cx = Cx { gfx, st: &app.st, motion: app.motion, ctx, scale, base: scale, lens: &lens, changing_theme: false, pal: None };
+                let mut s = Surface::new(&cx, &style, (1920.0, 1080.0), &What::Lifted, start, (0.0, 0.0), 0.0).unwrap();
+                s.glass.show().unwrap();
+                s.release_pin(id, app.motion).unwrap();
+                let centre = s.glass.root.CenterPoint().unwrap();
+                let r = px(start, scale);
+                assert_eq!((centre.X, centre.Y), (r.cx(), r.cy()));
+                assert_eq!(s.glass.target().rect, r);
+                assert!(s.glass.leaving());
+                assert!(s.tick(Instant::now() + Duration::from_secs(1)).is_none());
+                assert!(!s.glass.leaving());
+            }
+        }
+    }
+
+    #[test]
+    fn start_grid_transfers_keep_bar_pins_and_only_animate_real_changes() {
+        use crate::views::start::{self, PinOut};
+        let (mut app, _, _queue) = test_app();
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        let bar = ["a", "b", "folder:Work|c"].map(String::from).to_vec();
+        app.st.cfg.bar.pins = Some(bar.clone());
+        app.st.cfg.bar.start_pins = None;
+        let below = Some((140.0, 156.0, 600.0));
+        let preview = start::unpin_preview(&bar, "a", true, below);
+        // Outside, search and footer all have no body point, even after a valid preview.
+        app.drop_pin_body("a".into(), true, None, None, preview.clone());
+        app.drop_pin_body("folder:Work|c".into(), true, below, None, None);
+        app.drop_pin_body("a".into(), false, below, None, None);
+        app.drop_pin_body("d".into(), false, below, None, None);
+        assert!(app.st.cfg.bar.start_pins.is_none());
+        assert!(app.st.pin_out.take().is_none());
+        assert!(app.st.pin_melt.is_none());
+
+        app.st.pin_preview = preview;
+        app.st.pin_from_grid = true;
+        app.st.lifted = Some("a".into());
+        app.grab = crate::input::Grab::Pin("a".into(), 1, Slot::Pop);
+        app.input(Ev::Key(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0));
+        assert!(app.st.pin_preview.is_none());
+        assert!(app.st.cfg.bar.start_pins.is_none());
+        assert!(app.st.pin_out.take().is_none());
+        assert!(app.st.pin_melt.is_none());
+
+        app.drop_pin_body("a".into(), true, below, None, None);
+        assert_eq!(start::saved_pinned(&app.st), ["b", "folder:Work|c"]);
+        assert_eq!(app.st.pins(), bar.as_slice());
+        assert!(app.st.pin_out.take().is_none());
+        assert_eq!(app.st.pin_melt.take(), Some(start::PinMelt { app: "a".into(), at: app.last }));
+        let empty = Some((550.0, 75.0, 600.0));
+        app.drop_pin_body("a".into(), false, empty, None, None);
+        let flight = app.st.pin_out.take().unwrap();
+        assert_eq!(flight, PinOut { app: "a".into(), from: (550.0, 75.0) });
+        // The next frame would take it; there is no screen here.
+        assert!(app.st.cargo_instant.take());
+        assert!(app.st.pin_melt.is_none());
+        assert_eq!(start::plan_pin_flight(flight.from, rect(200.0, 30.0, 100.0, 92.0), 0.0, 300.0).end, (250.0, 65.0));
+        app.drop_pin_body("b".into(), true, empty, None, None);
+        assert_eq!(start::saved_pinned(&app.st), ["folder:Work|c", "a", "b"]);
+        assert!(app.st.pin_out.take().is_none());
+
+        let at = crate::acts::At { monitor: 1, slot: Slot::Pop, from: Rect::default(), x: 0.0, y: 0.0 };
+        for id in ["a", "c"] {
+            app.act(Act::StartPin(id.into(), true), at);
+            assert!(app.st.pin_appear.take().is_none());
+        }
+        app.act(Act::StartPin("d".into(), true), at);
+        assert_eq!(app.st.pin_appear.take().as_deref(), Some("d"));
+        app.act(Act::StartPin("d".into(), false), at);
+        assert!(app.st.pin_appear.take().is_none());
+        app.motion.reduced = true;
+        app.drop_pin_body("a".into(), true, below, None, None);
+        assert!(!start::is_pinned(&app.st, "a"));
+        assert!(app.st.pin_out.take().is_none());
+        assert!(app.st.pin_melt.is_none());
+        assert!(!app.st.cargo_instant.take());
+        app.act(Act::StartPin("a".into(), true), at);
+        assert!(app.st.pin_appear.take().is_none());
+        assert_eq!(app.st.pins(), bar.as_slice());
+    }
+
+    #[test]
+    fn existing_folder_landings_use_the_miniature_or_sink_into_the_centre() {
+        use crate::views::start;
+        let (mut app, _, _queue) = test_app();
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        for count in [0, 1, 3, 4, 10] {
+            let mut folder = String::from("folder:Work");
+            for i in 0..count {
+                folder.push_str(&format!("|app{i}"));
+            }
+            // From the grid (the folder shifts left), a list, or another folder after holding.
+            for (first, from_grid) in [("a", true), ("b", false), ("folder:Other|a|b", false)] {
+                app.st.cfg.bar.start_pins = Some(vec![first.into(), folder.clone(), "c".into()]);
+                app.drop_pin_body("a".into(), from_grid, Some((164.0, 82.0, 600.0)), None, None);
+                let land = app.st.pin_land.take().unwrap();
+                assert_eq!(land.folder, "Work");
+                assert_eq!(land.app, "a");
+                assert_eq!(land.from, (164.0, 82.0));
+                assert_eq!(land.slot, count);
+                assert!(land.from_app.is_none());
+                let x = if from_grid { 0.0 } else { 100.0 };
+                let target = land.target(rect(x, 30.0, 100.0, 92.0));
+                let expected = match count {
+                    0 => (32.0, 47.0),
+                    1 => (51.0, 47.0),
+                    3 => (51.0, 66.0),
+                    _ => (41.5, 56.5),
+                };
+                assert_eq!(target, rect(x + expected.0, expected.1, 17.0, 17.0));
+                let pins = start::saved_pinned(&app.st);
+                assert_eq!(pins[usize::from(!from_grid)], format!("{folder}|a"));
+                assert_eq!(start::folder_of(&pins, "a"), Some("Work"));
+                assert!(!pins.iter().any(|p| p == "a"));
+                assert!(app.st.pin_out.take().is_none());
+            }
+        }
+        app.motion.reduced = true;
+        app.st.cfg.bar.start_pins = Some(["a", "folder:Work|b|c|d|e"].map(String::from).to_vec());
+        app.drop_pin_body("a".into(), true, Some((150.0, 65.0, 600.0)), None, None);
+        assert_eq!(start::saved_pinned(&app.st), ["folder:Work|b|c|d|e|a"]);
+        assert!(app.st.pin_land.take().is_none());
+        assert!(app.st.pin_out.take().is_none());
+    }
+
+    #[test]
+    fn dropping_from_a_folder_uses_the_chosen_grid_cell_even_without_a_preview() {
+        use crate::views::start;
+        let (mut app, _, _queue) = test_app();
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        for reduced in [false, true] {
+            app.motion.reduced = reduced;
+            app.st.cfg.bar.start_pins = Some(["folder:Work|a|b", "c", "d", "e"].map(String::from).to_vec());
+            app.drop_pin_body("a".into(), false, Some((205.0, 65.0, 600.0)), None, None);
+            assert_eq!(start::saved_pinned(&app.st), ["folder:Work|b", "c", "a", "d", "e"]);
+            assert_eq!(app.st.pin_out.take().is_some(), !reduced);
+            assert!(app.st.pin_land.take().is_none());
+        }
+    }
+
+    #[test]
+    fn start_pin_fly_out_hold_escape_menu_and_reduced_motion() {
+        use crate::overlay::Cargo;
+        use crate::views::start::{self, PinOut};
+        let (mut app, _, _queue) = test_app();
+        let initial = ["folder:Work|a|b", "c", "d"].map(String::from).to_vec();
+        app.st.cfg.bar.start_pins = Some(initial.clone());
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        let at_pop = crate::acts::At { monitor: 1, slot: Slot::Pop, from: Rect::default(), x: 180.0, y: 92.0 };
+
+        // 1. Holding 400 ms on the folder header folds back to main without changing pins or dropping cargo.
+        app.st.folder = Some("Work".into());
+        app.st.lifted = Some("a".into());
+        app.shown.cargo = Some(Cargo { win: 0, app: true, at: (180, 92), grip: (30.0, 30.0), home: Rect::default(), to: None });
+        app.grab = crate::input::Grab::Pin("a".into(), 1, Slot::Pop);
+        app.return_from_folder(at_pop);
+        assert!(app.st.folder.is_none());
+        assert_eq!(app.st.closing_folder.take().as_deref(), Some("Work"));
+        assert_eq!(app.st.lifted.as_deref(), Some("a"));
+        assert!(app.shown.cargo.is_some());
+        assert!(matches!(app.grab, crate::input::Grab::Pin(ref id, ..) if id == "a"));
+        assert_eq!(start::saved_pinned(&app.st), initial);
+        assert!(app.st.pin_out.take().is_none());
+
+        // 2. Escape after hold cancels the drag and loses nothing, even if a grid preview was active.
+        app.st.pin_preview = Some(["folder:Work|b", "c", "a", "d"].map(String::from).to_vec());
+        app.input(Ev::Key(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0));
+        assert!(matches!(app.grab, crate::input::Grab::None));
+        assert!(app.st.lifted.is_none());
+        assert!(app.shown.cargo.is_none());
+        assert!(app.st.pin_preview.is_none());
+        assert!(app.st.pin_out.take().is_none());
+        assert_eq!(start::saved_pinned(&app.st), initial);
+
+        // 3. Dropping on the open folder header switches to main, takes the app out, and arms PinOut.
+        app.st.folder = Some("Work".into());
+        app.drop_from_folder("a".into(), at_pop, Some((162.0, 14.0)));
+        assert!(app.st.folder.is_none());
+        assert_eq!(app.st.closing_folder.take().as_deref(), Some("Work"));
+        let flight = app.st.pin_out.take().unwrap();
+        assert_eq!(flight, PinOut { app: "a".into(), from: (162.0, 14.0) });
+        assert!(app.st.pin_melt.is_none());
+        assert_eq!(start::plan_pin_flight(flight.from, rect(300.0, 30.0, 100.0, 92.0), 0.0, 300.0).end, (350.0, 65.0));
+        assert!(app.st.cargo_instant.take());
+        assert_eq!(start::saved_pinned(&app.st), ["folder:Work|b", "c", "d", "a"]);
+
+        // 4. Dropping on the main page's hint header (after hold returned to main) also arms PinOut
+        //    and leaves an emptied folder in place as before.
+        app.drop_from_folder("b".into(), at_pop, Some((140.0, 12.0)));
+        assert!(app.st.folder.is_none());
+        assert!(app.st.closing_folder.take().is_none());
+        assert_eq!(app.st.pin_out.take(), Some(PinOut { app: "b".into(), from: (140.0, 12.0) }));
+        assert!(app.st.cargo_instant.take());
+        assert_eq!(start::saved_pinned(&app.st), ["folder:Work", "c", "d", "a", "b"]);
+
+        // 5. The menu keeps the folder open, and the app still goes to the end of the main grid.
+        app.st.cfg.bar.start_pins = Some(initial.clone());
+        app.st.folder = Some("Work".into());
+        let at_menu = crate::acts::At { monitor: 1, slot: Slot::Menu, from: Rect::default(), x: 0.0, y: 0.0 };
+        app.act(Act::FromFolder("a".into()), at_menu);
+        assert_eq!(app.st.folder.as_deref(), Some("Work"));
+        assert!(app.st.closing_folder.take().is_none());
+        assert!(app.st.pin_out.take().is_none());
+        assert_eq!(start::saved_pinned(&app.st), ["folder:Work|b", "c", "d", "a"]);
+
+        // 6. With reduced motion ("without animations"), dropping still closes the folder and moves the pin,
+        //    but does not arm a flight.
+        app.motion.reduced = true;
+        app.st.cfg.bar.start_pins = Some(initial);
+        app.st.folder = Some("Work".into());
+        app.st.cargo_instant.set(false);
+        app.drop_from_folder("a".into(), at_pop, Some((162.0, 14.0)));
+        assert!(app.st.folder.is_none());
+        assert!(app.st.pin_out.take().is_none());
+        assert!(!app.st.cargo_instant.take());
+        assert_eq!(start::saved_pinned(&app.st), ["folder:Work|b", "c", "d", "a"]);
+
+        // Closing Start clears any unconsumed flight handoff.
+        app.motion.reduced = false;
+        app.st.pin_out.set(Some(PinOut { app: "a".into(), from: (50.0, 15.0) }));
+        app.st.closing_folder.set(Some("Work".into()));
+        app.close(false);
+        assert!(app.st.pin_out.take().is_none());
+        assert!(app.st.closing_folder.take().is_none());
+    }
+
+    #[test]
+    fn clip_qr_toggles_gently_and_clears_on_item_change_or_close() {
+        use smooth_core::stash::Sort;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
+        let (mut app, _, _queue) = test_app();
+        app.st.stash.push(StashKind::Text("plain note".into()), 1, None);
+        app.st.stash.push(StashKind::Text("https://example.org/second".into()), 2, None);
+        let second = app.st.stash.items[0].id;
+        app.st.stash.push(StashKind::Text("https://www.rust-lang.org/learn".into()), 3, None);
+        let first = app.st.stash.items[0].id;
+        app.st.stash.push(StashKind::Text(format!("https://example.com/{}", "x".repeat(1300))), 4, None);
+        let too_long = app.st.stash.items[0].id;
+
+        app.open(What::Clips, Some(1), None);
+        assert_eq!(app.panel(), Some(&What::Clips));
+        assert_eq!(app.st.qr_item, None);
+
+        let at = crate::acts::At { monitor: 1, slot: Slot::Pop, from: Rect::default(), x: 0.0, y: 0.0 };
+
+        // Too-long link never activates QR.
+        app.act(Act::StashQr(too_long), at);
+        assert_eq!(app.st.qr_item, None);
+
+        // First click shows QR smoothly; second click returns to normal view smoothly.
+        app.st.gentle = false;
+        app.act(Act::StashQr(first), at);
+        assert_eq!(app.st.qr_item, Some(first));
+        assert!(app.st.qr_shown_for(first));
+        assert!(app.st.gentle);
+
+        app.st.gentle = false;
+        app.act(Act::StashQr(first), at);
+        assert_eq!(app.st.qr_item, None);
+        assert!(!app.st.qr_shown_for(first));
+        assert!(app.st.gentle);
+
+        // Moving to another item with the keyboard clears QR, and returning does not bring it back.
+        app.act(Act::StashQr(first), at);
+        assert_eq!(app.st.qr_item, Some(first));
+        assert!(app.clips_key(VK_DOWN, false));
+        assert_eq!(app.st.clips.get(app.st.selected), Some(&second));
+        assert_eq!(app.st.qr_item, None);
+        assert!(app.clips_key(VK_UP, false));
+        assert_eq!(app.st.clips.get(app.st.selected), Some(&first));
+        assert_eq!(app.st.qr_item, None);
+
+        // Switching sort or filtering clears QR.
+        app.act(Act::StashQr(first), at);
+        assert_eq!(app.st.qr_item, Some(first));
+        app.act(Act::Sort(Sort::Texts), at);
+        assert_eq!(app.st.qr_item, None);
+
+        // Closing Win+V clears QR.
+        app.act(Act::StashQr(first), at);
+        assert_eq!(app.st.qr_item, Some(first));
+        app.close(false);
+        assert_eq!(app.st.qr_item, None);
+
+        // Invoking QR from a menu while Win+V is closed opens Win+V on that link with QR shown.
+        app.act(Act::StashQr(second), at);
+        assert_eq!(app.panel(), Some(&What::Clips));
+        assert_eq!(app.st.clips.get(app.st.selected), Some(&second));
+        assert_eq!(app.st.qr_item, Some(second));
+        assert!(app.st.qr_shown_for(second));
+    }
+
+    #[test]
+    fn closing_the_settings_asks_only_about_unsaved_changes() {
+        let (mut app, _, _queue) = test_app();
+        // Nothing may be written to the real settings.
+        app.run.trial = true;
+        app.st.first_launch = true;
+        let asks = |app: &App| matches!(app.shown.menu.as_ref().map(|p| &p.what), Some(What::Menu(Menu::Unsaved)));
+        let at = || crate::acts::At { monitor: 1, slot: Slot::Menu, from: Rect::default(), x: 0.0, y: 0.0 };
+        let open = |app: &mut App| app.open(What::Settings(Page::Look), Some(1), None);
+        let tint = app.st.cfg.look.tint;
+
+        // Nothing was changed: it simply closes.
+        open(&mut app);
+        app.leave_desk();
+        assert!(app.shown.desk.is_none() && !asks(&app));
+
+        // Changed: it asks, and "Cancel" leaves everything open.
+        open(&mut app);
+        app.try_out(|c| c.look.tint = 0.8);
+        app.leave_desk();
+        assert!(app.shown.desk.is_some() && asks(&app));
+        app.act(Act::None, at());
+        assert!(app.shown.desk.is_some() && app.st.unsaved());
+
+        // "Do not save": closed, and as it was.
+        app.leave_desk();
+        app.act(Act::Leave(false), at());
+        assert!(app.shown.desk.is_none() && app.st.cfg.look.tint == tint);
+
+        // "Save" in the question keeps it and closes.
+        open(&mut app);
+        app.try_out(|c| c.look.tint = 0.8);
+        app.leave_desk();
+        app.act(Act::Leave(true), at());
+        assert!(app.shown.desk.is_none() && app.st.cfg.look.tint == 0.8);
+
+        // Saved with the button above: no question any more.
+        open(&mut app);
+        app.try_out(|c| c.look.tint = 0.5);
+        app.keep_changes();
+        app.leave_desk();
+        assert!(app.shown.desk.is_none() && !asks(&app) && app.st.cfg.look.tint == 0.5);
+    }
+
+    #[test]
+    fn settings_undo_redo_tracks_deletions_pages_and_ignores_bar_changes() {
+        let (mut app, _, _queue) = test_app();
+        // Prevent keep_changes() / save() from touching %LOCALAPPDATA%\Smooth\config.toml.
+        app.run.trial = true;
+        app.st.first_launch = true;
+        app.open(What::Settings(Page::Look), Some(1), None);
+        assert!(!app.st.undo.can_undo() && !app.st.undo.can_redo());
+
+        // Step 1 on Look: change tint and save a custom theme.
+        app.try_out(|c| c.look.tint = 0.8);
+        app.open(What::Settings(Page::Themes), Some(1), None);
+        app.try_out(|c| { c.save_theme("Evening"); });
+        assert!(app.st.cfg.themes.contains_key("Evening"));
+
+        // Saving does not clear undo history.
+        app.keep_changes();
+        assert!(!app.st.unsaved() && app.st.saved);
+        assert_eq!(app.st.undo.undo_len(), 2);
+
+        // Delete theme through confirmation menu (Slot::Menu): must be undoable.
+        app.shown.menu = Some(Panel::new(What::Menu(Menu::Theme("Evening".into())), 1, Rect::default()));
+        let at_menu = crate::acts::At { monitor: 1, slot: Slot::Menu, from: Rect::default(), x: 0.0, y: 0.0 };
+        app.act(Act::Set(Rc::new(|c| c.drop_theme("Evening"))), at_menu);
+        assert!(!app.st.cfg.themes.contains_key("Evening"));
+        assert_eq!(app.st.undo.undo_len(), 3);
+
+        // Unrelated bar change while settings are open: neither recorded nor rolled back.
+        let at_bar = crate::acts::At { monitor: 1, slot: Slot::Bar(Island::Apps), from: Rect::default(), x: 0.0, y: 0.0 };
+        app.act(Act::Pin("Notes".into()), at_bar);
+        assert_eq!(app.st.undo.undo_len(), 3);
+        assert!(app.st.pins().contains(&"Notes".to_string()));
+
+        // Switch to another page and undo: jumps back to Page::Themes, restores theme, keeps bar pin.
+        app.open(What::Settings(Page::General), Some(1), None);
+        app.st.gentle = false;
+        app.step_settings(false);
+        assert_eq!(app.settings_page(), Some(Page::Themes));
+        assert!(app.st.cfg.themes.contains_key("Evening"));
+        assert!(app.st.pins().contains(&"Notes".to_string()));
+        assert!(app.st.gentle);
+        assert!(!app.st.saved);
+
+        // Undo again: removes saved theme, marks unsaved relative to saved state.
+        app.step_settings(false);
+        assert!(!app.st.cfg.themes.contains_key("Evening"));
+        assert!(app.st.unsaved());
+
+        // Undo once more: jumps to Page::Look and restores tint.
+        app.step_settings(false);
+        assert_eq!(app.settings_page(), Some(Page::Look));
+        assert!((app.st.cfg.look.tint - Config::default().look.tint).abs() < 1e-4);
+        assert!(!app.st.undo.can_undo() && app.st.undo.can_redo());
+
+        // Redo jumps forward and restores tint.
+        app.step_settings(true);
+        assert_eq!(app.settings_page(), Some(Page::Look));
+        assert!((app.st.cfg.look.tint - 0.8).abs() < 1e-4);
+
+        // Loading a backup file via replace_settings is undoable too.
+        app.open(What::Settings(Page::Backup), Some(1), None);
+        let mut loaded = Config::default();
+        loaded.bar.gap = 24.0;
+        app.replace_settings(loaded);
+        assert_eq!(app.st.cfg.bar.gap, 24.0);
+        app.step_settings(false);
+        assert_eq!(app.settings_page(), Some(Page::Backup));
+        assert_eq!(app.st.cfg.bar.gap, Config::default().bar.gap);
+
+        // Closing settings clears history.
+        app.close_desk();
+        assert!(!app.st.undo.can_undo() && !app.st.undo.can_redo());
     }
 }

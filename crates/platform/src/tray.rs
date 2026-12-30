@@ -123,6 +123,88 @@ pub enum Event {
         title: String,
         body: String,
     },
+    /// What programs show on their taskbar buttons, all of it.
+    Marks(Vec<Mark>),
+}
+
+/// What a program put on the taskbar button of one of its windows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mark {
+    pub hwnd: isize,
+    pub progress: Option<Progress>,
+    /// A small picture for the corner, usually the number of unread messages.
+    pub badge: Option<std::sync::Arc<Pixels>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Progress {
+    /// At work, nobody knows for how long.
+    Busy,
+    /// 0-1.
+    Going(f32),
+    Paused(f32),
+    Failed(f32),
+}
+impl Progress {
+    /// Whether there is anything to show yet.
+    pub fn started(self) -> bool {
+        matches!(self, Progress::Busy) || self.part() > 0.0
+    }
+    fn part(self) -> f32 {
+        match self {
+            Progress::Busy => 0.0,
+            Progress::Going(v) | Progress::Paused(v) | Progress::Failed(v) => v,
+        }
+    }
+}
+
+/// `ITaskbarList3` turns its calls into these messages for the list of tasks.
+const TASK_VALUE: u32 = WM_USER + 64;
+const TASK_STATE: u32 = WM_USER + 65;
+const TASK_OVERLAY: u32 = WM_USER + 79;
+
+/// Take in one of them. True when there is something new to show.
+fn mark(list: &mut Vec<Mark>, m: u32, h: isize, l: isize, picture: impl Fn(isize) -> Option<Pixels>) -> bool {
+    let at = list.iter().position(|o| o.hwnd == h);
+    let mut now = at.map_or_else(|| Mark { hwnd: h, ..Default::default() }, |i| list[i].clone());
+    let part = now.progress.map_or(0.0, Progress::part);
+    match m {
+        TASK_VALUE => {
+            // Half a percent is as fine as a small bar can show.
+            let v = ((l.clamp(0, 0xFFFF) as f32 / 65535.0) * 200.0).round() / 200.0;
+            now.progress = Some(match now.progress {
+                Some(Progress::Paused(_)) => Progress::Paused(v),
+                Some(Progress::Failed(_)) => Progress::Failed(v),
+                _ => Progress::Going(v),
+            });
+        }
+        TASK_STATE => {
+            now.progress = match TBPFLAG(l as i32) {
+                TBPF_INDETERMINATE => Some(Progress::Busy),
+                TBPF_NORMAL => Some(Progress::Going(part)),
+                TBPF_ERROR => Some(Progress::Failed(part)),
+                TBPF_PAUSED => Some(Progress::Paused(part)),
+                _ => None,
+            };
+        }
+        TASK_OVERLAY => now.badge = if l == 0 { None } else { picture(l).map(Into::into) },
+        _ => return false,
+    }
+    let empty = now.progress.is_none() && now.badge.is_none();
+    match at {
+        Some(i) if empty => {
+            list.remove(i);
+            true
+        }
+        Some(i) if list[i] != now => {
+            list[i] = now;
+            true
+        }
+        None if !empty => {
+            list.push(now);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// One request to add, change or remove an icon, as it travels between processes.
@@ -230,6 +312,7 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
 
 struct Host {
     icons: Vec<Icon>,
+    marks: Vec<Mark>,
     post: Post<Event>,
 }
 thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
@@ -247,16 +330,37 @@ fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     LRESULT(out as isize)
 }
 
+const TASKS: PCWSTR = w!("TaskbandHWND");
+
 /// Programs look on the first taskbar for the window that keeps the list of tasks. Without it `ITaskbarList` refuses to
-/// work at all, which some programs do not survive. Explorer still has one, and a new one whenever it starts again.
-unsafe fn lend_tasks(h: HWND) {
-    const NAME: PCWSTR = w!("TaskbandHWND");
+/// work at all, which some programs do not survive. Ours keeps a copy and passes everything on to the one of Explorer.
+unsafe extern "system" fn tasks(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
-        let real = explorer().map(|e| GetPropW(e, NAME)).unwrap_or_default();
-        if real == GetPropW(h, NAME) {
-            return;
+        if !(WM_USER..0xC000).contains(&m) {
+            return DefWindowProcW(h, m, w, l);
         }
-        let _ = if real.is_invalid() { RemovePropW(h, NAME).map(|_| ()) } else { SetPropW(h, NAME, Some(real)) };
+        if matches!(m, TASK_VALUE | TASK_STATE | TASK_OVERLAY) {
+            let news = HOST.with_borrow_mut(|host| {
+                let host = host.as_mut()?;
+                let owner = w.0 as isize;
+                let changed = IsWindow(Some(hwnd(owner))).as_bool() && mark(&mut host.marks, m, owner, l.0, |i| image::from_hicon(HICON(i as _)));
+                changed.then(|| (host.post.clone(), host.marks.clone()))
+            });
+            if let Some((p, v)) = news {
+                p(Event::Marks(v));
+            }
+        }
+        let real = explorer().map(|e| GetPropW(e, TASKS)).unwrap_or_default();
+        if real.is_invalid() {
+            return LRESULT(0);
+        }
+        if matches!(m, TASK_VALUE | TASK_STATE) {
+            let _ = SendNotifyMessageW(HWND(real.0), m, w, l);
+            return LRESULT(0);
+        }
+        let mut out = 0usize;
+        SendMessageTimeoutW(HWND(real.0), m, w, l, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 350, Some(&mut out));
+        LRESULT(out as isize)
     }
 }
 
@@ -338,7 +442,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 ok
             }
             WM_TIMER => {
-                lend_tasks(h);
                 // Explorer raises its own window now and then; whoever is in front gets the icons.
                 if FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|f| f != h) {
                     let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -356,6 +459,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 if let Some((p, i)) = dead {
                     p(Event::Icons(i));
                 }
+                let gone = HOST.with_borrow_mut(|host| {
+                    let host = host.as_mut()?;
+                    let n = host.marks.len();
+                    host.marks.retain(|i| IsWindow(Some(hwnd(i.hwnd))).as_bool());
+                    (n != host.marks.len()).then(|| (host.post.clone(), host.marks.clone()))
+                });
+                if let Some((p, v)) = gone {
+                    p(Event::Marks(v));
+                }
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -363,7 +475,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let _ = RemovePropW(h, w!("TaskbandHWND"));
+                let _ = RemovePropW(h, TASKS);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -384,13 +496,17 @@ pub fn start(post: Post<Event>) {
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
-        HOST.set(Some(Host { icons: vec![], post }));
+        HOST.set(Some(Host { icons: vec![], marks: vec![], post }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
         // Programs look for the notification area inside.
         let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
         // Programs running as administrator are allowed to talk to us, and so are the ones below.
         let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
-        lend_tasks(h);
+        let wc = WNDCLASSW { lpfnWndProc: Some(tasks), hInstance: hi.into(), lpszClassName: w!("SmoothTasks"), ..Default::default() };
+        RegisterClassW(&wc);
+        if let Ok(list) = CreateWindowExW(Default::default(), w!("SmoothTasks"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None) {
+            let _ = SetPropW(h, TASKS, Some(HANDLE(list.0)));
+        }
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         WINDOW.store(id(h), Relaxed);
         LAST_BAR.store(explorer().map_or(0, id), Relaxed);
@@ -404,9 +520,11 @@ pub fn start(post: Post<Event>) {
         HOST.with_borrow(|host| {
             if let Some(host) = host {
                 (host.post)(Event::Icons(Vec::new()));
+                (host.post)(Event::Marks(Vec::new()));
             }
         });
         let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));
+        let _ = UnregisterClassW(w!("SmoothTasks"), Some(hi.into()));
     });
 }
 pub fn running() -> bool {
@@ -535,6 +653,26 @@ mod tests {
         go(&mut l, named(DELETE, 67296, 0));
         go(&mut l, named(ADD, 72951, 0));
         assert_eq!(l[0].pin_key, key);
+    }
+    #[test]
+    fn marks_come_change_and_go() {
+        let mut l = vec![];
+        let none = |_| None;
+        assert!(!mark(&mut l, TASK_STATE, 5, 0, none), "nothing before, nothing now");
+        assert!(mark(&mut l, TASK_VALUE, 5, 0x7FFF, none));
+        assert_eq!(l[0].progress, Some(Progress::Going(0.5)));
+        assert!(!mark(&mut l, TASK_VALUE, 5, 0x7FF0, none), "too little to see");
+        assert!(mark(&mut l, TASK_STATE, 5, TBPF_PAUSED.0 as isize, none));
+        assert_eq!(l[0].progress, Some(Progress::Paused(0.5)), "it stops where it was");
+        assert!(mark(&mut l, TASK_STATE, 5, TBPF_ERROR.0 as isize, none));
+        assert!(mark(&mut l, TASK_VALUE, 5, 0xFFFF, none));
+        assert_eq!(l[0].progress, Some(Progress::Failed(1.0)));
+        assert!(mark(&mut l, TASK_OVERLAY, 5, 9, |_| Some(Pixels { w: 1, h: 1, bgra: vec![255; 4] })));
+        assert!(mark(&mut l, TASK_STATE, 5, 0, none));
+        assert!(l[0].progress.is_none() && l[0].badge.is_some());
+        assert!(mark(&mut l, TASK_OVERLAY, 5, 0, none));
+        assert!(l.is_empty());
+        assert!(!mark(&mut l, WM_USER + 85, 5, 1, none));
     }
     #[test]
     fn rubbish_is_refused() {

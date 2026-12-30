@@ -42,9 +42,155 @@ pub struct Frame {
     geo: CompositionRoundedRectangleGeometry,
     shape: CompositionSpriteShape,
     line: f32,
-    at: Cell<Option<Rect>>,
-    across_gap: Cell<Option<(Rect, Instant)>>,
+    row: Cell<Row>,
+    radius: Cell<f32>,
+    pressed: Cell<f32>,
     fitted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Row {
+    Hidden,
+    Fading(Instant),
+    At(Rect),
+    Gap(Rect, Instant),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowStep {
+    Stay,
+    Glide { from: Rect, cancel_fade: bool },
+    Appear { fade_from_zero: bool },
+}
+
+impl Row {
+    fn at(self) -> Option<Rect> {
+        if let Self::At(r) = self { Some(r) } else { None }
+    }
+    fn previous(self, now: Instant) -> Option<Rect> {
+        match self {
+            Self::At(r) => Some(r),
+            Self::Gap(r, until) if now < until => Some(r),
+            _ => None,
+        }
+    }
+    fn leave(self, now: Instant, time: Duration) -> (Self, Option<(Duration, Duration)>) {
+        if time.is_zero() {
+            let (next, cut) = self.hide(now, Duration::ZERO);
+            return (next, cut.map(|d| (d, Duration::ZERO)));
+        }
+        match self {
+            Self::At(r) => {
+                // Long enough to cross the headings between two parts of a list.
+                let delay = time * 3 / 2;
+                (Self::Gap(r, now + delay + time), Some((time, delay)))
+            }
+            _ => (self, None),
+        }
+    }
+    fn hide(self, now: Instant, time: Duration) -> (Self, Option<Duration>) {
+        if time.is_zero() {
+            return match self {
+                Self::Hidden => (Self::Hidden, None),
+                _ => (Self::Hidden, Some(Duration::ZERO)),
+            };
+        }
+        match self {
+            Self::At(_) => (Self::Fading(now + time), Some(time)),
+            Self::Gap(_, until) if now < until => (Self::Fading(now + time), Some(time)),
+            Self::Gap(_, _) => (Self::Hidden, None),
+            Self::Fading(until) if now >= until => (Self::Hidden, None),
+            Self::Hidden | Self::Fading(_) => (self, None),
+        }
+    }
+    fn step(self, now: Instant, target: Rect, check_nearby: bool, spring: bool) -> (Self, RowStep) {
+        if matches!(self, Self::At(r) if r == target) {
+            return (Self::At(target), RowStep::Stay);
+        }
+        if let Some(old) = self.previous(now) {
+            if spring && (!check_nearby || nearby(old, target)) {
+                return (Self::At(target), RowStep::Glide { from: old, cancel_fade: matches!(self, Self::Gap(..)) });
+            }
+        }
+        let fade_from_zero = check_nearby || !matches!(self, Self::At(_));
+        (Self::At(target), RowStep::Appear { fade_from_zero })
+    }
+}
+
+/// Compare empty space, not centres. A button can be anywhere inside a long row.
+/// Equal tiles reach to the third one on either axis, and rows across the headings of the next part.
+pub fn nearby(a: Rect, b: Rect) -> bool {
+    let gap = |x: f32, w: f32, y: f32, h: f32| (x - y - h).max(y - x - w) <= 2.0 * w.min(h).max(0.0);
+    gap(a.x, a.w, b.x, b.w) && gap(a.y, a.h, b.y, b.h)
+}
+
+#[test]
+fn rows_bridge_a_gap_only_until_the_fade_ends() {
+    let now = Instant::now();
+    let t = Duration::from_millis(150);
+    let r = rect(0.0, 0.0, 240.0, 26.0);
+    let near = r.offset(0.0, 33.0);
+    let far = r.offset(0.0, 420.0);
+
+    // Leaving once arms a delayed fade; repeating leave during the gap does not restart it.
+    let (gap, cmd) = Row::At(r).leave(now, t);
+    assert_eq!(cmd, Some((t, t * 3 / 2)));
+    assert_eq!(gap.leave(now + Duration::from_millis(30), t), (gap, None));
+    assert_eq!(gap.previous(now + Duration::from_millis(50)), Some(r));
+    assert_eq!(gap.previous(now + Duration::from_millis(140)), Some(r));
+    assert_eq!(gap.previous(now + Duration::from_millis(375)), None);
+    assert_eq!(Row::Hidden.previous(now), None);
+
+    // Returning to a nearby row or the same row during the gap glides and cancels the pending fade.
+    assert_eq!(gap.step(now + Duration::from_millis(60), near, true, true), (Row::At(near), RowStep::Glide { from: r, cancel_fade: true }));
+    assert_eq!(gap.step(now + Duration::from_millis(60), r, true, true), (Row::At(r), RowStep::Glide { from: r, cancel_fade: true }));
+
+    // A far jump or expired gap cancels any pending fade and appears in place from zero.
+    assert_eq!(gap.step(now + Duration::from_millis(60), far, true, true), (Row::At(far), RowStep::Appear { fade_from_zero: true }));
+    assert_eq!(gap.step(now + Duration::from_millis(380), near, true, true), (Row::At(near), RowStep::Appear { fade_from_zero: true }));
+
+    // Hiding (scroll, surface exit, swap) immediately invalidates the stale destination.
+    let (fading, cut) = Row::At(r).hide(now, t);
+    assert_eq!(cut, Some(t));
+    assert_eq!(fading.previous(now + Duration::from_millis(10)), None);
+    assert_eq!(fading.step(now + Duration::from_millis(10), near, true, true), (Row::At(near), RowStep::Appear { fade_from_zero: true }));
+    assert_eq!(fading.hide(now + Duration::from_millis(10), Duration::ZERO), (Row::Hidden, Some(Duration::ZERO)));
+    assert_eq!(Row::Hidden.hide(now, Duration::ZERO), (Row::Hidden, None));
+
+    // Reduced motion leaves immediately without a gap.
+    assert_eq!(Row::At(r).leave(now, Duration::ZERO), (Row::Hidden, Some((Duration::ZERO, Duration::ZERO))));
+
+    // Unconditional `go` (rings, keyboard focus, dots) glides even across far jumps.
+    assert_eq!(Row::At(r).step(now, far, false, true), (Row::At(far), RowStep::Glide { from: r, cancel_fade: false }));
+    assert_eq!(Row::At(r).step(now, far, false, false), (Row::At(far), RowStep::Appear { fade_from_zero: false }));
+}
+
+#[test]
+fn neighbours_can_have_different_shapes() {
+    let r = rect(8.0, 6.0, 320.0, 26.0);
+    // Neighbouring row, across a separator, across a heading, short row, button inside, button beside.
+    for next in [
+        r.offset(0.0, 26.0),
+        r.offset(0.0, 33.0),
+        r.offset(0.0, 56.0),
+        r.offset(0.0, 76.0),
+        rect(8.0, 36.0, 80.0, 30.0),
+        rect(300.0, 7.0, 24.0, 24.0),
+        rect(334.0, 7.0, 24.0, 24.0),
+    ] {
+        assert!(nearby(r, next) && nearby(next, r), "{next:?}");
+    }
+    // Opposite ends of a long list do not glide across the page.
+    assert!(!nearby(r, r.offset(0.0, 400.0)));
+    assert!(!nearby(r.offset(0.0, 400.0), r));
+
+    // Tile grid including diagonal neighbours, and far tiles.
+    let tile = rect(0.0, 0.0, 90.0, 86.0);
+    assert!(nearby(tile, tile.offset(100.0, 0.0)));
+    assert!(nearby(tile, tile.offset(0.0, 92.0)));
+    assert!(nearby(tile, tile.offset(100.0, 92.0)));
+    assert!(nearby(tile.offset(100.0, 92.0), tile));
+    assert!(!nearby(tile, tile.offset(500.0, 92.0)));
 }
 
 /// Retarget an existing brush from its current composited colour.
@@ -75,7 +221,7 @@ impl Frame {
             shape.SetStrokeThickness(line)?;
         }
         visual.Shapes()?.Append(&shape)?;
-        let f = Frame { visual, geo, shape, line, at: Cell::new(None), across_gap: Cell::new(None), fitted: false };
+        let f = Frame { visual, geo, shape, line, row: Cell::new(Row::Hidden), radius: Cell::new(0.0), pressed: Cell::new(0.0), fitted: false };
         f.color(gfx, col)?;
         Ok(f)
     }
@@ -92,7 +238,55 @@ impl Frame {
         recolor(&brush, col, time)
     }
     pub fn at(&self) -> Option<Rect> {
-        self.at.get()
+        self.row.get().at()
+    }
+    /// Current visible rect and corner radius while showing or waiting inside a short row gap.
+    pub fn active_rect(&self) -> Option<(Rect, f32)> {
+        let r = self.row.get().previous(Instant::now())?;
+        let by = self.pressed.get();
+        Some((if by > 0.0 { r.inset(by, by) } else { r }, self.radius.get()))
+    }
+    /// Start at `(from, from_radius)` with full opacity and glide to `(to, to_radius)` on `on`.
+    pub fn glide_from(&self, from: Rect, from_radius: f32, to: Rect, to_radius: f32, on: Spring) -> Result<()> {
+        self.row.set(Row::At(to));
+        self.pressed.set(0.0);
+        let i = self.line / 2.0;
+        let a = to.inset(i, i);
+        let q = (to_radius - i).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        self.radius.set(q);
+        let old = from.inset(i, i);
+        let old_q = (from_radius - i).max(0.0).min(old.w / 2.0).min(old.h / 2.0);
+        self.geo.SetCornerRadius(v2(old_q, old_q))?;
+        self.geo.SetOffset(v2(old.x, old.y))?;
+        if !self.fitted { self.geo.SetSize(v2(old.w, old.h))?; }
+        self.visual.SetOpacity(1.0)?;
+        put(&self.visual, h!("Opacity"), 1.0)?;
+        let rk = Spring::new(on.omega, on.zeta.max(1.0));
+        for n in [h!("CornerRadius.X"), h!("CornerRadius.Y")] {
+            go(&self.geo, n, Some(old_q), q, Some(rk), Duration::ZERO)?;
+        }
+        for ((name, value), (_, prev)) in self.parts(a).zip(self.parts(old)) {
+            go(&self.geo, name, Some(prev), value, Some(on), Duration::ZERO)?;
+        }
+        Ok(())
+    }
+    /// Place the frame at `(r, radius)` immediately with full opacity and no animation.
+    pub fn snap(&self, r: Rect, radius: f32) -> Result<()> {
+        self.row.set(Row::At(r));
+        self.pressed.set(0.0);
+        let i = self.line / 2.0;
+        let a = r.inset(i, i);
+        let q = (radius - i).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        self.radius.set(q);
+        self.geo.SetCornerRadius(v2(q, q))?;
+        for n in [h!("CornerRadius.X"), h!("CornerRadius.Y")] {
+            put(&self.geo, n, q)?;
+        }
+        self.geo.SetOffset(v2(a.x, a.y))?;
+        if !self.fitted { self.geo.SetSize(v2(a.w, a.h))?; }
+        self.parts(a).into_iter().try_for_each(|(n, v)| put(&self.geo, n, v))?;
+        self.visual.SetOpacity(1.0)?;
+        put(&self.visual, h!("Opacity"), 1.0)
     }
     /// Keep equal margins as the surrounding glass opens and closes.
     pub fn fit_width(&mut self, clip: &CompositionRoundedRectangleGeometry) -> Result<()> {
@@ -111,56 +305,84 @@ impl Frame {
     /// Keep the last destination through a short gap between rows. The compositor
     /// owns the delayed fade. No polling, timer or extra repaint is needed.
     pub fn leave_row(&self, time: Duration) -> Result<()> {
-        if time.is_zero() { return self.hide(time); }
-        if let Some(r) = self.at.take() {
-            let delay = time / 2;
-            self.across_gap.set(Some((r, Instant::now() + delay + time)));
-            fade(&self.visual, None, 0.0, time, delay)?;
+        let (next, cmd) = self.row.get().leave(Instant::now(), time);
+        self.row.set(next);
+        if matches!(next, Row::Hidden) {
+            self.pressed.set(0.0);
+        }
+        if let Some((dur, delay)) = cmd {
+            fade(&self.visual, None, 0.0, dur, delay)?;
         }
         Ok(())
     }
+    /// Glides to nearby rows/targets (bridging short gaps), or appears softly in place on far jumps.
     pub fn follow_row(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration) -> Result<()> {
-        if let Some((old, until)) = self.across_gap.take() {
-            if Instant::now() < until && on.is_some() {
-                self.at.set(Some(old));
-                fade(&self.visual, None, 1.0, time, Duration::ZERO)?;
-            }
-        }
-        self.move_frame(r, radius, on, time, true)
+        self.move_to(r, radius, on, time, true)
     }
     /// Glides when it is already showing, otherwise appears in place.
     pub fn go(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration) -> Result<()> {
-        self.move_frame(r, radius, on, time, false)
+        self.move_to(r, radius, on, time, false)
     }
-    fn move_frame(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration, following: bool) -> Result<()> {
-        let was = self.at.replace(Some(r));
-        if was == Some(r) {
-            return Ok(());
-        }
+    fn move_to(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration, check_nearby: bool) -> Result<()> {
+        let (next, step) = self.row.get().step(Instant::now(), r, check_nearby, on.is_some());
+        self.row.set(next);
         let i = self.line / 2.0;
         let a = r.inset(i, i);
         let q = (radius - i).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
-        self.geo.SetCornerRadius(v2(q, q))?;
-        match on.filter(|_| was.is_some()) {
-            Some(k) if following => {
+        let before = self.radius.replace(q);
+        match step {
+            RowStep::Stay => {
+                if before != q {
+                    match on {
+                        Some(k) => {
+                            let rk = Spring::new(k.omega, k.zeta.max(1.0));
+                            for n in [h!("CornerRadius.X"), h!("CornerRadius.Y")] {
+                                go(&self.geo, n, None, q, Some(rk), Duration::ZERO)?;
+                            }
+                        }
+                        None => {
+                            self.geo.SetCornerRadius(v2(q, q))?;
+                            for n in [h!("CornerRadius.X"), h!("CornerRadius.Y")] {
+                                put(&self.geo, n, q)?;
+                            }
+                        }
+                    }
+                }
+            }
+            RowStep::Glide { from, cancel_fade } => {
+                let k = on.unwrap();
+                if cancel_fade {
+                    fade(&self.visual, None, 1.0, time, Duration::ZERO)?;
+                }
                 // A vertical pass across equal rows only changes Y. Leave
                 // any in-flight motion on the other axes entirely alone.
-                let old = was.unwrap().inset(i, i);
-                for ((name, value), (_, before)) in self.parts(a).zip(self.parts(old)) {
-                    if value != before {
+                let inset = i + self.pressed.replace(0.0);
+                let old = from.inset(inset, inset);
+                if before != q {
+                    let rk = Spring::new(k.omega, k.zeta.max(1.0));
+                    for n in [h!("CornerRadius.X"), h!("CornerRadius.Y")] {
+                        go(&self.geo, n, None, q, Some(rk), Duration::ZERO)?;
+                    }
+                }
+                for ((name, value), (_, prev)) in self.parts(a).zip(self.parts(old)) {
+                    if value != prev {
                         go(&self.geo, name, None, value, Some(k), Duration::ZERO)?;
                     }
                 }
             }
-            Some(k) => self.shape_to(a, k)?,
-            None => {
+            RowStep::Appear { fade_from_zero } => {
+                self.pressed.set(0.0);
+                self.geo.SetCornerRadius(v2(q, q))?;
+                for n in [h!("CornerRadius.X"), h!("CornerRadius.Y")] {
+                    put(&self.geo, n, q)?;
+                }
                 self.geo.SetOffset(v2(a.x, a.y))?;
                 if !self.fitted { self.geo.SetSize(v2(a.w, a.h))?; }
                 self.parts(a).into_iter().try_for_each(|(n, v)| put(&self.geo, n, v))?;
+                if fade_from_zero {
+                    fade(&self.visual, Some(0.0), 1.0, time, Duration::ZERO)?;
+                }
             }
-        }
-        if was.is_none() {
-            fade(&self.visual, None, 1.0, time, Duration::ZERO)?;
         }
         Ok(())
     }
@@ -174,14 +396,20 @@ impl Frame {
     /// Draw in by `by` under a finger, and out again with 0.
     pub fn squeeze(&self, by: f32, on: Option<Spring>) -> Result<()> {
         let i = self.line / 2.0 + by;
-        match (self.at.get(), on) {
-            (Some(r), Some(s)) => self.shape_to(r.inset(i, i), s),
+        match (self.at(), on) {
+            (Some(r), Some(s)) => {
+                self.pressed.set(by);
+                self.shape_to(r.inset(i, i), s)
+            }
             _ => Ok(()),
         }
     }
     pub fn hide(&self, time: Duration) -> Result<()> {
-        if self.at.take().is_some() || self.across_gap.take().is_some() {
-            fade(&self.visual, None, 0.0, time, Duration::ZERO)?;
+        self.pressed.set(0.0);
+        let (next, cut) = self.row.get().hide(Instant::now(), time);
+        self.row.set(next);
+        if let Some(dur) = cut {
+            fade(&self.visual, None, 0.0, dur, Duration::ZERO)?;
         }
         Ok(())
     }
@@ -239,7 +467,7 @@ impl Pill {
                 Some((scroller, y, view, total, soft)) => {
                     let b = gfx.compositor.CreateMaskBrush()?;
                     b.SetSource(nine)?;
-                    b.SetMask(&edges_of(gfx, scroller, y, view, total, soft)?)?;
+                    b.SetMask(&edges_of(gfx, scroller, y, view, total, soft, EdgeMode::Scrolled)?)?;
                     v.SetBrush(&b)?;
                 }
                 None => v.SetBrush(nine)?,
@@ -388,15 +616,33 @@ impl Marquee {
     }
 }
 
+enum EdgeMode<'a> {
+    Scrolled,
+    Moving(&'a Visual),
+    Viewport(&'a Visual),
+}
+
 /// Let a strip of scrolled content fade out at the edges of its view instead of being cut off.
 /// `scroller` moves the strips, `y` is the strip's place on it, `view` and `total` are heights.
 pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
+    strip_edges(gfx, strip, scroller, y, view, total, soft, EdgeMode::Scrolled)
+}
+/// An icon or label can start in view even when its destination is below the fold.
+pub fn moving_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, tile_y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
+    let visual: Visual = strip.visual.cast()?;
+    strip_edges(gfx, strip, scroller, tile_y, view, total, soft, EdgeMode::Moving(&visual))
+}
+/// Soft scroll edges for a layer moving in viewport coordinates inside `carrier` (outside `scroller`).
+pub fn viewport_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, carrier: &Visual, child_y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
+    strip_edges(gfx, strip, scroller, child_y, view, total, soft, EdgeMode::Viewport(carrier))
+}
+fn strip_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32, total: f32, soft: f32, mode: EdgeMode<'_>) -> Result<()> {
     let b = gfx.compositor.CreateMaskBrush()?;
     b.SetSource(strip.brush())?;
-    b.SetMask(&edges_of(gfx, scroller, y, view, total, soft)?)?;
+    b.SetMask(&edges_of(gfx, scroller, y, view, total, soft, mode)?)?;
     strip.visual.SetBrush(&b)
 }
-fn edges_of(gfx: &Gfx, scroller: &Visual, y: f32, view: f32, total: f32, soft: f32) -> Result<CompositionLinearGradientBrush> {
+fn edges_of(gfx: &Gfx, scroller: &Visual, y: f32, view: f32, total: f32, soft: f32, mode: EdgeMode<'_>) -> Result<CompositionLinearGradientBrush> {
     let c = &gfx.compositor;
     let g = c.CreateLinearGradientBrush()?;
     g.SetMappingMode(CompositionMappingMode::Absolute)?;
@@ -418,7 +664,20 @@ fn edges_of(gfx: &Gfx, scroller: &Visual, y: f32, view: f32, total: f32, soft: f
         }
         g.ColorStops()?.Append(&s)?;
     }
-    g.StartAnimation(h!("Offset"), &expr(format!("Vector2(0, -s.Offset.Y - {y})"))?)?;
+    let offset = match mode {
+        EdgeMode::Moving(icon) => {
+            let e = expr(format!("Vector2(0, -s.Offset.Y - {y} - icon.Offset.Y)"))?;
+            e.SetReferenceParameter(h!("icon"), icon)?;
+            e
+        }
+        EdgeMode::Viewport(carrier) => {
+            let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector2(0, -{y} - carrier.Offset.Y)")))?;
+            e.SetReferenceParameter(h!("carrier"), carrier)?;
+            e
+        }
+        EdgeMode::Scrolled => expr(format!("Vector2(0, -s.Offset.Y - {y})"))?,
+    };
+    g.StartAnimation(h!("Offset"), &offset)?;
     Ok(g)
 }
 
@@ -917,6 +1176,210 @@ impl CountdownRing {
     }
 }
 
+/// Desired display state of a small rounded progress bar on an app icon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BarMode {
+    /// Indeterminate progress: a calm capsule gliding back and forth when `animated`,
+    /// or a stationary centred bar when animations are off or the screen is hidden.
+    Busy { animated: bool },
+    /// Determinate progress in `0.0..=1.0`.
+    Fill(f32),
+}
+
+/// Compositor command emitted by [`BarState::set`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BarAction {
+    Noop,
+    /// Run a looping ease-in-out compositor animation sliding the capsule across the track.
+    BusyLoop { seg_w: f32, travel: f32, animate: bool },
+    /// Hold a stationary centred capsule with no running compositor animation.
+    BusyStill { seg_x: f32, seg_w: f32 },
+    /// Set determinate fill width, optionally springing from the current width on `motion.follow()`.
+    Fill { fill_w: f32, animate: bool, reset_x: bool },
+}
+
+/// Pure state tracker for [`ProgressBar`] so repeated refreshes never restart a running
+/// compositor animation or spring unnecessarily.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BarState {
+    size: (f32, f32),
+    mode: Option<BarMode>,
+    period: Duration,
+}
+
+impl BarState {
+    pub fn set(&mut self, w: f32, h: f32, mode: BarMode, period: Duration) -> BarAction {
+        let w = w.max(0.0);
+        let h = h.max(0.0);
+        let mode = match mode {
+            BarMode::Fill(v) => BarMode::Fill(if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }),
+            other => other,
+        };
+        let same_size = (self.size.0 - w).abs() < 0.01 && (self.size.1 - h).abs() < 0.01;
+        let same_mode = match (self.mode, mode) {
+            (Some(BarMode::Busy { animated: a }), BarMode::Busy { animated: b }) => {
+                a == b && (!a || self.period == period)
+            }
+            (Some(BarMode::Fill(a)), BarMode::Fill(b)) => (a - b).abs() < 0.0005,
+            _ => false,
+        };
+        if same_size && same_mode {
+            return BarAction::Noop;
+        }
+        let first = self.mode.is_none();
+        let was_busy = matches!(self.mode, Some(BarMode::Busy { .. }));
+        self.size = (w, h);
+        self.mode = Some(mode);
+        self.period = period;
+        let seg_w = (w * 0.40).max(h).min(w);
+        let travel = (w - seg_w).max(0.0);
+        match mode {
+            BarMode::Busy { animated: true } if travel > 0.5 && !period.is_zero() => {
+                BarAction::BusyLoop { seg_w, travel, animate: !first }
+            }
+            BarMode::Busy { .. } => BarAction::BusyStill { seg_x: travel * 0.5, seg_w },
+            BarMode::Fill(v) => {
+                let fill_w = if v <= 0.001 { 0.0 } else { (w * v).max(h).min(w) };
+                BarAction::Fill { fill_w, animate: !first, reset_x: first || was_busy }
+            }
+        }
+    }
+    pub fn is_busy(&self) -> bool {
+        matches!(self.mode, Some(BarMode::Busy { .. }))
+    }
+    pub fn size(&self) -> (f32, f32) {
+        self.size
+    }
+}
+
+/// Thin rounded progress bar drawn inside an app icon with `ShapeVisual` and soft edges (no clip).
+/// Fill changes glide on a spring; indeterminate `Busy` runs completely in the compositor.
+pub struct ProgressBar {
+    pub visual: ShapeVisual,
+    track_geo: CompositionRoundedRectangleGeometry,
+    track_shape: CompositionSpriteShape,
+    fill_geo: CompositionRoundedRectangleGeometry,
+    fill_shape: CompositionSpriteShape,
+    state: Cell<BarState>,
+    color: Cell<Color>,
+    track: Cell<Color>,
+}
+
+impl ProgressBar {
+    pub fn new(gfx: &Gfx, r: Rect, col: Color, track: Color) -> Result<ProgressBar> {
+        let c = &gfx.compositor;
+        let visual = c.CreateShapeVisual()?;
+        visual.SetBorderMode(CompositionBorderMode::Soft)?;
+        let track_geo = c.CreateRoundedRectangleGeometry()?;
+        let track_shape = c.CreateSpriteShapeWithGeometry(&track_geo)?;
+        let fill_geo = c.CreateRoundedRectangleGeometry()?;
+        let fill_shape = c.CreateSpriteShapeWithGeometry(&fill_geo)?;
+        visual.Shapes()?.Append(&track_shape)?;
+        visual.Shapes()?.Append(&fill_shape)?;
+        track_shape.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(track))?)?;
+        fill_shape.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(col))?)?;
+        let bar = ProgressBar {
+            visual,
+            track_geo,
+            track_shape,
+            fill_geo,
+            fill_shape,
+            state: Cell::new(BarState::default()),
+            color: Cell::new(col),
+            track: Cell::new(track),
+        };
+        bar.place(r)?;
+        Ok(bar)
+    }
+
+    fn place(&self, r: Rect) -> Result<()> {
+        let rad = v2(r.h / 2.0, r.h / 2.0);
+        self.visual.SetOffset(v3(r.x, r.y))?;
+        self.visual.SetSize(v2(r.w, r.h))?;
+        self.track_geo.SetOffset(v2(0.0, 0.0))?;
+        self.track_geo.SetSize(v2(r.w, r.h))?;
+        self.track_geo.SetCornerRadius(rad)?;
+        self.fill_geo.SetCornerRadius(rad)?;
+        put(&self.fill_geo, h!("Size.Y"), r.h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync(
+        &self,
+        r: Rect,
+        mode: BarMode,
+        col: Color,
+        track: Color,
+        spring: Option<Spring>,
+        color_time: Duration,
+        busy_period: Duration,
+    ) -> Result<()> {
+        if self.color.get() != col {
+            recolor(&self.fill_shape.FillBrush()?, col, color_time)?;
+            self.color.set(col);
+        }
+        if self.track.get() != track {
+            recolor(&self.track_shape.FillBrush()?, track, color_time)?;
+            self.track.set(track);
+        }
+        let mut s = self.state.get();
+        let old_size = s.size();
+        if (old_size.0 - r.w).abs() >= 0.01 || (old_size.1 - r.h).abs() >= 0.01 {
+            self.place(r)?;
+        } else {
+            self.visual.SetOffset(v3(r.x, r.y))?;
+        }
+        let action = s.set(r.w, r.h, mode, busy_period);
+        self.state.set(s);
+        self.apply(action, spring, busy_period)
+    }
+
+    fn apply(&self, action: BarAction, spring: Option<Spring>, busy_period: Duration) -> Result<()> {
+        match action {
+            BarAction::Noop => Ok(()),
+            BarAction::BusyLoop { seg_w, travel, animate } => {
+                go(&self.fill_geo, h!("Size.X"), None, seg_w, spring.filter(|_| animate), Duration::ZERO)?;
+                let c = self.fill_geo.Compositor()?;
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                let ease = c.CreateCubicBezierEasingFunction(v2(0.42, 0.0), v2(0.58, 1.0))?;
+                a.InsertKeyFrame(0.0, 0.0)?;
+                a.InsertKeyFrameWithEasingFunction(0.5, travel, &ease)?;
+                a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+                a.SetDuration(span(busy_period.max(Duration::from_millis(600))))?;
+                a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                self.fill_geo.StartAnimation(h!("Offset.X"), &a)
+            }
+            BarAction::BusyStill { seg_x, seg_w } => {
+                put(&self.fill_geo, h!("Offset.X"), seg_x)?;
+                put(&self.fill_geo, h!("Size.X"), seg_w)
+            }
+            BarAction::Fill { fill_w, animate, reset_x } => {
+                let on = spring.filter(|_| animate);
+                if reset_x {
+                    go(&self.fill_geo, h!("Offset.X"), None, 0.0, on, Duration::ZERO)?;
+                }
+                go(&self.fill_geo, h!("Size.X"), None, fill_w, on, Duration::ZERO)
+            }
+        }
+    }
+
+    /// Pause or resume an indeterminate `Busy` loop without touching determinate fills.
+    pub fn set_busy(&self, animated: bool, busy_period: Duration) -> Result<()> {
+        let mut s = self.state.get();
+        if !s.is_busy() {
+            return Ok(());
+        }
+        let (w, h) = s.size();
+        let action = s.set(w, h, BarMode::Busy { animated }, busy_period);
+        self.state.set(s);
+        self.apply(action, None, busy_period)
+    }
+
+    pub fn freeze(&self) {
+        let _ = self.set_busy(false, Duration::ZERO);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,5 +1520,42 @@ mod tests {
             s.set(RingWant::Run { id: 2, fraction: 0.0, left: Duration::ZERO, deadline: t0 }),
             RingAction::Hold { at: 0.0 }
         );
+    }
+
+    #[test]
+    fn progress_bar_state_avoids_busy_restarts_and_handles_reduced_motion() {
+        let period = Duration::from_millis(1800);
+        let mut s = BarState::default();
+        // First Busy with animations starts the loop cleanly without springing width.
+        let act = s.set(20.0, 3.0, BarMode::Busy { animated: true }, period);
+        assert!(matches!(act, BarAction::BusyLoop { seg_w, travel, animate: false } if (seg_w - 8.0).abs() < 0.01 && (travel - 12.0).abs() < 0.01));
+        // Repeated refresh with same size/mode is a no-op so the compositor loop keeps running.
+        assert_eq!(s.set(20.0, 3.0, BarMode::Busy { animated: true }, period), BarAction::Noop);
+        // Switching animations off holds a stationary centred bar.
+        assert!(matches!(
+            s.set(20.0, 3.0, BarMode::Busy { animated: false }, Duration::ZERO),
+            BarAction::BusyStill { seg_x, seg_w } if (seg_x - 6.0).abs() < 0.01 && (seg_w - 8.0).abs() < 0.01
+        ));
+        assert_eq!(s.set(20.0, 3.0, BarMode::Busy { animated: false }, Duration::ZERO), BarAction::Noop);
+        // Transition from Busy to determinate Fill springs both width and Offset.X back to 0.
+        assert!(matches!(
+            s.set(20.0, 3.0, BarMode::Fill(0.45), period),
+            BarAction::Fill { fill_w, animate: true, reset_x: true } if (fill_w - 9.0).abs() < 0.01
+        ));
+        // Subsequent determinate updates spring width only and skip identical values.
+        assert_eq!(s.set(20.0, 3.0, BarMode::Fill(0.45), period), BarAction::Noop);
+        assert!(matches!(
+            s.set(20.0, 3.0, BarMode::Fill(0.70), period),
+            BarAction::Fill { fill_w, animate: true, reset_x: false } if (fill_w - 14.0).abs() < 0.01
+        ));
+        // Tiny non-zero values clamp up to the bar's height so rounded ends stay intact; zero collapses to 0.
+        assert!(matches!(
+            s.set(20.0, 3.0, BarMode::Fill(0.02), period),
+            BarAction::Fill { fill_w, .. } if (fill_w - 3.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            s.set(20.0, 3.0, BarMode::Fill(0.0), period),
+            BarAction::Fill { fill_w, .. } if fill_w == 0.0
+        ));
     }
 }

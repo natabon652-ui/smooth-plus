@@ -29,6 +29,9 @@ impl App {
         if !matches!(a, Act::None | Act::Slide(_)) {
             self.acted = Some(Instant::now());
         }
+        // Confirmation menus for deleting a theme or set belong to the settings desk.
+        let desk_menu = at.slot == Slot::Menu
+            && matches!(self.shown.menu.as_ref().map(|p| &p.what), Some(What::Menu(Menu::Theme(_) | Menu::Set(_))));
         // A menu is gone once something was chosen from it.
         if at.slot == Slot::Menu {
             self.close_menu();
@@ -40,6 +43,12 @@ impl App {
         }
         match a {
             Act::None | Act::Slide(_) => {}
+            Act::FindSetting(page, row) => {
+                self.open(What::Settings(page), Some(at.monitor), None);
+                self.st.settings_from = None;
+                self.st.find.target.set(Some((page, row)));
+                self.st.gentle = true;
+            }
             Act::LanguageChoices => {
                 self.st.language_choices = true;
                 self.st.gentle = true;
@@ -96,9 +105,12 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Act::Folder(name) => {
+                self.st.pin_land.set(None);
+                self.st.pin_out.set(None);
                 if self.st.renaming_folder.is_some() {
                     self.commit_or_cancel_folder_rename();
                 }
+                self.st.closing_folder.set(if name.is_none() { self.st.folder.clone() } else { None });
                 self.opens(&at, name.is_some());
                 self.st.folder = name;
                 self.dirty |= topic::VIEW;
@@ -118,7 +130,15 @@ impl App {
                 self.set(|c| c.bar.pins = Some(v));
             }
             Act::StartPin(id, on) => {
-                let mut v = crate::views::start::without(crate::views::start::pinned(&self.st), &id);
+                use crate::views::start;
+                let saved = start::saved_pinned(&self.st);
+                if start::is_pinned_in(&saved, &id) == on {
+                    return;
+                }
+                self.st.pin_out.set(None);
+                self.st.pin_appear.set((on && !self.motion.reduced && self.panel() == Some(&What::Start)
+                    && self.st.folder.is_none() && !self.st.letters).then(|| id.clone()));
+                let mut v = start::without(saved, &id);
                 if on {
                     v.push(id);
                 }
@@ -128,21 +148,32 @@ impl App {
                 let v = crate::views::start::put(crate::views::start::pinned(&self.st), &id, &name);
                 self.set(|c| c.bar.start_pins = Some(v));
             }
+            // From the menu the folder stays open, for the next one to be taken out.
             Act::FromFolder(id) => {
-                let v = crate::views::start::take_out(crate::views::start::pinned(&self.st), &id);
+                use crate::views::start;
+                let v = start::take_out(start::saved_pinned(&self.st), &id);
                 self.set(|c| c.bar.start_pins = Some(v));
             }
             Act::RenameFolder(name) => self.start_folder_rename(name),
             Act::UngroupFolder(name) => {
+                use crate::views::start;
+                let animate = !self.motion.reduced && self.panel() == Some(&What::Start)
+                    && self.st.folder.is_none() && !self.st.letters && self.st.draft(Field::Search).trim().is_empty();
                 if self.st.renaming_folder.as_deref() == Some(name.as_str()) {
                     self.cancel_folder_rename();
                 }
                 if self.st.folder.as_deref() == Some(name.as_str()) {
+                    self.st.closing_folder.set(None);
                     self.st.folder = None;
                 }
-                let saved = crate::views::start::saved_pinned(&self.st);
-                let v = crate::views::start::ungroup_folder(saved.clone(), &name);
+                let saved = start::saved_pinned(&self.st);
+                let v = start::ungroup_folder(saved.clone(), &name);
                 if v != saved {
+                    if animate {
+                        let mut pending = self.st.ungrouping.take();
+                        pending.extend(saved.into_iter().find(|p| start::folder(p).is_some_and(|f| f.0 == name)));
+                        self.st.ungrouping.set(pending);
+                    }
                     self.set(|c| c.bar.start_pins = Some(v));
                 }
             }
@@ -328,6 +359,8 @@ impl App {
             Act::PasteEmoji(i) => self.paste_emoji(i),
             Act::CopyEmoji(i) => self.copy_emoji(i),
             Act::StashCopy(id) => self.copy_item(id),
+            Act::StashCopyText(id) => self.copy_text_from_image(id),
+            Act::StashQr(id) => self.toggle_qr(id, at.monitor),
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),
             Act::StashPin(id) => {
@@ -378,21 +411,22 @@ impl App {
             Act::CancelReply => self.cancel_reply(),
             Act::NoteOpen(id) => {
                 let note = self.st.notes.iter().find(|n| n.id == id).or(self.st.toast.as_ref().map(|t| &t.note)).cloned();
-                self.dismiss(id);
                 match note {
                     Some(notify::Note { link: Some(l), .. }) => self.act(Act::Url(l), at),
-                    Some(n) if !n.aumid.is_empty() => {
-                        let mut id = self.st.sender(&n);
-                        // The name Discord sends under belongs to no app. When nothing says which Discord it was, the usual one.
-                        if id == n.aumid && self.st.app(&id).is_none() && crate::official_discord(&n.aumid, &n.program, &n.app) {
-                            if let Some(a) = self.st.apps.iter().find(|a| a.id.eq_ignore_ascii_case(crate::DISCORD)) {
-                                id = a.id.clone();
+                    // The program itself knows which chat it was about. Asked before the message is taken away.
+                    Some(n) if n.id != 0 && !n.aumid.is_empty() => {
+                        self.expect();
+                        self.close(false);
+                        if let Err(e) = self.to.notes.send(notify::Cmd::Open(Box::new(n))) {
+                            if let notify::Cmd::Open(n) = e.0 {
+                                self.show_sender(&n);
                             }
                         }
-                        self.show(&id)
                     }
-                    _ => {}
+                    Some(n) => self.show_sender(&n),
+                    None => {}
                 }
+                self.dismiss(id);
             }
             Act::NoteDismiss(id) => self.dismiss(id),
             Act::NotesClear => {
@@ -411,6 +445,13 @@ impl App {
                 }
             }
 
+            Act::EventDay(d) => {
+                self.st.toast = None;
+                self.open(What::Home, Some(at.monitor), None);
+                self.st.event_calendar = true;
+                self.st.day = d;
+                self.dirty |= topic::VIEW | topic::PILL | topic::AGENDA;
+            }
             Act::Day(d) => {
                 self.st.day = d;
                 self.dirty |= topic::VIEW;
@@ -669,8 +710,10 @@ impl App {
             }
             Act::ChooseFolder => self.choose_folder(),
             Act::ClearSearchHistory => self.clear_search_history(),
-            Act::Set(f) if at.slot == Slot::Desk => self.try_out(|c| f(c)),
+            Act::Set(f) if at.slot == Slot::Desk || desk_menu => self.try_out(|c| f(c)),
             Act::Set(f) => self.set(|c| f(c)),
+            Act::Undo => self.step_settings(false),
+            Act::Redo => self.step_settings(true),
             Act::SaveTheme => self.submit(Field::ThemeName),
             Act::Save => self.keep_changes(),
             Act::SaveFile => self.choose_file(true),
@@ -781,7 +824,7 @@ impl App {
         }
     }
     /// A click on something an app said: bring it forward. Unlike a click on its icon, this never puts it away.
-    fn show(&mut self, id: &str) {
+    pub fn show(&mut self, id: &str) {
         // On whatever screen it is.
         let all: Vec<isize> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd).is_some_and(|o| o == id)).map(|w| w.hwnd).collect();
         let Some(w) = smooth_core::tasks::to_show(&all, self.st.active) else {
@@ -903,6 +946,7 @@ impl App {
         self.dirty |= topic::LISTS;
     }
     fn events_changed(&mut self) {
+        self.later(Tick::EventReminder, 0);
         self.unsaved.own = true;
         self.after(Tick::Save, 500);
         self.dirty |= topic::AGENDA;
@@ -940,6 +984,11 @@ impl App {
                 self.dirty |= topic::NOTES | topic::PILL;
             }
             Field::BookName | Field::RemindTime => self.submit_memo(f, &text),
+            Field::FindSetting => {
+                if let Some(hit) = crate::views::settings::matches(&self.st, &text).get(self.st.find.selected) {
+                    self.act(hit.act(), self.keyboard());
+                }
+            }
             Field::NoteSearch | Field::Search | Field::Filter | Field::Clips | Field::Note => {}
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
@@ -952,7 +1001,7 @@ impl App {
                         self.todos_changed();
                     }
                     (_, m) => {
-                        self.st.own.push(OwnEvent { title: e.title, start: day.at(m.unwrap_or(0)) });
+                        self.st.own.push(OwnEvent { all_day: Some(m.is_none()), title: e.title, start: day.at(m.unwrap_or(0)) });
                         self.events_changed();
                         if f == Field::Todo {
                             self.st.day = day;
@@ -1057,12 +1106,12 @@ impl App {
         let Some(f) = self.st.field else { return };
         let t = self.st.draft(f).trim().to_string();
         match f {
-            Field::Name => self.try_out(|c| c.general.name = t),
-            Field::Font => self.try_out(|c| c.look.font = t),
+            Field::Name => self.try_out_grouped(Some(UndoGroup::Field(f)), |c| c.general.name = t),
+            Field::Font => self.try_out_grouped(Some(UndoGroup::Field(f)), |c| c.look.font = t),
             Field::Github => {
                 // A pasted address of the profile is fine too.
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
-                self.try_out(|c| c.feeds.github = name)
+                self.try_out_grouped(Some(UndoGroup::Field(f)), |c| c.feeds.github = name)
             }
             Field::FolderName => self.commit_or_cancel_folder_rename(),
             _ => {}

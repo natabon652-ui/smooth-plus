@@ -18,7 +18,7 @@ use smooth_platform::image::Pixels;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Something that can be shown in a piece of glass.
@@ -250,6 +250,7 @@ pub struct Ringing {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
+    FindSetting,
     NoteSearch,
     BookName,
     RemindTime,
@@ -280,7 +281,7 @@ pub enum Field {
     Clips,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Slide {
     /// How soft the shadow is.
     Shadow,
@@ -311,12 +312,22 @@ pub enum Session {
     ShutDown,
 }
 
+/// Control identity used to group repeated settings adjustments into one undo step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UndoGroup {
+    Slide(Slide),
+    Chip,
+    QuickTile,
+    Field(Field),
+}
+
 /// A change to the settings.
 pub type Change = Rc<dyn Fn(&mut Config)>;
 
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
+    FindSetting(Page, usize),
     Memo(crate::notes::Action),
     None,
     MinimizeSettings,
@@ -387,6 +398,8 @@ pub enum Act {
     PasteEmoji(usize),
     CopyEmoji(usize),
     StashCopy(u64),
+    StashCopyText(u64),
+    StashQr(u64),
     StashPin(u64),
     StashDelete(u64),
     StashClear,
@@ -405,6 +418,7 @@ pub enum Act {
     NoteDismiss(u32),
     NotesClear,
     CopyCode,
+    EventDay(Date),
     Day(Date),
     Month,
     EventDelete(usize),
@@ -472,6 +486,9 @@ pub enum Act {
     /// Clear the local search choice history.
     ClearSearchHistory,
     Set(Change),
+    /// Undo or redo the last settings change made in this session.
+    Undo,
+    Redo,
     /// Keep what was tried out in the settings.
     Save,
     /// The look of now, under the name that was typed.
@@ -628,6 +645,7 @@ impl Toast {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum To {
+    Event(Date, Option<String>),
     Memo(u64),
     /// Whoever sent it.
     Sender,
@@ -717,9 +735,12 @@ pub struct State {
     pub cfg: Config,
     /// While the settings are open: what they were before anything was tried out there.
     pub kept: Option<Config>,
+    /// Undo/redo history for the current settings session; kept in memory only.
+    pub undo: smooth_core::undo::History<Page, UndoGroup>,
     /// And whether that has just been kept.
     pub saved: bool,
     /// First sidebar item on a short screen. None keeps the active section in sight.
+    pub find: crate::views::settings::Find,
     pub settings_from: Option<usize>,
     pub language_choices: bool,
     /// What was said last about the file with all settings, and what they were before one was loaded.
@@ -802,6 +823,9 @@ pub struct State {
 
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
+    pub gpu: Option<os::gpu::Gpu>,
+    pub gpu_load: VecDeque<f32>,
+    pub gpu_probed: bool,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
 
@@ -816,10 +840,15 @@ pub struct State {
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
     pub shot: Option<Shot>,
+    pub text_copy: Option<crate::jobs::ocr::TextCopy>,
     pub volume_until: Option<Instant>,
     pub app_volume: Option<AppVolume>,
     pub discord: crate::discord::Discord,
     pub tray: Vec<os::tray::Icon>,
+    /// Progress and small pictures that programs put on their taskbar buttons, by window.
+    pub marks: Vec<os::tray::Mark>,
+    /// Cached GPU-uploadable bitmaps for taskbar badge pictures, keyed by `Arc<Pixels>` address.
+    mark_badges: RefCell<HashMap<usize, (Weak<Pixels>, Option<Rc<Bitmap>>)>>,
 
     pub weather: Option<Weather>,
     pub transfers: Vec<os::downloads::Download>,
@@ -868,6 +897,7 @@ pub struct State {
 
     // The interface itself.
     pub tab: Tab,
+    pub event_calendar: bool,
     pub day: Date,
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
@@ -877,6 +907,10 @@ pub struct State {
     pub results: Vec<Hit>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
+    /// Clipboard link item currently showing its QR code in Win+V.
+    pub qr_item: Option<u64>,
+    /// Cached QR codes keyed by stash item id and link text, computed at most once per item.
+    pub qr_cache: RefCell<HashMap<u64, (String, Option<Rc<smooth_core::qr::Qr>>)>>,
     pub recent_emojis: smooth_core::emoji::Recent,
     pub emoji_sections: Vec<smooth_core::emoji::Section>,
     pub sort: Sort,
@@ -887,6 +921,9 @@ pub struct State {
     pub lifted: Option<String>,
     /// Live preview order of Start pins while dragging an app or folder; committed on drop, discarded on Escape.
     pub pin_preview: Option<Vec<String>>,
+    /// Only a drag started on a main-grid tile may unpin it.
+    pub pin_from_grid: bool,
+    pub pin_appear: Cell<Option<String>>,
     /// Last resolved drop target while dragging a Start pin, used for boundary hysteresis and quick drops.
     pub pin_drop: Option<crate::views::start::PinDrop>,
     /// Target app id whose folder backdrop preview is currently shown while holding another app over its centre.
@@ -897,6 +934,14 @@ pub struct State {
     pub folder_error: Option<crate::views::start::RenameError>,
     /// One-shot handoff so a dropped app icon flies smoothly into its folder slot.
     pub pin_land: Cell<Option<crate::views::start::PinLand>>,
+    /// Old folder pins, consumed once by the main grid to reverse their landings.
+    pub ungrouping: Cell<Vec<String>>,
+    /// One-shot handoff from the pointer to a Start tile.
+    pub pin_out: Cell<Option<crate::views::start::PinOut>>,
+    /// Keep the lifted card for the release frame, across all screens it overlaps.
+    pub pin_melt: Option<crate::views::start::PinMelt>,
+    /// Folder just closed in Start so its collapse aims directly at that folder's tile on the main grid.
+    pub closing_folder: Cell<Option<String>>,
     /// Dismiss the floating lifted card immediately when the flying icon takes over.
     pub cargo_instant: Cell<bool>,
     /// Where on the page of Start the next body opens from, and whether that goes deeper or back.
@@ -947,6 +992,38 @@ impl Finger {
     }
 }
 
+fn trimmed_badge(px: &Pixels) -> Option<Rc<Bitmap>> {
+    let (mut left, mut top, mut right, mut bottom) = (px.w, px.h, 0, 0);
+    for (i, p) in px.bgra.chunks_exact(4).enumerate() {
+        if p[3] == 0 { continue; }
+        let (x, y) = (i as u32 % px.w, i as u32 / px.w);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+    }
+    if right == 0 { return None; }
+    let mut data = Vec::with_capacity(((right - left) * (bottom - top) * 4) as usize);
+    for y in top..bottom {
+        let at = |x| ((y * px.w + x) * 4) as usize;
+        data.extend_from_slice(&px.bgra[at(left)..at(right)]);
+    }
+    Some(Bitmap::new(right - left, bottom - top, data))
+}
+
+#[test]
+fn badge_trims_only_fully_transparent_pixels() {
+    let mut px = Pixels { w: 6, h: 5, bgra: vec![0; 120] };
+    assert!(trimmed_badge(&px).is_none());
+    px.bgra[4 * 8 + 3] = 1;
+    px.bgra[4 * 22 + 3] = 255;
+    let b = trimmed_badge(&px).unwrap();
+    assert_eq!((b.w, b.h), (3, 3));
+    assert_eq!((b.bgra[3], b.bgra[35]), (1, 255));
+    px.bgra.fill(255);
+    assert_eq!(trimmed_badge(&px).unwrap().bgra, px.bgra);
+}
+
 impl State {
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
@@ -965,9 +1042,11 @@ impl State {
             finger: None,
             cfg,
             kept: None,
+            undo: Default::default(),
             filed: String::new(),
             before_file: None,
             saved: false,
+            find: Default::default(),
             settings_from: None,
             language_choices: false,
             look,
@@ -1012,6 +1091,9 @@ impl State {
             language: 0,
             stats: Default::default(),
             cpu: Default::default(),
+            gpu: None,
+            gpu_load: Default::default(),
+            gpu_probed: false,
             traffic: Default::default(),
             top: vec![],
             notes: vec![],
@@ -1022,10 +1104,13 @@ impl State {
             toast: None,
             code: None,
             shot: None,
+            text_copy: None,
             volume_until: None,
             app_volume: None,
             discord: Default::default(),
             tray: vec![],
+            marks: vec![],
+            mark_badges: Default::default(),
             weather: None,
             transfers: vec![],
             towns: vec![],
@@ -1064,12 +1149,15 @@ impl State {
             alarm_from: 0,
             clock_tool: ClockTool::Timer,
             tab: Tab::Stash,
+            event_calendar: false,
             day: Date::of(now),
             month: false,
             drafts: Default::default(),
             field: None,
             results: vec![],
             clips: vec![],
+            qr_item: None,
+            qr_cache: Default::default(),
             recent_emojis: Default::default(),
             emoji_sections: vec![],
             sort: Sort::All,
@@ -1077,11 +1165,17 @@ impl State {
             folder: None,
             lifted: None,
             pin_preview: None,
+            pin_from_grid: false,
+            pin_appear: Cell::new(None),
             pin_drop: None,
             folder_preview: None,
             renaming_folder: None,
             folder_error: None,
             pin_land: Cell::new(None),
+            ungrouping: Cell::new(Vec::new()),
+            pin_out: Cell::new(None),
+            pin_melt: None,
+            closing_folder: Cell::new(None),
             cargo_instant: Cell::new(false),
             opens: Default::default(),
             nest: (0.0, 0.0),
@@ -1104,6 +1198,32 @@ impl State {
     }
     pub fn today(&self) -> Date {
         Date::of(self.now)
+    }
+    pub fn text_copy_stage(&self, id: u64) -> Option<crate::jobs::ocr::TextStage> {
+        self.text_copy.as_ref().filter(|c| c.id == id).map(|c| c.stage)
+    }
+    pub fn text_copy_busy(&self, id: u64) -> bool {
+        self.text_copy_stage(id) == Some(crate::jobs::ocr::TextStage::Busy)
+    }
+    /// Cached QR code for a clipboard link item, computed at most once per item.
+    pub fn qr_for(&self, item: &smooth_core::stash::StashItem) -> Option<Rc<smooth_core::qr::Qr>> {
+        let link = item.link()?;
+        let mut cache = self.qr_cache.borrow_mut();
+        if let Some((cached, qr)) = cache.get(&item.id) {
+            if cached == link {
+                return qr.clone();
+            }
+        }
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let qr = smooth_core::qr::Qr::new(link).map(Rc::new);
+        cache.insert(item.id, (link.to_owned(), qr.clone()));
+        qr
+    }
+    /// Whether Win+V is currently showing the QR view for `id`.
+    pub fn qr_shown_for(&self, id: u64) -> bool {
+        self.qr_item == Some(id) && self.clips.get(self.selected) == Some(&id)
     }
     /// Action for a power/session button: confirmation menu or immediate execution per `cfg.confirm`.
     pub fn session_act(&self, s: Session) -> Act {
@@ -1542,6 +1662,50 @@ impl State {
     pub fn alert(&self, t: &Task) -> bool {
         t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
     }
+    /// Cached bitmap for a taskbar badge picture so unchanged badges keep `Rc::ptr_eq`.
+    pub fn badge_bitmap(&self, px: &Arc<Pixels>) -> Option<Rc<Bitmap>> {
+        let key = Arc::as_ptr(px) as usize;
+        let mut cache = self.mark_badges.borrow_mut();
+        if let Some((w, bmp)) = cache.get(&key) {
+            if w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, px)) {
+                return bmp.clone();
+            }
+        }
+        if cache.len() > 32 {
+            cache.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        let bmp = trimmed_badge(px);
+        cache.insert(key, (Arc::downgrade(px), bmp.clone()));
+        bmp
+    }
+    /// Combined taskbar badge and progress bar across all windows of `t`.
+    /// Returns `None` when `bar.marks` is disabled or no window of `t` carries a mark.
+    pub fn app_mark(&self, t: &Task) -> Option<AppMark> {
+        if !self.cfg.bar.marks || self.marks.is_empty() {
+            return None;
+        }
+        let mut matched: Vec<&os::tray::Mark> = t.windows.iter().filter_map(|h| self.marks.iter().find(|m| m.hwnd == *h)).collect();
+        if !self.own_only(self.cur_monitor()) {
+            for m in &self.marks {
+                if !t.windows.contains(&m.hwnd) && self.owner.get(&m.hwnd).is_some_and(|o| o == &t.id) {
+                    matched.push(m);
+                }
+            }
+        }
+        merge_marks(matched)
+    }
+    /// Ready-to-draw mark (progress + cached badge bitmap) for `t`.
+    pub fn icon_mark(&self, t: &Task) -> Option<crate::ui::IconMark> {
+        let m = self.app_mark(t)?;
+        Some(crate::ui::IconMark {
+            progress: m.progress,
+            badge: m.badge.as_ref().and_then(|p| self.badge_bitmap(p)),
+        })
+    }
+    /// Resolved marks for every task on the bar, used to skip redundant repaints.
+    pub fn task_marks(&self) -> Vec<(String, Option<AppMark>)> {
+        self.tasks.iter().map(|t| (t.id.clone(), self.app_mark(t))).collect()
+    }
     /// An event starting within the hour.
     fn next_event(&self) -> Option<usize> {
         self.events.iter().position(|e| !e.all_day && e.start >= self.now - 300 && e.start <= self.now + 3600)
@@ -1614,7 +1778,7 @@ mod tests {
     fn a_holiday_lasts_all_day() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None });
         let d = Date::new(2026, 12, 24);
-        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true }];
+        st.events = vec![Event { reminder: Default::default(), title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true }];
         for day in [d, d.add(1)] {
             let v = st.agenda(day);
             assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
@@ -1910,4 +2074,129 @@ mod tests {
         g.moved(46.9, t1);
         assert!(!g.runs(t1));
     }
+
+    #[test]
+    fn app_mark_combines_multiple_windows_by_priority_and_respects_setting() {
+        use os::tray::{Mark, Progress::*};
+        let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = State::new(Config::default(), look);
+        let badge_a = Arc::new(Pixels { w: 1, h: 1, bgra: vec![10, 20, 30, 255] });
+        let badge_b = Arc::new(Pixels { w: 1, h: 1, bgra: vec![40, 50, 60, 255] });
+        let task = Task { id: "Explorer".into(), windows: vec![101, 102, 103, 104], pinned: true };
+        for &h in &task.windows {
+            st.owner.insert(h, task.id.clone());
+        }
+        // Unrelated window must not affect Explorer.
+        st.owner.insert(999, "Other".into());
+        st.marks = vec![
+            Mark { hwnd: 999, progress: Some(Failed(0.05)), badge: Some(badge_b.clone()) },
+            Mark { hwnd: 101, progress: Some(Busy), badge: None },
+            Mark { hwnd: 102, progress: Some(Going(0.8)), badge: Some(badge_a.clone()) },
+            Mark { hwnd: 103, progress: Some(Going(0.25)), badge: Some(badge_b.clone()) },
+        ];
+        // First badge in Task.windows order wins; Going beats Busy; least complete Going wins.
+        let m = st.app_mark(&task).expect("merged mark");
+        assert_eq!(m.progress, Some(Going(0.25)));
+        assert!(Arc::ptr_eq(m.badge.as_ref().unwrap(), &badge_a));
+
+        // Paused beats Going; least complete Paused wins.
+        st.marks.push(Mark { hwnd: 104, progress: Some(Paused(0.7)), badge: None });
+        assert_eq!(st.app_mark(&task).unwrap().progress, Some(Paused(0.7)));
+        st.marks[1].progress = Some(Paused(0.4));
+        assert_eq!(st.app_mark(&task).unwrap().progress, Some(Paused(0.4)));
+
+        // Failed beats Paused; least complete Failed wins.
+        st.marks[2].progress = Some(Failed(0.6));
+        assert_eq!(st.app_mark(&task).unwrap().progress, Some(Failed(0.6)));
+        st.marks[3].progress = Some(Failed(0.2));
+        assert_eq!(st.app_mark(&task).unwrap().progress, Some(Failed(0.2)));
+
+        // Turning the setting off hides marks completely without losing stored marks.
+        st.cfg.bar.marks = false;
+        assert_eq!(st.app_mark(&task), None);
+        st.cfg.bar.marks = true;
+        assert_eq!(st.app_mark(&task).unwrap().progress, Some(Failed(0.2)));
+    }
+}
+
+#[test]
+fn nothing_is_drawn_before_the_first_half_percent() {
+    use os::tray::{Mark, Progress::*};
+    let mark = |p| Mark { hwnd: 1, progress: Some(p), badge: None };
+    for p in [Going(0.0), Paused(0.0), Failed(0.0), Going(f32::NAN)] {
+        assert_eq!(merge_marks([&mark(p)]), None);
+    }
+    for p in [Busy, Going(0.005), Paused(0.3)] {
+        assert_eq!(merge_marks([&mark(p)]).unwrap().progress, Some(p));
+    }
+    assert_eq!(merge_marks([&mark(Going(0.0)), &mark(Going(0.6))]).unwrap().progress, Some(Going(0.6)));
+}
+
+/// Aggregated taskbar progress and badge for one app button on the bar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppMark {
+    pub progress: Option<os::tray::Progress>,
+    pub badge: Option<Arc<Pixels>>,
+}
+
+fn progress_rank(p: os::tray::Progress) -> u8 {
+    use os::tray::Progress::*;
+    match p {
+        Busy => 0,
+        Going(_) => 1,
+        Paused(_) => 2,
+        Failed(_) => 3,
+    }
+}
+
+fn clean_progress(p: os::tray::Progress) -> os::tray::Progress {
+    use os::tray::Progress::*;
+    let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    match p {
+        Busy => Busy,
+        Going(v) => Going(clean(v)),
+        Paused(v) => Paused(clean(v)),
+        Failed(v) => Failed(clean(v)),
+    }
+}
+
+fn pick_progress(a: os::tray::Progress, b: os::tray::Progress) -> os::tray::Progress {
+    use os::tray::Progress::*;
+    let (ra, rb) = (progress_rank(a), progress_rank(b));
+    if rb > ra {
+        return b;
+    }
+    if ra > rb {
+        return a;
+    }
+    match (a, b) {
+        (Busy, Busy) => Busy,
+        (Going(x), Going(y)) => Going(x.min(y)),
+        (Paused(x), Paused(y)) => Paused(x.min(y)),
+        (Failed(x), Failed(y)) => Failed(x.min(y)),
+        _ => a,
+    }
+}
+
+/// Combine taskbar marks from multiple windows of one app:
+/// badge from the first window that has one; progress by severity (`Failed` > `Paused` > `Going` > `Busy`),
+/// and among equal severities the least complete one.
+pub fn merge_marks<'a>(marks: impl IntoIterator<Item = &'a os::tray::Mark>) -> Option<AppMark> {
+    let mut progress: Option<os::tray::Progress> = None;
+    let mut badge: Option<Arc<Pixels>> = None;
+    for m in marks {
+        if badge.is_none() {
+            if let Some(b) = &m.badge {
+                badge = Some(b.clone());
+            }
+        }
+        // Some programs (Spotify) leave "0 %" on their button for good. Windows shows nothing for it.
+        if let Some(p) = m.progress.map(clean_progress).filter(|p| p.started()) {
+            progress = Some(match progress {
+                Some(cur) => pick_progress(cur, p),
+                None => p,
+            });
+        }
+    }
+    (progress.is_some() || badge.is_some()).then_some(AppMark { progress, badge })
 }

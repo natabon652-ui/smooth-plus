@@ -1114,4 +1114,33 @@ mod tests {
             assert!(!got.iter().any(|i| quiet(*i)), "{edge:?}: quiet island in {got:?}");
         }
     }
+
+    #[test]
+    fn gpu_island_and_popup_fit_all_four_edges_and_scales() {
+        let sh = shared();
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            for zoom in [0.8, 1.0, 1.4] {
+                let (mut ctx, mut st) = screen(1920.0, 1080.0);
+                ctx.zoom = zoom;
+                st.cfg.bar.edge = edge;
+                st.cfg.bar.scale = zoom;
+                st.cfg.bar.order = vec![Island::Memory, Island::Cpu, Island::Gpu, Island::Status, Island::Pill, Island::Apps];
+                st.cfg.bar.hidden.clear();
+                st.gpu = Some(smooth_platform::gpu::Gpu {
+                    name: "NVIDIA GeForce RTX 4070".into(),
+                    load: 0.42,
+                    used: 3 << 30,
+                    total: 8 << 30,
+                    heat: Some(68.0),
+                });
+                let rest = islands(&st, &sh, &mut ctx, None);
+                assert!(rest.iter().any(|(i, _)| *i == Island::Gpu), "Gpu missing on {edge:?} zoom={zoom}");
+                let pop = crate::views::widgets::size(&st, ctx, &crate::state::What::Widget(Island::Gpu));
+                let (open, page) = around(&st, &sh, &mut ctx, Island::Gpu, pop).expect("around Gpu");
+                assert!(open.iter().any(|(i, _)| *i == Island::Gpu));
+                assert!(page.x >= MARGIN * zoom - 1.0 && page.y >= MARGIN * zoom - 1.0);
+                assert!(page.right() <= ctx.w && page.bottom() <= ctx.h);
+            }
+        }
+    }
 }

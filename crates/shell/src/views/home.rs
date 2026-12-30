@@ -64,7 +64,7 @@ pub fn stack(st: &State) -> (Vec<(u8, f32)>, f32) {
         (h.media && st.shown_track().is_some(), 116.0 + 10.0),
         (h.timer, clock_tools_height(st) + 10.0),
         (tab(st).is_some(), 36.0 + 10.0 + LIST + 10.0),
-        (h.calendar, calendar),
+        (h.calendar || st.event_calendar, calendar),
     ];
     let mut y = PAD + 50.0 + 12.0;
     let mut at = vec![];
@@ -191,7 +191,7 @@ pub fn draw(ui: &mut Ui) {
             ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
         }
     }
-    if h.calendar {
+    if h.calendar || st.event_calendar {
         calendar(ui, a);
     }
 }
@@ -436,7 +436,7 @@ fn alarms(ui: &mut Ui, mut r: Rect) {
         ui.icon_button(inner.cut_right(28.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::AlarmDelete(alarm.id));
         inner.cut_right(6.0);
         let tog = inner.cut_right(46.0);
-        ui.toggle(tog, 0.0, 12.0, alarm.enabled, &format!("{} {}", tr("Alarm"), st.clock(alarm.minutes())), Act::AlarmToggle(alarm.id));
+        ui.toggle(tog, 0.0, 12.0, alarm.enabled, &format!("{} {}", tr("Alarm"), st.clock(alarm.minutes())), Act::AlarmToggle(alarm.id)).glow = None;
         inner.cut_right(8.0);
         let time = st.clock(alarm.minutes());
         let tw = ui.p.measure(&time, 14.0, 600).ceil() + 8.0;
@@ -640,7 +640,7 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     for (i, (start, end, title, place, own)) in list.iter().take(4).enumerate() {
         let mut r = a.cut_top(40.0).inset(0.0, 2.0);
         ui.p.fill(r, 11.0, c.card);
-        let all_day = end - start >= 86400 || minutes(*start) == 0 && (own.is_some() || end > start && minutes(*end) == 0);
+        let all_day = own.and_then(|i| st.own[i].all_day).unwrap_or_else(|| end - start >= 86400 || minutes(*start) == 0 && (own.is_some() || end > start && minutes(*end) == 0));
         let past = if all_day { st.day < today } else { *end.max(start) < st.now };
         ui.p.fill(rect(r.x + 7.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, if past { c.faint } else { c.accent });
         r.cut_left(18.0);

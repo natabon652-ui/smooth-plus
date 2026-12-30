@@ -763,6 +763,10 @@ impl Glass {
     pub fn visible(&self) -> bool {
         self.visible.get()
     }
+    /// A quieter outline, for the little names under the pointer.
+    pub fn quiet_rim(&self, rim: f32) -> Result<()> {
+        self.rim.SetOpacity(rim)
+    }
     pub fn show(&self) -> Result<()> {
         self.visible.set(true);
         self.fade_until.set(None);

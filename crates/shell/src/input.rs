@@ -92,6 +92,7 @@ impl App {
             }
         }
         match e {
+            Ev::Move(h, ..) | Ev::Leave(h) if self.screens.iter().any(|s| s.input == h && s.drops.active()) => {}
             Ev::Move(h, x, y) => self.moved(h, x, y),
             Ev::Leave(h) => {
                 self.stop_peek();
@@ -151,6 +152,21 @@ impl App {
                 }
                 if moved || self.panel() != Some(&What::Notes) { self.point_clip(); }
                 // Repainting under a stationary cursor must not undo typing or arrow keys.
+                if moved && self.shown.menu.is_none() && !self.st.draft(Field::FindSetting).is_empty() {
+                    if let Some((_, Slot::Desk, Some(place))) = self.hover {
+                        if let Some((spot, _)) = self.screens[n].spot(Slot::Desk, place) {
+                            if let Act::FindSetting(page, row) = spot.act {
+                                let hits = crate::views::settings::matches(&self.st, self.st.draft(Field::FindSetting));
+                                if let Some(i) = hits.iter().position(|s| (s.page, s.row) == (page, row)) {
+                                    if i != self.st.find.selected {
+                                        self.st.find.selected = i;
+                                        self.dirty |= topic::EDIT;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if moved && self.panel() == Some(&What::Start) && self.shown.menu.is_none() {
                     if let Some((_, slot, Some(place))) = self.hover {
                         let row = self.screens[n].spot(slot, place)
@@ -195,6 +211,7 @@ impl App {
                             self.feel(n, Slot::Desk, place, None);
                             self.point(n, None);
                             let _ = self.screens[n].with(&self.st, self.motion, Slot::Desk, |cx, s| s.page.hold_chip(cx, Some(&key)));
+                            self.st.undo.begin(UndoGroup::Chip);
                             self.grab = Grab::Chip(shown[at], h, r.x - at as f32 * cell, cell, px - r.x);
                             self.drag_chip(x);
                         } else if let Some(at) = self.st.cfg.bar.quick_tiles.iter().position(|t| crate::views::settings::quick_tile_key(*t) == key) {
@@ -209,6 +226,7 @@ impl App {
                             self.feel(n, Slot::Desk, place, None);
                             self.point(n, None);
                             let _ = self.screens[n].with(&self.st, self.motion, Slot::Desk, |cx, s| s.page.hold_chip(cx, Some(&key)));
+                            self.st.undo.begin(UndoGroup::QuickTile);
                             self.grab = Grab::QuickTile(TileDrag {
                                 tile,
                                 win: h,
@@ -233,6 +251,11 @@ impl App {
                     }
                     (s @ (Slot::Pop | Slot::Sheet), Some(id)) if far > TAKE_DRAG && self.panel() == Some(&What::Start) => {
                         let (s, place) = (*s, *place);
+                        self.st.pin_from_grid = self.st.folder.is_none()
+                            && self.screens[n].body_point(s, *px, *py).is_some_and(|(_, y, _)| {
+                                y < crate::views::start::grid_bottom(crate::views::start::saved_pinned(&self.st).len())
+                            });
+                        self.st.pin_appear.set(None);
                         if self.st.renaming_folder.is_some() {
                             self.commit_or_cancel_folder_rename();
                         }
@@ -242,10 +265,13 @@ impl App {
                         self.st.pin_drop = None;
                         self.st.folder_preview = None;
                         self.st.pin_preview = None;
+                        self.st.pin_land.set(None);
+                        self.st.pin_out.set(None);
+                        self.st.pin_melt = None;
+                        self.st.cargo_instant.set(false);
                         self.st.lifted = Some(id.clone());
                         self.grab = Grab::Pin(id, h, s);
-                        let (w, t) = crate::views::start::LIFTED;
-                        self.shown.cargo = Some(Cargo { win: 0, app: true, at: self.last, grip: (w / 2.0, t / 2.0), home: Rect::default(), to: None });
+                        self.shown.cargo = Some(Cargo::pin(self.last));
                         self.dirty |= topic::APPS;
                         self.drag_pin(n, x, y);
                     }
@@ -382,7 +408,7 @@ impl App {
         // Another surface than before: that one loses its highlight.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
-                let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
+                let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.unhover(cx));
                 if let Slot::Bar(i) = slot {
                     self.screens[k].lift(&self.st, i, false, self.motion);
                 }
@@ -411,7 +437,9 @@ impl App {
                 }
             }
         }
-        self.previews(hit, spot.map(|s| (s.act, s.tip)));
+        if !self.screens[n].drops.active() {
+            self.previews(hit, spot.map(|s| (s.act, s.tip)));
+        }
         self.sync_toast_hold();
     }
 
@@ -479,6 +507,10 @@ impl App {
         if matches!(s.act, Act::Open(What::Shot)) && self.shown.panel.is_none() {
             self.clear_app_volume();
             return self.open_soft(What::Shot, mon, r);
+        }
+        // Names on the bar itself can be turned off. Buttons in windows keep theirs.
+        if matches!(slot, Slot::Bar(_)) && !self.inside_popup(slot) && !self.st.cfg.bar.labels {
+            return;
         }
         if let Some(t) = s.tip.filter(|t| !t.is_empty()) {
             self.clear_app_volume();
@@ -621,6 +653,9 @@ impl App {
             (Act::Slide(s), Button::Left) => {
                 let thick = spot.r.h > 26.0;
                 self.st.finger = Some(crate::state::Finger::down(x, Instant::now()));
+                if slot == Slot::Desk {
+                    self.st.undo.begin(UndoGroup::Slide(s.clone()));
+                }
                 self.slide(s, r, thick, x);
                 Grab::Slide(s.clone(), r, thick)
             }
@@ -675,6 +710,9 @@ impl App {
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
             self.moved(h, x, y);
+        } else if matches!(self.grab, Grab::Pin(..)) {
+            // Button-up can be ahead of the last delivered pointer move.
+            self.last = (self.screens[n].m.x + x, self.screens[n].m.y + y);
         }
         let (x, y) = self.screens[n].point(x, y);
         let monitor = self.screens[n].m.id;
@@ -726,7 +764,10 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
-            Grab::Slide(s, ..) => self.slide_end(&s),
+            Grab::Slide(s, ..) => {
+                self.st.undo.end();
+                self.slide_end(&s);
+            }
             Grab::App(id, _) => self.drop_app(n, &id),
             Grab::Chip(_, h, ..) => self.drop_chip(h),
             Grab::QuickTile(d) => self.drop_chip(d.win),
@@ -762,7 +803,10 @@ impl App {
                     self.feel(n, slot, place, None);
                 }
             }
-            Grab::Slide(s, ..) => self.slide_end(&s),
+            Grab::Slide(s, ..) => {
+                self.st.undo.end();
+                self.slide_end(&s);
+            }
             Grab::App(id, win) => {
                 if let Some(n) = self.index(win) {
                     self.drop_app(n, &id);
@@ -831,21 +875,21 @@ impl App {
                     self.dirty |= topic::MEDIA;
                 }
             }
-            Slide::Shadow => self.try_out(|c| c.look.shadow_soft = v),
+            Slide::Shadow => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.look.shadow_soft = v),
             // Whole steps, so that what is said beside the slider is what it is.
-            Slide::Scale => self.try_out(|c| c.bar.scale = step(between(Bar::SCALE, v), 20.0)),
+            Slide::Scale => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.bar.scale = step(between(Bar::SCALE, v), 20.0)),
             Slide::ScreenScale(key, name) => {
                 let (key, name, val) = (key.clone(), name.clone(), step(between(Bar::SCALE, v), 20.0));
-                self.try_out(|c| c.edit_screen(&key, &name, |s| s.scale = Some(val)));
+                self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.edit_screen(&key, &name, |s| s.scale = Some(val)));
             }
-            Slide::GameHold => self.try_out(|c| c.games.hold = step(between(Games::HOLD, v), 10.0)),
-            Slide::Gap => self.try_out(|c| c.bar.gap = between(Bar::GAP, v).round()),
-            Slide::Round => self.try_out(|c| c.look.round = step(v, 20.0)),
+            Slide::GameHold => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.games.hold = step(between(Games::HOLD, v), 10.0)),
+            Slide::Gap => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.bar.gap = between(Bar::GAP, v).round()),
+            Slide::Round => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.look.round = step(v, 20.0)),
             // Twice as fast is as far from the middle as half as fast.
-            Slide::Pace => self.try_out(|c| c.look.pace = Some(step(Look::PACE.0 * (Look::PACE.1 / Look::PACE.0).powf(v), 20.0))),
-            Slide::Bounce => self.try_out(|c| c.look.bounce = Some(step(between(Look::BOUNCE, v), 20.0))),
-            Slide::Tint => self.try_out(|c| c.look.tint = 0.3 + 0.65 * v),
-            Slide::IconSize => self.try_out(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
+            Slide::Pace => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.look.pace = Some(step(Look::PACE.0 * (Look::PACE.1 / Look::PACE.0).powf(v), 20.0))),
+            Slide::Bounce => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.look.bounce = Some(step(between(Look::BOUNCE, v), 20.0))),
+            Slide::Tint => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.look.tint = 0.3 + 0.65 * v),
+            Slide::IconSize => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
@@ -908,11 +952,18 @@ impl App {
         if self.st.folder.is_none() || self.pin_header_target(n, id, slot, x, y).is_none() {
             return;
         }
+        self.return_from_folder(At { monitor, slot, from: rect(x, y, 0.0, 0.0), x, y });
+    }
+    /// Fold an open Start folder back to the main grid while keeping the dragged pin under the pointer.
+    pub(crate) fn return_from_folder(&mut self, at: At) {
+        if self.st.folder.is_none() {
+            return;
+        }
         self.cancel(Tick::PinFolder);
         self.st.pin_preview = None;
         self.st.pin_drop = None;
         self.st.folder_preview = None;
-        self.act(Act::Folder(None), At { monitor, slot, from: rect(x, y, 0.0, 0.0), x, y });
+        self.act(Act::Folder(None), at);
     }
     /// Show the growing folder backdrop after holding an app over the centre of another pinned app.
     pub fn pin_folder(&mut self) {
@@ -943,7 +994,7 @@ impl App {
             over = Some(place);
             self.cancel(Tick::PinFolder);
             self.st.pin_drop = None;
-            if self.st.folder_preview.take().is_some() {
+            if self.st.folder_preview.take().is_some() | self.st.pin_preview.take().is_some() {
                 self.dirty |= topic::APPS | topic::VIEW;
             }
             if self.st.folder.is_some() {
@@ -1022,15 +1073,21 @@ impl App {
                             if self.st.folder_preview.take().is_some() {
                                 self.dirty |= topic::APPS | topic::VIEW;
                             }
-                            // If dragging an unpinned app from below and leaving the pinned grid, undo the temporary slot.
-                            if open_folder.is_none() && !start::is_pinned_in(&saved, &id) && self.st.pin_preview.take().is_some() {
-                                self.dirty |= topic::APPS | topic::VIEW;
+                            if open_folder.is_none() && !id.starts_with("folder:") && start::folder_of(&saved, &id).is_none() {
+                                let next = start::unpin_preview(&saved, &id, self.st.pin_from_grid, Some((bx, by, body_w)));
+                                if self.st.pin_preview != next {
+                                    self.st.pin_preview = next;
+                                    self.dirty |= topic::APPS | topic::VIEW;
+                                }
                             }
                         }
                     }
                 } else {
                     self.cancel(Tick::PinFolder);
                     self.st.pin_drop = None;
+                    if self.st.pin_from_grid && self.st.pin_preview.take().is_some() {
+                        self.dirty |= topic::APPS | topic::VIEW;
+                    }
                     if self.st.folder_preview.take().is_some() {
                         self.dirty |= topic::APPS | topic::VIEW;
                     }
@@ -1050,6 +1107,7 @@ impl App {
         }
     }
     fn cancel_pin_drag(&mut self) {
+        self.st.pin_from_grid = false;
         self.cancel(Tick::PinBack);
         self.cancel(Tick::PinFolder);
         self.st.pin_drop = None;
@@ -1060,61 +1118,129 @@ impl App {
     }
     /// Let go at a point, or not at all when it was called off.
     fn drop_pin(&mut self, n: usize, id: String, slot: Slot, at: Option<(f32, f32)>) {
-        use crate::views::start::{self, PinDrop, PinLand};
         self.cancel(Tick::PinBack);
         self.cancel(Tick::PinFolder);
         let prev_drop = self.st.pin_drop.take();
+        let from_grid = std::mem::take(&mut self.st.pin_from_grid);
         self.st.folder_preview = None;
         let preview = self.st.pin_preview.take();
-        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.unhover(cx));
         (self.st.lifted, self.shown.cargo) = (None, None);
         self.dirty |= topic::APPS | topic::VIEW;
         let Some((x, y)) = at else { return };
-        if let Some((_, act)) = self.pin_header_target(n, &id, slot, x, y) {
+        if self.pin_header_target(n, &id, slot, x, y).is_some() {
             let monitor = self.screens[n].m.id;
-            self.act(act, At { monitor, slot, from: rect(x, y, 0.0, 0.0), x, y });
+            let body_from = self.screens[n].body_point(slot, x, y).map(|(bx, by, _)| {
+                if self.st.folder.is_some() {
+                    let old_scroll = self.screens[n].surface(slot).map_or(0.0, |s| s.page.scrolled());
+                    (bx, (by - old_scroll).max(0.0))
+                } else {
+                    (bx, by)
+                }
+            });
+            self.drop_from_folder(id, At { monitor, slot, from: rect(x, y, 0.0, 0.0), x, y }, body_from);
             return;
         }
-        if !id.starts_with("folder:") && self.st.folder.is_none() && self.panel() == Some(&What::Start) {
-            if let Some((bx, by, body_w)) = self.screens[n].body_point(slot, x, y) {
-                let saved = start::saved_pinned(&self.st);
-                match start::grid_drop_with(&saved, &id, None, body_w, bx, by, prev_drop.as_ref()) {
-                    Some(PinDrop::MakeFolder(target)) => {
-                        let name = start::next_folder_name(&saved);
-                        if let Some((pins, name)) = start::make_folder(saved, &target, &id, &name) {
-                            self.st.pin_land.set(Some(PinLand {
-                                folder: name.clone(),
-                                from_app: Some(target),
-                                from: (bx, by),
-                                slot: 1,
-                                app: id,
-                            }));
-                            self.set(|c| c.bar.start_pins = Some(pins));
-                            self.start_folder_rename(name);
-                        }
-                        return;
+        if self.panel() != Some(&What::Start) { return; }
+        let point = self.screens[n].body_point(slot, x, y);
+        self.drop_pin_body(id, from_grid, point, prev_drop, preview);
+    }
+
+    /// Only body_point supplies a point here. Chrome, footer and outside releases cancel.
+    pub(crate) fn drop_pin_body(
+        &mut self,
+        id: String,
+        from_grid: bool,
+        point: Option<(f32, f32, f32)>,
+        prev_drop: Option<crate::views::start::PinDrop>,
+        preview: Option<Vec<String>>,
+    ) {
+        use crate::views::start::{self, PinDrop, PinLand};
+        let Some((bx, by, body_w)) = point else { return };
+        if !id.starts_with("folder:") && self.st.folder.is_none() {
+            let saved = start::saved_pinned(&self.st);
+            match start::grid_drop_with(&saved, &id, None, body_w, bx, by, prev_drop.as_ref()) {
+                Some(PinDrop::MakeFolder(target)) => {
+                    let name = start::next_folder_name(&saved);
+                    if let Some((pins, name)) = start::make_folder(saved, &target, &id, &name) {
+                        self.st.pin_land.set((!self.motion.reduced).then_some(PinLand {
+                            folder: name.clone(),
+                            from_app: Some(target),
+                            from: (bx, by),
+                            slot: 1,
+                            app: id,
+                        }));
+                        self.set(|c| c.bar.start_pins = Some(pins));
+                        self.start_folder_rename(name);
                     }
-                    Some(PinDrop::IntoFolder(fname)) => {
-                        let slot_idx = start::folder_items(&saved, &fname).len();
-                        let v = start::put(saved.clone(), &id, &fname);
-                        if v != saved {
-                            self.st.pin_land.set(Some(PinLand {
-                                folder: fname,
-                                from_app: None,
-                                from: (bx, by),
-                                slot: slot_idx,
-                                app: id,
-                            }));
-                            self.set(|c| c.bar.start_pins = Some(v));
-                        }
-                        return;
-                    }
-                    _ => {}
+                    return;
                 }
+                Some(PinDrop::IntoFolder(fname)) => {
+                    let slot_idx = start::folder_items(&saved, &fname).len();
+                    let v = start::put(saved.clone(), &id, &fname);
+                    if v != saved {
+                        self.st.pin_land.set((!self.motion.reduced).then_some(PinLand {
+                            folder: fname,
+                            from_app: None,
+                            from: (bx, by),
+                            slot: slot_idx,
+                            app: id,
+                        }));
+                        self.set(|c| c.bar.start_pins = Some(v));
+                    }
+                    return;
+                }
+                Some(PinDrop::Slot(to)) if !saved.contains(&id) => {
+                    let pins = start::move_on_grid(saved, &id, to);
+                    self.st.pin_out.set((!self.motion.reduced).then_some(start::PinOut { app: id, from: (bx, by) }));
+                    self.st.cargo_instant.set(!self.motion.reduced);
+                    self.set(|c| c.bar.start_pins = Some(pins));
+                    return;
+                }
+                Some(PinDrop::Slot(to)) if from_grid => {
+                    let pins = start::move_on_grid(saved.clone(), &id, to);
+                    if pins != saved {
+                        self.set(|c| c.bar.start_pins = Some(pins));
+                    }
+                    return;
+                }
+                None if start::folder_of(&saved, &id).is_none() => {
+                    if let Some(pins) = start::unpin_preview(&saved, &id, from_grid, point) {
+                        self.st.pin_melt = (!self.motion.reduced).then_some(start::PinMelt { app: id, at: self.last });
+                        self.set(|c| c.bar.start_pins = Some(pins));
+                    }
+                    return;
+                }
+                _ => {}
             }
         }
         if let Some(pins) = preview.filter(|p| *p != start::saved_pinned(&self.st)) {
             self.set(|c| c.bar.start_pins = Some(pins));
+        }
+    }
+
+    /// Drop a dragged app on the folder or main ungroup header: take it out of its folder,
+    /// return Start to the main pinned grid, and arm a one-shot fly-out animation.
+    pub(crate) fn drop_from_folder(&mut self, id: String, at: At, body_from: Option<(f32, f32)>) {
+        let saved = crate::views::start::saved_pinned(&self.st);
+        let next = crate::views::start::take_out(saved.clone(), &id);
+        let moved = next != saved;
+        if let Some(open) = self.st.folder.take() {
+            if self.st.renaming_folder.is_some() {
+                self.commit_or_cancel_folder_rename();
+            }
+            self.st.closing_folder.set(Some(open));
+            self.opens(&at, false);
+            self.dirty |= topic::VIEW;
+        }
+        if moved {
+            if !self.motion.reduced {
+                if let Some(from) = body_from {
+                    self.st.pin_out.set(Some(crate::views::start::PinOut { app: id, from }));
+                    self.st.cargo_instant.set(true);
+                }
+            }
+            self.set(|c| c.bar.start_pins = Some(next));
         }
     }
     /// An island in the settings follows the pointer, and the others make room; so does the bar itself.
@@ -1128,10 +1254,11 @@ impl App {
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Desk, |_, s| s.page.carry_chip(left + at * cell - s.rect.x, scale));
         let to = at.round() as usize;
         if to != from {
-            self.try_out(|c| move_shown(&mut c.bar.order, &shown, from, to));
+            self.try_out_grouped(Some(UndoGroup::Chip), |c| move_shown(&mut c.bar.order, &shown, from, to));
         }
     }
     fn drop_chip(&mut self, h: isize) {
+        self.st.undo.end();
         if let Some(n) = self.index(h) {
             let _ = self.screens[n].with(&self.st, self.motion, Slot::Desk, |cx, s| s.page.hold_chip(cx, None));
         }
@@ -1154,7 +1281,7 @@ impl App {
         });
         let to = (cy.round() as usize * cols + cx.round() as usize).min(tiles.len() - 1);
         if to != from {
-            self.try_out(|c| c.bar.move_quick_tile(from, to));
+            self.try_out_grouped(Some(UndoGroup::QuickTile), |c| c.bar.move_quick_tile(from, to));
         }
     }
     /// One captured HWND across the entire desktop, even on monitors without a bar.
@@ -1491,6 +1618,11 @@ impl App {
     /// The text of a field is different now.
     pub fn edited(&mut self, f: Field) {
         match f {
+            Field::FindSetting => {
+                self.st.find.selected = 0;
+                self.st.find.reveal.set(true);
+                self.dirty |= topic::EDIT;
+            }
             Field::Search => {
                 (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
                 self.later(Tick::Files, 120);
@@ -1546,7 +1678,40 @@ impl App {
         }
         let menu = self.shown.menu.is_some();
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
+        let desk = !menu && self.shown.desk.is_some() && self.shown.panel.is_none();
+        let finding = desk && !self.st.draft(Field::FindSetting).is_empty();
         match k {
+            VK_F if ctrl && desk => {
+                self.show_focus(None);
+                self.st.language_choices = false;
+                self.set_field(Some(Field::FindSetting));
+                if let Some(t) = self.st.drafts.get_mut(&Field::FindSetting) { t.select_all(); }
+                self.dirty |= topic::EDIT;
+                return;
+            }
+            VK_Z if ctrl && !win::held(VK_MENU) && desk && self.st.field.is_none() => {
+                self.step_settings(shift);
+                return;
+            }
+            VK_Y if ctrl && !win::held(VK_MENU) && !shift && desk && self.st.field.is_none() => {
+                self.step_settings(true);
+                return;
+            }
+            VK_ESCAPE if finding => {
+                self.st.drafts.insert(Field::FindSetting, TextBox::default());
+                self.show_focus(None);
+                return self.edited(Field::FindSetting);
+            }
+            VK_UP | VK_DOWN if finding && self.focus.is_none() => {
+                let n = crate::views::settings::matches(&self.st, self.st.draft(Field::FindSetting)).len();
+                if n > 0 {
+                    self.st.find.selected = (self.st.find.selected + if k == VK_UP { n - 1 } else { 1 }) % n;
+                    self.st.find.reveal.set(true);
+                    self.dirty |= topic::EDIT;
+                }
+                return;
+            }
+            VK_RETURN if finding && self.focus.is_none() => return self.submit(Field::FindSetting),
             VK_ESCAPE if matches!(self.grab, Grab::Pin(..)) => {
                 win::capture(None);
                 return self.let_go();
@@ -1751,7 +1916,7 @@ impl App {
         self.act(act, At { monitor: self.screens[n].m.id, slot, from: r, x, y });
     }
     fn adjust_hold(&mut self, steps: i32) {
-        self.try_out(|c| c.games.hold = step(c.games.hold + steps as f32 / 10.0, 10.0));
+        self.try_out_grouped(Some(UndoGroup::Slide(Slide::GameHold)), |c| c.games.hold = step(c.games.hold + steps as f32 / 10.0, 10.0));
     }
     /// Arrow keys on a slider change it.
     fn nudge(&mut self, by: f32) -> bool {
@@ -2011,32 +2176,74 @@ impl App {
     // Dragging from other programs.
 
     pub fn dragged(&mut self, h: isize, at: Option<(i32, i32)>) {
-        self.stop_peek();
+        if at.is_none() {
+            self.later(Tick::Unhover, 350);
+        }
         let Some(n) = self.index(h) else { return };
-        match at {
-            Some((x, y)) => {
-                self.at_the_edge(n);
-                let (x, y) = self.screens[n].point(x, y);
-                let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
-                    (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
-                    if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
-                        self.open_soft(What::Home, m, r);
-                    }
-                }
-                self.cancel(Tick::Unhover);
+        let screen = &self.screens[n];
+        let Some((x, y)) = at.filter(|_| screen.drops.active() && !self.covered.contains(&screen.m.id)) else {
+            if self.file_hover.icon.as_ref().is_some_and(|a| a.0 == h) {
+                self.file_hover.icon = None;
+                self.cancel(Tick::FileHover);
             }
-            None => self.after(Tick::Unhover, 350),
+            if self.pointer.is_some_and(|p| p.0 == h) {
+                self.point(n, None);
+            }
+            return;
+        };
+        if !matches!(self.grab, Grab::None) || self.taking.is_some() {
+            return;
+        }
+        let local = screen.point(x - screen.m.x, y - screen.m.y);
+        let regular = screen.drops.regular_files();
+        screen.drops.describe();
+        self.stop_peek();
+        self.hide_tip();
+        self.last = (x, y);
+        self.at_the_edge(n);
+        let hit = self.screens[n].hit(&self.st, local.0, local.1);
+        if matches!(hit, Some((Slot::Bar(Island::Pill), _))) && self.shown.panel.is_none() && self.st.cfg.home.stash {
+            if let Some(r) = self.screens[n].island(Island::Pill) {
+                (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
+                self.open_soft(What::Home, self.screens[n].m.id, r);
+            }
+        }
+        self.cancel(Tick::Unhover);
+        let icon = if regular { self.file_icon(n, hit).map(|id| (h, id)) } else { None };
+        let folder = regular && matches!(hit, Some((Slot::Bar(Island::Folder), _))) && self.is_island(n, Slot::Bar(Island::Folder));
+        self.point(n, (icon.is_some() || folder).then_some(local));
+        if self.file_hover.icon != icon {
+            self.cancel(Tick::FileHover);
+            self.file_hover.icon = icon;
+            if self.file_hover.icon.is_some() {
+                self.after(Tick::FileHover, 600);
+            }
         }
     }
-    pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
-        use smooth_core::stash::StashKind;
-        if !files.is_empty() {
-            self.keep(StashKind::Files(files));
-        } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
-            self.keep(StashKind::Text(t));
+
+    fn file_icon(&self, n: usize, hit: Option<(Slot, Option<Place>)>) -> Option<String> {
+        let (slot @ Slot::Bar(Island::Apps), Some(place)) = hit? else { return None };
+        if !self.is_island(n, slot) { return None }
+        self.screens[n].spot(slot, place)?.0.drag.clone()
+    }
+
+    pub fn raise_under_file(&mut self) {
+        let Some((h, id)) = &self.file_hover.icon else { return };
+        let Some(n) = self.index(*h) else { return };
+        let s = &self.screens[n];
+        if !s.drops.regular_files() || self.covered.contains(&s.m.id) || !matches!(self.grab, Grab::None) {
+            return;
         }
-        self.after(Tick::Unhover, 1200);
+        // The layout can change under a stationary pointer during the 600 ms wait.
+        let (x, y) = self.pointer();
+        let (x, y) = s.point(x - s.m.x, y - s.m.y);
+        if self.file_icon(n, s.hit(&self.st, x, y)).as_ref() != Some(id) {
+            return;
+        }
+        let windows: Vec<_> = self.st.windows_on(id, s.m.id).iter().map(|w| w.hwnd).collect();
+        if let Some(w) = self.file_hover.window(&windows, self.st.active) {
+            wins::activate(w);
+        }
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {

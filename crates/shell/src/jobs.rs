@@ -43,11 +43,13 @@ pub enum Msg {
     Discord(crate::discord::Event),
     Windows(os::wins::Change),
     Placed(Option<u64>, isize, Option<bool>),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>, Option<Option<os::gpu::Gpu>>),
     Copied(Copied),
     Recognized(ocr::Answer),
+    CopiedText(ocr::TextReply),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
+    DropFailed,
     /// It has been let go; `true` when somebody took it.
     Taken(bool),
     Icon(String, Option<Pixels>),
@@ -68,7 +70,7 @@ pub enum Msg {
     Towns(Vec<Town>),
     /// Places with a time zone.
     Places(Vec<Town>),
-    Events(Vec<Event>),
+    Events(u64, Vec<Event>),
     Github(Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
     Release(crate::update::Answer),
@@ -266,18 +268,27 @@ pub fn devices(link: &Link) -> Sender<()> {
     tx
 }
 
+/// What the stats worker should measure on this tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatsAsk {
+    pub top: Option<os::stats::Top>,
+    pub gpu: bool,
+}
+
 /// Measures the computer when asked, and which programs take the most of it.
-pub fn stats(link: &Link) -> Sender<Option<os::stats::Top>> {
-    let (tx, rx) = channel::<Option<os::stats::Top>>();
+pub fn stats(link: &Link) -> Sender<StatsAsk> {
+    let (tx, rx) = channel::<StatsAsk>();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
-        while let Ok(mut top) = rx.recv() {
-            while let Ok(t) = rx.try_recv() {
-                top = t;
+        let mut g = os::gpu::Sampler::default();
+        while let Ok(mut ask) = rx.recv() {
+            while let Ok(next) = rx.try_recv() {
+                ask = next;
             }
             let now = s.sample();
-            link.send(Msg::Stats(now, top.map(|by| s.top(6, by))));
+            let gpu = ask.gpu.then(|| g.read());
+            link.send(Msg::Stats(now, ask.top.map(|by| s.top(6, by)), gpu));
         }
     });
     tx
@@ -406,7 +417,7 @@ fn find(link: &Link, name: &str, count: usize, msg: fn(Vec<Town>) -> Msg) {
     thread("towns", move || link.send(msg(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
 }
 /// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
-pub fn calendars(link: &Link, urls: Vec<String>) {
+pub fn calendars(link: &Link, urls: Vec<String>, generation: u64) {
     let link = link.clone();
     thread("calendars", move || {
         let today = Date::of(os::util::local_now());
@@ -425,7 +436,7 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
             all.extend(ics::events(&text, today.add(-60), today.add(370), &to_local));
         }
         all.sort_by_key(|e| e.start);
-        link.send(Msg::Events(all));
+        link.send(Msg::Events(generation, all));
     });
 }
 fn hash(s: &str) -> u64 {

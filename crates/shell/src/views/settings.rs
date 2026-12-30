@@ -17,6 +17,7 @@ pub const H: f32 = 706.0;
 pub const HEAD: f32 = 68.0;
 const ROW_PAD: f32 = 16.0;
 const ROW_RADIUS: f32 = 13.0;
+const ROW_CLEAR: f32 = 4.0;
 
 pub const EXPANDED: f32 = 252.0;
 pub fn nav_width(w: f32) -> f32 {
@@ -228,6 +229,134 @@ fn tiny(ctx: Ctx) -> bool {
     ctx.h < 495.0 || ctx.w < 656.0
 }
 
+#[derive(Clone, Debug)]
+struct HeaderLayout {
+    close: Rect,
+    minimize: Rect,
+    save: Rect,
+    support: Option<(Rect, bool)>,
+    search: Rect,
+    search_icon: bool,
+    redo: Rect,
+    undo: Rect,
+    mark: Option<Rect>,
+    title: Option<(Rect, f32)>,
+}
+
+fn header_layout(head: Rect, save_w: f32, support_w: Option<f32>, title_21_w: f32, title_min_w: f32) -> HeaderLayout {
+    const BTN: f32 = 32.0;
+    const FIELD_H: f32 = 37.0;
+    const ARROW_GAP: f32 = 2.0;
+    const MARK_W: f32 = 32.0;
+    const MARK_GAP: f32 = 12.0;
+    const SEARCH_MIN: f32 = 158.0;
+    const SEARCH_ICON_MIN: f32 = 184.0;
+    const SEARCH_MAX: f32 = 320.0;
+
+    let tight = head.w < 600.0;
+    let gap_min_save = if tight { 8.0 } else { 14.0 };
+    let gap_save_sup = if tight { 6.0 } else { 8.0 };
+    let gap_search = if tight { 6.0 } else { 10.0 };
+    let gap_arrows = if tight { 6.0 } else { 8.0 };
+    let gap_title = 8.0;
+    let arrows_total = gap_arrows + BTN + ARROW_GAP + BTN;
+    let title_full = (MARK_W + MARK_GAP + title_21_w.ceil() + 4.0).max(174.0);
+
+    let mut r = head;
+    let c = r.cut_right(BTN);
+    let close = c.center(c.w, BTN);
+    let m = r.cut_right(BTN);
+    let minimize = m.center(m.w, BTN);
+    r.cut_right(gap_min_save);
+    let s = r.cut_right(save_w);
+    let save = s.center(s.w, FIELD_H);
+
+    // Collapse Support to a 32 px heart before squeezing the title below its minimum.
+    let support = support_w.map(|full_w| {
+        let need_full = gap_save_sup + full_w + gap_search + SEARCH_MIN + arrows_total + gap_title + title_min_w;
+        let full = r.w >= need_full;
+        r.cut_right(gap_save_sup);
+        let q = r.cut_right(if full { full_w } else { BTN });
+        (q.center(q.w, BTN), full)
+    });
+
+    r.cut_right(gap_search);
+    let avail = (r.w - arrows_total).max(0.0);
+    let show_title = avail >= SEARCH_MIN + gap_title + title_min_w;
+    let search_w = if show_title {
+        if avail >= SEARCH_MIN + gap_title + title_full {
+            (avail - gap_title - title_full).clamp(SEARCH_MIN, SEARCH_MAX)
+        } else {
+            SEARCH_MIN
+        }
+    } else if avail > SEARCH_MIN {
+        (avail - 20.0).clamp(SEARCH_MIN, 220.0)
+    } else {
+        avail
+    };
+    let f = r.cut_right(search_w);
+    let search = f.center(f.w, FIELD_H);
+    let search_icon = search.w >= SEARCH_ICON_MIN;
+    r.cut_right(gap_arrows);
+    let rd = r.cut_right(BTN);
+    let redo = rd.center(rd.w, BTN);
+    r.cut_right(ARROW_GAP);
+    let un = r.cut_right(BTN);
+    let undo = un.center(un.w, BTN);
+
+    let (mark, title) = if show_title {
+        r.cut_right(gap_title);
+        let mark = if r.w >= title_full {
+            let mk = r.cut_left(MARK_W).center(30.0, 30.0);
+            r.cut_left(MARK_GAP);
+            Some(mk)
+        } else {
+            None
+        };
+        let title_size = (21.0 * (r.w - 2.0) / title_21_w.max(1.0)).clamp(12.0, 21.0);
+        (mark, Some((r, title_size)))
+    } else {
+        (None, None)
+    };
+
+    HeaderLayout { close, minimize, save, support, search, search_icon, redo, undo, mark, title }
+}
+
+fn header_arrow(ui: &mut Ui, r: Rect, glyph: char, label: &'static str, shortcut: &str, enabled: bool, act: Act) {
+    if enabled {
+        let tip = format!("{label} ({shortcut})");
+        ui.icon_button(r, glyph, label, act).tip = Some(tip);
+    } else {
+        let pale = ui.c.dim.alpha(ui.c.dim.a * 0.45);
+        ui.p.icon(glyph, r, 15.0, pale);
+    }
+}
+
+fn support_button(ui: &mut Ui, r: Rect, full: bool) {
+    let support = smooth_core::release::SUPPORT;
+    if support.is_empty() {
+        return;
+    }
+    let c = ui.c;
+    let act = Act::Url(support.into());
+    let radius = r.h / 2.0;
+    if full {
+        let label = tr("Support");
+        ui.p.fill(r, radius, c.well);
+        ui.p.stroke(r, radius, 1.0, c.line);
+        let text_w = ui.p.measure(label, 13.0, 600);
+        let content_w = (14.0 + 6.0 + text_w).min((r.w - 16.0).max(0.0));
+        let mut row = r.center(content_w, r.h);
+        ui.p.icon(g::HEART, row.cut_left(14.0), 12.5, c.accent);
+        row.cut_left(6.0);
+        ui.text(label, row, 13.0, 600, c.dim);
+        ui.spot(r, label, radius, act).tip = Some(tr("Support the project").into());
+    } else {
+        ui.p.icon(g::HEART, r, 14.0, c.accent);
+        ui.icon_spot(r, tr("Support the project"), radius, act);
+    }
+}
+
 pub fn draw(ui: &mut Ui, p: Page) {
     ui.sculpted = true;
     let c = ui.c;
@@ -237,22 +366,40 @@ pub fn draw(ui: &mut Ui, p: Page) {
     let tone = hue(ui);
     let radius = super::radius_on(ui.st, ui.ctx.monitor, &What::Settings(p), a.h, 1.0);
     ui.p.exactly(|p| p.fill_gradient(a, radius, &[(0.0, tone.alpha(0.13)), (1.0, tone.alpha(0.038))], false));
-    let mut head = a.cut_top(HEAD).inset(pad, 0.0);
-    ui.icon_button(head.cut_right(32.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
-    let minimize = head.cut_right(32.0).center(32.0, 32.0);
-    ui.p.fill(minimize.center(11.0, 1.5), 0.75, c.dim);
-    ui.icon_spot(minimize, tr("Minimize"), 16.0, Act::MinimizeSettings);
-    head.cut_right(16.0);
-    let w = [tr("Save"), tr("Saved")].map(|t| ui.p.measure(t, 13.0, 600)).into_iter().fold(0.0, f32::max) + 60.0;
-    let r = head.cut_right(w).center(w, 37.0);
+    let head = a.cut_top(HEAD).inset(pad, 0.0);
+    let save_w = ui.p.measure(tr("Save"), 13.0, 600).max(ui.p.measure(tr("Saved"), 13.0, 600) + 22.0) + 28.0;
+    let support_w = (!smooth_core::release::SUPPORT.is_empty()).then(|| (ui.p.measure(tr("Support"), 13.0, 600) + 42.0).ceil());
+    let title_21_w = ui.p.measure(smooth_core::NAME, 21.0, 600).max(1.0);
+    let title_min_w = ui.p.measure(smooth_core::NAME, 12.0, 600).ceil() + 2.0;
+    let lay = header_layout(head, save_w, support_w, title_21_w, title_min_w);
+
+    ui.icon_button(lay.close, g::CLOSE, tr("Close"), Act::Close);
+    ui.p.fill(lay.minimize.center(11.0, 1.5), 0.75, c.dim);
+    ui.icon_spot(lay.minimize, tr("Minimize"), 16.0, Act::MinimizeSettings);
     match (ui.st.unsaved(), ui.st.saved) {
-        (true, _) => ui.button(r, None, tr("Save"), Kind::Primary, Act::Save),
-        (_, true) => ui.button(r, Some(g::CHECK), tr("Saved"), Kind::Quiet, Act::Save),
-        _ => ui.button(r, None, tr("Save"), Kind::Normal, Act::Save),
+        (true, _) => ui.button(lay.save, None, tr("Save"), Kind::Primary, Act::Save),
+        (_, true) => ui.button(lay.save, Some(g::CHECK), tr("Saved"), Kind::Quiet, Act::Save),
+        _ => ui.button(lay.save, None, tr("Save"), Kind::Normal, Act::Save),
     };
-    mark(ui, head.cut_left(32.0).center(30.0, 30.0));
-    head.cut_left(13.0);
-    ui.text(smooth_core::NAME, head, fitting(ui.p, smooth_core::NAME, 21.0, 600, head.w), 600, c.text);
+    if let Some((r, full)) = lay.support {
+        support_button(ui, r, full);
+    }
+    ui.field(lay.search, Field::FindSetting, tr("Find a setting"), lay.search_icon.then_some(g::SEARCH), 13.0);
+    header_arrow(ui, lay.undo, g::UNDO, tr("Undo change"), "Ctrl+Z", ui.st.undo.can_undo(), Act::Undo);
+    header_arrow(ui, lay.redo, g::REDO, tr("Redo change"), "Ctrl+Y", ui.st.undo.can_redo(), Act::Redo);
+    if let Some(m) = lay.mark {
+        mark(ui, m);
+    }
+    if let Some((tr_rect, title_size)) = lay.title {
+        ui.text(smooth_core::NAME, tr_rect, title_size, 600, c.text);
+    }
+    let query = ui.st.draft(Field::FindSetting);
+    if !query.is_empty() {
+        let count = matches(ui.st, query).len();
+        a = a.inset(12.0, 8.0);
+        ui.out.body = Some((a, (count.max(1) as f32 * HIT_HEIGHT).max(a.h)));
+        return;
+    }
     let (_, title, sub) = page(p);
     let choices = tabs(p);
     let general = p == Page::General;
@@ -275,7 +422,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
         ui.text(sub, info.cut_top(22.0), fitting(ui.p, sub, 13.0, 400, info.w), 400, c.text);
     }
     if general && !tiny(ui.ctx) {
-        let mut l = List { ui, a: info.cut_bottom(if short { 112.0 } else { 147.0 }), dry: false, tail: None };
+        let mut l = List::new(ui, p, info.cut_bottom(if short { 112.0 } else { 147.0 }), false);
         l.shortcuts();
     } else if !choices.is_empty() {
         let items: Vec<_> = choices.iter().map(|&(x, label)| (tr(label).into(), x == p, Act::Open(What::Settings(x)))).collect();
@@ -287,17 +434,38 @@ pub fn draw(ui: &mut Ui, p: Page) {
     a.cut_bottom(13.0);
     // Measure the page by laying it out without painting.
     let h = {
-        let mut l = List { ui, a: rect(0.0, 0.0, a.w, 1e5), dry: true, tail: None };
+        let mut l = List::new(ui, p, rect(0.0, 0.0, a.w, 1e5), true);
         rows(&mut l, p);
+        l.ui.out.found = l.found;
         1e5 - l.a.h
     };
     ui.out.body = Some((a, h + 12.0));
 }
 
+const HIT_HEIGHT: f32 = 58.0;
+
 pub fn body(ui: &mut Ui, p: Page) {
     ui.sculpted = true;
     let a = ui.p.area();
-    let mut list = List { ui, a, dry: false, tail: None };
+    let query = ui.st.draft(Field::FindSetting);
+    if !query.is_empty() {
+        let hits = matches(ui.st, query);
+        if hits.is_empty() {
+            ui.center(tr("Nothing found"), a, 15.0, 500, ui.c.dim);
+        }
+        for (i, hit) in hits.iter().enumerate() {
+            let r = rect(a.x, a.y + i as f32 * HIT_HEIGHT, a.w, HIT_HEIGHT).inset(2.0, 1.0);
+            let mut text = r.inset(ROW_PAD, 6.0);
+            ui.text(&hit.title, text.cut_top(25.0), 15.0, 600, ui.c.text);
+            ui.text(&hit.path, text, 12.5, 400, ui.c.dim);
+            if i == ui.st.find.selected { ui.out.ring = Some((r, ROW_RADIUS)); }
+            let spot = ui.spot(r, &hit.title, ROW_RADIUS, hit.act());
+            spot.detail = hit.path.clone();
+            spot.glow = None;
+        }
+        return;
+    }
+    let mut list = List::new(ui, p, a, false);
     rows(&mut list, p);
     list.finish_card(None);
 }
@@ -371,8 +539,83 @@ fn preview(ui: &Ui, area: Rect, target: Page) {
     }
 }
 
+#[derive(Default)]
+pub struct Find {
+    index: std::cell::RefCell<Option<Index>>,
+    pub selected: usize,
+    pub reveal: std::cell::Cell<bool>,
+    pub target: std::cell::Cell<Option<(Page, usize)>>,
+}
+
+struct Index {
+    cfg: Config,
+    russian: bool,
+    // These can add or remove rows without a Config change.
+    dynamic: [usize; 8],
+    rows: Vec<Rc<Setting>>,
+    last: String,
+    results: Rc<Vec<Rc<Setting>>>,
+}
+
+pub struct Setting {
+    pub page: Page,
+    pub row: usize,
+    pub title: String,
+    pub path: String,
+    entry: smooth_core::find::Entry,
+}
+
+impl Setting {
+    pub fn act(&self) -> Act { Act::FindSetting(self.page, self.row) }
+}
+
+pub fn matches(st: &State, text: &str) -> Rc<Vec<Rc<Setting>>> {
+    let mut cache = st.find.index.borrow_mut();
+    let russian = smooth_core::i18n::russian();
+    let dynamic = [
+        st.accounts.len(), st.found.t3.is_some() as usize, st.monitors.len(), st.towns.len(),
+        st.places.as_ref().map_or(0, Vec::len), st.before_file.is_some() as usize,
+        st.notes_denied as usize, st.has_wt as usize,
+    ];
+    if cache.as_ref().is_none_or(|i| i.russian != russian || i.dynamic != dynamic || i.cfg != st.cfg) {
+        let mut entries = Vec::new();
+        for p in Page::ALL {
+            let mut list = List::collect(st, p);
+            rows(&mut list, p);
+            entries.extend(list.entries.into_iter().map(Rc::new));
+        }
+        *cache = Some(Index { cfg: st.cfg.clone(), russian, dynamic, rows: entries, last: String::new(), results: Default::default() });
+    }
+    let index = cache.as_mut().unwrap();
+    if index.last == text { return index.results.clone(); }
+    let query = smooth_core::find::Query::new(text);
+    let mut hits: Vec<_> = index.rows.iter()
+        .filter_map(|s| Some((query.score(&s.entry)?, s.clone()))).collect();
+    hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    text.clone_into(&mut index.last);
+    index.results = Rc::new(hits.into_iter().map(|(_, s)| s).collect());
+    index.results.clone()
+}
+
+// The index pass has no paint target. Like measurement it skips all drawing,
+// and it also skips measuring strings and querying the screen layout.
+struct Canvas<'u, 'a, 'p>(Option<&'u mut Ui<'a, 'p>>);
+impl<'a, 'p> std::ops::Deref for Canvas<'_, 'a, 'p> {
+    type Target = Ui<'a, 'p>;
+    fn deref(&self) -> &Self::Target { self.0.as_deref().expect("drawing during index pass") }
+}
+impl std::ops::DerefMut for Canvas<'_, '_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { self.0.as_deref_mut().expect("drawing during index pass") }
+}
+
 struct List<'u, 'a, 'p> {
-    ui: &'u mut Ui<'a, 'p>,
+    ui: Canvas<'u, 'a, 'p>,
+    st: &'a State,
+    page: Page,
+    heading: String,
+    entries: Vec<Setting>,
+    row_number: usize,
+    found: Option<Rect>,
     a: Rect,
     dry: bool,
     tail: Option<Rect>,
@@ -380,15 +623,45 @@ struct List<'u, 'a, 'p> {
 
 type Pick<'x> = (&'x str, bool, Change);
 
-impl List<'_, '_, '_> {
+impl<'u, 'a, 'p> List<'u, 'a, 'p> {
+    fn collect(st: &'a State, page: Page) -> Self {
+        Self { ui: Canvas(None), st, page, heading: String::new(), entries: vec![], row_number: 0,
+            found: None, a: rect(0.0, 0.0, 800.0, 1e5), dry: true, tail: None }
+    }
+
+    fn new(ui: &'u mut Ui<'a, 'p>, page: Page, a: Rect, dry: bool) -> Self {
+        let st = ui.st;
+        Self { ui: Canvas(Some(ui)), a, dry, ..Self::collect(st, page) }
+    }
+
+    fn collecting(&self) -> bool { self.ui.0.is_none() }
+
+    fn record(&mut self, r: Rect, title: &str, sub: &str, options: &[&str]) {
+        if self.collecting() {
+            let group = page(self.page).1;
+            let tab = tabs(self.page).iter().find(|x| x.0 == self.page).map_or("", |x| tr(x.1));
+            let part = if tab.is_empty() { self.heading.as_str() } else { tab };
+            let path = if part.is_empty() || part == group { group.to_owned() } else { format!("{group} › {part}") };
+            let options = if title == tr("Message counts and download progress on icons") {
+                &["уведомления", "сообщения", "badge", "notifications"][..]
+            } else { options };
+            let entry = smooth_core::find::Entry::new(title, sub, options, &[group, tab, &self.heading]);
+            self.entries.push(Setting { page: self.page, row: self.row_number, title: title.into(), path, entry });
+        } else if self.dry && self.st.find.target.get() == Some((self.page, self.row_number)) {
+            self.found = Some(r);
+        }
+        self.row_number += 1;
+    }
+
     /// Larger custom rows share an understated background with the current wallpaper.
     fn group(&self, r: Rect) {
         let c = self.ui.c;
-        let tint = hue(self.ui);
+        let tint = hue(&self.ui);
         self.ui.p.fill_gradient(r, ROW_RADIUS, &[(0.0, tint.alpha(if c.dark { 0.095 } else { 0.12 })), (1.0, c.card)], false);
         self.ui.p.stroke(r, ROW_RADIUS, 1.0, c.line);
     }
     fn section(&mut self, s: &str) {
+        if self.collecting() { s.clone_into(&mut self.heading); }
         let r = self.a.cut_top(40.0).inset(ROW_PAD, 0.0);
         if !self.dry {
             let c = self.ui.c;
@@ -409,7 +682,7 @@ impl List<'_, '_, '_> {
         for (r, (target, title)) in line.columns(3, 0.0).into_iter().zip(links) {
             let mut q = r.inset(5.0, 7.0);
             let label = q.cut_bottom(24.0);
-            preview(self.ui, q, target);
+            preview(&self.ui, q, target);
             self.ui.center(title, label, fitting(self.ui.p, title, 17.0, 600, label.w), 600, c.text);
             self.ui.spot(r.inset(3.0, 3.0), title, ROW_RADIUS, Act::Open(What::Settings(target)));
         }
@@ -433,6 +706,7 @@ impl List<'_, '_, '_> {
         self.card(title, sub, ctl).map(|r| r.inset(ROW_PAD, 0.0))
     }
     fn card(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
+        if self.collecting() { self.record(Rect::default(), title, sub, &[]); return None; }
         let w = (self.a.w - 2.0 * ROW_PAD - ctl - 14.0).max(1.0);
         let title_h = if self.ui.p.measure(title, 16.0, 600) > w {
             self.ui.p.height(title, 16.0, 600, w).ceil().max(23.0)
@@ -442,6 +716,7 @@ impl List<'_, '_, '_> {
         } else { 21.0 };
         let h = title_h + sub_h;
         let r = self.a.cut_top((h + 18.0).max(55.0));
+        self.record(r, title, sub, &[]);
         if self.dry { return None; }
         let c = self.ui.c;
         self.surface(r);
@@ -469,6 +744,7 @@ impl List<'_, '_, '_> {
         }
         let sub_h = if sub.is_empty() { 0.0 } else { self.ui.p.height(sub, 12.5, 400, inner).ceil() + 4.0 };
         let r = self.a.cut_top(99.0 + sub_h);
+        self.record(r, title, sub, &[]);
         if self.dry { return None; }
         let c = self.ui.c;
         self.surface(r);
@@ -482,8 +758,9 @@ impl List<'_, '_, '_> {
     }
     fn switch(&mut self, title: &str, sub: &str, on: bool, default: bool, act: Act) {
         if let Some(r) = self.card(title, sub, 62.0) {
-            self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act);
-            mark_switch(self.ui, default);
+            // The light under the pointer keeps clear of the lines between rows.
+            self.ui.toggle(r.inset(0.0, ROW_CLEAR), ROW_PAD, ROW_RADIUS, on, title, act);
+            mark_switch(&mut self.ui, default);
         }
     }
     fn stuck_toggle(&mut self, title: &str, sub: &str, on: bool) {
@@ -499,7 +776,7 @@ impl List<'_, '_, '_> {
         draw_part(self.ui.p, &c, &part);
     }
     fn language(&mut self, title: &str, sub: &str, items: &[Pick]) {
-        if self.ui.st.language_choices {
+        if self.collecting() || self.st.language_choices {
             self.pick(title, sub, items);
         } else {
             let w = (self.a.w - 2.0 * ROW_PAD) * 0.54;
@@ -516,6 +793,7 @@ impl List<'_, '_, '_> {
         }
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
+        if self.collecting() { self.record(Rect::default(), title, sub, &items.iter().map(|i| i.0).collect::<Vec<_>>()); return; }
         let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
         let Some(r) = self.choice_area(title, sub, w * items.len() as f32) else { return };
         let v: Vec<_> = items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect();
@@ -526,6 +804,7 @@ impl List<'_, '_, '_> {
     }
     /// The same where there is nothing to choose just now: pale, and it does not answer.
     fn stuck(&mut self, title: &str, sub: &str, names: &[&str], on: usize) {
+        if self.collecting() { self.record(Rect::default(), title, sub, names); return; }
         let w = names.iter().map(|n| self.ui.p.measure(n, 12.5, 600)).fold(0.0, f32::max) + 26.0;
         let Some(r) = self.choice_area(title, sub, w * names.len() as f32) else { return };
         let c = self.ui.c;
@@ -550,6 +829,7 @@ impl List<'_, '_, '_> {
         self.ui.right(says, rect(q.right() - 58.0, q.y, 58.0, q.h), 12.5, 400, color);
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
+        if self.collecting() { self.record(Rect::default(), title, sub, &[label]); return; }
         let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
         if let Some(q) = self.row(title, sub, w) {
             self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act).detail =
@@ -566,6 +846,7 @@ impl List<'_, '_, '_> {
         }
     }
     fn note(&mut self, s: &str) {
+        if self.collecting() { return; }
         let w = self.a.w - 2.0 * ROW_PAD;
         let h = self.ui.p.shared().measure(s, 12.5, 400, Some(w)).1;
         let r = self.a.cut_top(h + 12.0);
@@ -672,6 +953,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Apps => tr("Apps"),
         Island::Memory => tr("Memory"),
         Island::Cpu => tr("Processor"),
+        Island::Gpu => tr("Graphics card"),
         Island::Disk => tr("Disks"),
         Island::Network => tr("Network"),
         Island::Ai => tr("AI limits"),
@@ -680,7 +962,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Wallpaper => tr("Wallpaper"),
         Island::Language => tr("Keyboard language"),
         Island::Sound => tr("Sound"),
-        Island::Discord => tr("Discord"),
+        Island::Discord => tr("Discord call"),
         Island::Desktop => tr("Show desktop"),
         Island::Notes => tr("Notes"),
         Island::Folder => tr("Folder"),
@@ -723,10 +1005,11 @@ fn quick_tile_meta(tile: QuickTile) -> (char, &'static str, &'static str) {
 }
 /// Interactive 4-column mini-grid of enabled quick settings buttons, draggable like bar islands.
 fn quick_order(l: &mut List) {
-    let list = l.ui.st.cfg.bar.quick_tiles.clone();
+    let list = l.st.cfg.bar.quick_tiles.clone();
     let rows = list.len().div_ceil(TILE_COLS).max(1) as f32;
     let h = rows * (TILE_HIGH + TILE_GAP) - TILE_GAP + 16.0 + 6.0;
     let r = l.a.cut_top(h).inset(0.0, 3.0);
+    l.record(r, tr("Order in quick settings"), "", &[]);
     if l.dry {
         return;
     }
@@ -754,6 +1037,12 @@ fn quick_switches(l: &mut List, tiles: &[QuickTile]) {
     const HIGH: f32 = 92.0;
     let lines = tiles.len().div_ceil(columns) as f32;
     let r = l.a.cut_top(lines * (HIGH + CHIP_GAP) - CHIP_GAP + 16.0 + 6.0).inset(0.0, 3.0);
+    for (i, &tile) in tiles.iter().enumerate() {
+        let (_, name, sub) = quick_tile_meta(tile);
+        let width = (r.w - 16.0 + CHIP_GAP) / columns as f32;
+        let q = rect(r.x + 8.0 + (i % columns) as f32 * width, r.y + 8.0 + (i / columns) as f32 * (HIGH + CHIP_GAP), width - CHIP_GAP, HIGH);
+        l.record(q, name, sub, &[]);
+    }
     if l.dry {
         return;
     }
@@ -773,7 +1062,7 @@ fn quick_switches(l: &mut List, tiles: &[QuickTile]) {
         ui.p.icon(glyph, rect(q.x, q.y + 9.0, q.w, 20.0), 18.0, if on { tint } else { c.faint });
         ui.center(name, rect(q.x + 3.0, q.y + 33.0, q.w - 6.0, 18.0), fitting(ui.p, name, 12.0, 600, q.w - 6.0), 600, ink);
         ui.knob(rect(q.cx() - 21.0, q.bottom() - 32.0, 42.0, 23.0), on, name);
-        let s = ui.spot(q, name, 12.0, Act::Set(Rc::new(move |c| c.bar.toggle_quick_tile(tile))));
+        let s = ui.spot(q, name, 13.0, Act::Set(Rc::new(move |c| c.bar.toggle_quick_tile(tile))));
         s.role = Role::Toggle(on);
         s.detail = sub.into();
         mark_switch(ui, defaults().bar.has_quick_tile(tile));
@@ -787,6 +1076,7 @@ fn island_glyph(i: Island) -> char {
         Island::Apps => g::APPS,
         Island::Memory => g::MEMORY,
         Island::Cpu => g::CPU,
+        Island::Gpu => g::GPU,
         Island::Disk => g::DISK,
         Island::Network => g::NETWORK,
         Island::Ai => g::BOLT,
@@ -809,15 +1099,17 @@ fn chip_name(i: Island) -> &'static str {
         Island::Tray => tr("Tray"),
         Island::Language => tr("Language"),
         Island::Desktop => tr("Desktop"),
+        Island::Discord => tr("Discord"),
         i => island_name(i),
     }
 }
 /// The bar in small: its islands side by side, to be dragged where they should be.
 fn order(l: &mut List) {
-    let list = l.ui.st.cfg.bar.shown();
+    let list = l.st.cfg.bar.shown();
     let cell = (l.a.w - 16.0 + CHIP_GAP) / list.len().max(1) as f32;
     let icons_only = cell - CHIP_GAP < 44.0;
     let r = l.a.cut_top(if icons_only { 62.0 } else { 84.0 }).inset(0.0, 3.0);
+    l.record(r, tr("Order on the bar"), "", &[]);
     if l.dry {
         return;
     }
@@ -829,6 +1121,7 @@ fn order(l: &mut List) {
         let name = match i {
             _ if icons_only => "",
             Island::Cpu => tr("CPU"),
+            Island::Gpu => tr("GPU"),
             Island::Apps => tr("Start"),
             Island::Desktop => tr("Desk"),
             Island::ScreenTime => tr("Time"),
@@ -854,6 +1147,11 @@ fn switches(l: &mut List, out: &[Island]) {
     let all: Vec<Island> = Island::ALL.iter().copied().filter(|i| !matches!(i, Island::Tray | Island::Apps)).collect();
     let lines = all.len().div_ceil(columns) as f32;
     let r = l.a.cut_top(lines * (HIGH + CHIP_GAP) - CHIP_GAP + 16.0 + 6.0).inset(0.0, 3.0);
+    for (i, &island) in all.iter().enumerate() {
+        let width = (r.w - 16.0 + CHIP_GAP) / columns as f32;
+        let q = rect(r.x + 8.0 + (i % columns) as f32 * width, r.y + 8.0 + (i / columns) as f32 * (HIGH + CHIP_GAP), width - CHIP_GAP, HIGH);
+        l.record(q, island_name(island), "", &[]);
+    }
     if l.dry {
         return;
     }
@@ -883,8 +1181,12 @@ fn switches(l: &mut List, out: &[Island]) {
         }
         ui.center(name, rect(q.x + 3.0, q.y + 33.0 - 1.5 * up, q.w - 6.0, 18.0), fitting(ui.p, name, 12.0, 600, q.w - 6.0), 600, ink);
         ui.knob(rect(q.cx() - 21.0, q.bottom() - 32.0, 42.0, 23.0), on, name);
-        ui.spot(q, name, 12.0, Act::Set(Rc::new(move |c| c.bar.show(i, !on)))).role = Role::Toggle(on);
+        ui.spot(q, name, 13.0, Act::Set(Rc::new(move |c| c.bar.show(i, !on)))).role = Role::Toggle(on);
         mark_switch(ui, defaults().bar.shows(i));
+        if i == Island::Discord {
+            // It is not on the bar most of the time, and people wonder why.
+            ui.out.spots.last_mut().unwrap().tip = Some(tr("Appears only during a call").into());
+        }
     }
 }
 
@@ -954,10 +1256,18 @@ fn designs(l: &mut List) {
     const LINE: f32 = 34.0;
     const IMAGE: f32 = 78.0;
     let r = l.a.cut_top(156.0 + IMAGE * 2.0).inset(0.0, 3.0);
+    for (n, group) in Design::ALL.chunks(4).enumerate() {
+        let y = r.y + 54.0 + n as f32 * (IMAGE + LINE + 10.0);
+        let row = rect(r.x, y, r.w, IMAGE + LINE).inset(ROW_PAD, 0.0);
+        for (i, &d) in group.iter().enumerate() {
+            let (name, sub) = design(d);
+            l.record(cell(row, group.len(), i), name, sub, &[]);
+        }
+    }
     if l.dry {
         return;
     }
-    let (c, now) = (l.ui.c, l.ui.st.cfg.look.design);
+    let (c, now) = (l.ui.c, l.st.cfg.look.design);
     l.group(r);
     let q = r.inset(ROW_PAD, 0.0);
     l.ui.text(design(now).0, rect(q.x, q.y + 9.0, q.w, 21.0), 15.0, 600, c.text);
@@ -971,7 +1281,7 @@ fn designs(l: &mut List) {
         for (i, &d) in some.iter().enumerate() {
             let b = cell(labels, items.len(), i);
             let image = rect(b.x + 1.0, y, b.w - 2.0, IMAGE - 5.0);
-            sample(l.ui, image, &l.ui.st.cfg.look, d);
+            sample(&mut l.ui, image, &l.st.cfg.look, d);
             if now == d {
                 l.ui.p.stroke(image.inset(-1.5, -1.5), 11.5, 2.0, c.accent);
             }
@@ -983,7 +1293,7 @@ fn designs(l: &mut List) {
 }
 
 fn my_themes(l: &mut List) {
-    let st = l.ui.st;
+    let st = l.st;
     let cfg = &st.cfg;
     let name = st.draft(Field::ThemeName).trim();
     let message = if name.chars().any(char::is_control) {
@@ -994,6 +1304,7 @@ fn my_themes(l: &mut List) {
         ""
     };
     let r = l.a.cut_top(66.0 + if message.is_empty() { 0.0 } else { 23.0 }).inset(0.0, 3.0);
+    l.record(r, tr("Save current theme"), tr("Theme name"), &[]);
     if !l.dry {
         let c = l.ui.c;
         l.group(r);
@@ -1013,6 +1324,9 @@ fn my_themes(l: &mut List) {
     let selected = all.iter().position(|(_, saved)| **saved == current);
     for (n, group) in all.chunks(3).enumerate() {
         let row = l.a.cut_top(128.0).inset(0.0, 3.0);
+        for (i, (name, _)) in group.iter().enumerate() {
+            l.record(cell(row.inset(ROW_PAD, 0.0), 3, i), name, "", &[]);
+        }
         if l.dry {
             continue;
         }
@@ -1037,7 +1351,7 @@ fn my_themes(l: &mut List) {
             let mut look = cfg.look.clone();
             saved.apply(&mut look);
             if l.ui.p.sees(image) {
-                sample(l.ui, image, &look, saved.design);
+                sample(&mut l.ui, image, &look, saved.design);
             }
             let spot = &mut l.ui.out.spots[from + i];
             spot.r = rect(b.x, image.y, b.w, b.bottom() - image.y);
@@ -1064,11 +1378,11 @@ fn my_themes(l: &mut List) {
 }
 
 fn rows(l: &mut List, p: Page) {
-    let st = l.ui.st;
+    let st = l.st;
     let cfg = &st.cfg;
     match p {
         Page::General => {
-            if tiny(l.ui.ctx) { l.shortcuts(); }
+            if !l.collecting() && tiny(l.ui.ctx) { l.shortcuts(); }
             l.language(tr("Language"), tr("Automatic uses the Windows language."), picks!(cfg.general.language, general.language; tr("Automatic") => Lang::Auto, "English" => Lang::En, "Русский" => Lang::Ru));
             l.field(tr("What to call you"), tr("Used in your greeting on the home panel."), Field::Name, st.user.split(' ').next().unwrap_or(""));
             l.switch(tr("Start with Windows"), tr("Open the bar when you sign in."), st.autostart, false, Act::Autostart(!st.autostart));
@@ -1092,12 +1406,12 @@ fn rows(l: &mut List, p: Page) {
             l.pick(
                 tr("In full-screen games"),
                 tr("Hold the pointer at the bar's edge to bring it out without disturbing the game."),
-                picks!(cfg.games.fullscreen, games.fullscreen; tr("As now") => FullscreenBar::AsNow, tr("Hold the pointer at the edge") => FullscreenBar::HoldEdge),
+                picks!(cfg.games.fullscreen, games.fullscreen; tr("Stay hidden") => FullscreenBar::AsNow, tr("Hold the pointer at the edge") => FullscreenBar::HoldEdge),
             );
             if let Some((value, label)) = hold_slider(&cfg.games) {
                 l.slide(tr("How long to hold"), "", value, &label, Slide::GameHold);
             }
-            l.note(tr("Changes appear immediately and are saved when you close settings."));
+            l.note(tr("Changes appear immediately. When you close the settings, the bar asks whether to keep them."));
         }
         Page::Bar => {
             l.section(tr("Position and size"));
@@ -1145,7 +1459,7 @@ fn rows(l: &mut List, p: Page) {
             l.note(tr("Drag to reorder. Start and app icons always stay on the bar."));
             order(l);
             l.section(tr("What to show"));
-            let out = crate::layout::left_out(l.ui.st, l.ui.p.shared());
+            let out = if l.collecting() { vec![] } else { crate::layout::left_out(l.st, l.ui.p.shared()) };
             switches(l, &out);
             if !out.is_empty() {
                 l.note(tr("Not all islands fit on the screen. Lower the size of the bar or the gap between islands, or take another one off."));
@@ -1188,6 +1502,7 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Using the mouse"));
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, defaults().bar.labels, |c| c.bar.labels ^= true);
             l.toggle(tr("Show the whole window when pointing at its picture"), "", cfg.bar.peek, defaults().bar.peek, |c| c.bar.peek ^= true);
+            l.toggle(tr("Message counts and download progress on icons"), tr("A red circle with a number like in Discord, and a copy or download progress bar"), cfg.bar.marks, defaults().bar.marks, |c| c.bar.marks ^= true);
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, defaults().bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             if !cfg.bar.hidden_apps.is_empty() { l.section(tr("Hidden apps")); }
             for id in &cfg.bar.hidden_apps {
@@ -1225,6 +1540,19 @@ fn rows(l: &mut List, p: Page) {
                     tr("Memory per app"),
                     tr("Show RAM usage or all memory allocated to each app."),
                     picks!(cfg.bar.memory, bar.memory; tr("Main memory") => MemoryShows::Ram, tr("All of it") => MemoryShows::All),
+                );
+            }
+            if cfg.bar.shows(Island::Gpu) {
+                l.section(tr("Graphics card"));
+                l.pick(
+                    tr("On the graphics card island"),
+                    tr("If temperature is unavailable, only load is shown."),
+                    picks!(
+                        cfg.bar.gpu, bar.gpu;
+                        tr("Load") => GpuShows::Load,
+                        tr("Temperature") => GpuShows::Heat,
+                        tr("Both") => GpuShows::Both
+                    ),
                 );
             }
             if cfg.bar.shows(Island::Folder) { l.section(tr("Folder on the bar")); }
@@ -1363,6 +1691,8 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("To do"), "", cfg.home.todo, defaults().home.todo, |c| c.home.todo ^= true);
             l.toggle(tr("Notifications"), "", cfg.home.notifications, defaults().home.notifications, |c| c.home.notifications ^= true);
             l.toggle(tr("Calendar"), "", cfg.home.calendar, defaults().home.calendar, |c| c.home.calendar ^= true);
+            l.pick(tr("Event reminders"), tr("Minutes before the event. All-day events at 9:00."), picks!(cfg.home.event_reminder, home.event_reminder;
+                tr("No reminders") => -1, tr("At start") => 0, "5" => 5, "10" => 10, "15" => 15, "30" => 30, tr("1 hr") => 60));
             l.section(tr("Focus"));
             l.pick(tr("Duration in minutes"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
             l.section(tr("Alarms"));
@@ -1478,6 +1808,14 @@ fn rows(l: &mut List, p: Page) {
                 defaults().general.clips_key,
                 |c| c.general.clips_key ^= true,
             );
+            l.toggle(
+                tr("Skip keys and tokens"),
+                tr("Passwords, keys and tokens stay only on the Windows clipboard"),
+                cfg.feeds.skip_secrets,
+                defaults().feeds.skip_secrets,
+                |c| c.feeds.skip_secrets ^= true,
+            );
+            l.note(tr("History is encrypted and opens only under your Windows account. Pictures are stored as ordinary files."));
             l.section(tr("Screenshots"));
             l.toggle(tr("Show a screenshot preview"), tr("Drag a new screenshot from the music island to another app."), cfg.alerts.shots, defaults().alerts.shots, |c| c.alerts.shots ^= true);
             l.toggle(
@@ -1552,7 +1890,7 @@ fn rows(l: &mut List, p: Page) {
                 }
                 None => {}
             }
-            let claude = if crate::jobs::claude_exe().is_some() { tr("Asked every 5 minutes through Claude Code") } else { tr("Claude Code was not found on this computer") };
+            let claude = if l.collecting() { "" } else if crate::jobs::claude_exe().is_some() { tr("Asked every 5 minutes through Claude Code") } else { tr("Claude Code was not found on this computer") };
             l.row("Claude", claude, 0.0);
             l.toggle("Codex", tr("Asked through Codex itself"), cfg.ai.codex, defaults().ai.codex, |c| c.ai.codex ^= true);
             for (i, s) in cfg.ai.sources.iter().enumerate() {
@@ -1626,7 +1964,8 @@ fn rows(l: &mut List, p: Page) {
         Page::Privacy => {
             l.section(tr("What stays here"));
             l.note(tr("Notes, clipboard history and screen time stay on this PC. Screenshot text is recognized offline. No account or tracking."));
-            l.button(tr("Your data"), "", tr("Open folder"), Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()));
+            let open = if l.collecting() { Act::None } else { Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()) };
+            l.button(tr("Your data"), "", tr("Open folder"), open);
             l.section(tr("What goes online"));
             l.note(if OURS {
                 tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser.")
@@ -1686,6 +2025,10 @@ fn rows(l: &mut List, p: Page) {
             if OURS {
                 l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, defaults().general.updates, |c| c.general.updates ^= true);
             }
+            let support = smooth_core::release::SUPPORT;
+            if !support.is_empty() {
+                l.button(tr("Support the project"), tr("Opens a page in the browser. Smooth Plus stays free."), tr("Support"), Act::Url(support.into()));
+            }
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.note(tr("Made from Smooth by fursonek: github.com/fursonek/smooth"));
             let quit = if cfg.confirm.quit { Act::Open(What::Menu(Menu::Quit)) } else { Act::Quit };
@@ -1698,7 +2041,7 @@ fn rows(l: &mut List, p: Page) {
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
 
 fn accent(l: &mut List) {
-    let st = l.ui.st;
+    let st = l.st;
     let cur = st.cfg.look.accent.clone();
     // What is chosen here stays chosen for the other designs.
     let locked = st.cfg.look.design == Design::Chameleon;
@@ -1811,7 +2154,7 @@ fn tag_part(ui: &mut Ui, key: &str) {
 }
 
 fn each_screen(l: &mut List) {
-    let st = l.ui.st;
+    let st = l.st;
     let entries = screen_entries(st);
     if entries.is_empty() {
         return;
@@ -1825,7 +2168,7 @@ fn each_screen(l: &mut List) {
         picks!(per_screen, bar.per_screen; tr("Same everywhere") => false, tr("For each screen") => true),
     );
     if !l.dry {
-        tag_part(l.ui, "screen-mode");
+        tag_part(&mut l.ui, "screen-mode");
     }
 
     if !per_screen {
@@ -1852,7 +2195,7 @@ fn each_screen(l: &mut List) {
             let y = r.y + 11.0 + n as f32 * 40.0;
             let bar = rect(q.x, y, q.w, 34.0);
             l.ui.segments(bar, chunk);
-            tag_part(l.ui, &format!("screen-pick-{n}"));
+            tag_part(&mut l.ui, &format!("screen-pick-{n}"));
         }
     }
 
@@ -1893,7 +2236,7 @@ fn each_screen(l: &mut List) {
         &edge_items,
     );
     if !l.dry {
-        tag_part(l.ui, "screen-edge");
+        tag_part(&mut l.ui, "screen-edge");
     }
 
     // Bar scale on this screen (inline reset button keeps height constant between monitors).
@@ -1913,7 +2256,7 @@ fn each_screen(l: &mut List) {
             reset.tip = Some(tr("Like all screens").into());
         }
         l.ui.slider(rect(q.right() - 192.0, q.cy() - 14.0, 132.0, 28.0), (eff_scale - from) / (to - from), tr("Size of the bar"), Slide::ScreenScale(key.clone(), save_name.clone()));
-        tag_part(l.ui, "screen-scale");
+        tag_part(&mut l.ui, "screen-scale");
         let color = l.ui.c.text;
         l.ui.right(&hundredths(eff_scale), rect(q.right() - 54.0, q.y, 54.0, q.h), 12.5, 400, color);
     }
@@ -1945,13 +2288,13 @@ fn each_screen(l: &mut List) {
             &theme_items,
         );
         if !l.dry {
-            tag_part(l.ui, "screen-theme");
+            tag_part(&mut l.ui, "screen-theme");
         }
     }
 }
 
 fn screen_design(l: &mut List, key: &str, save_name: &str) {
-    let st = l.ui.st;
+    let st = l.st;
     let cfg = &st.cfg;
     let sc = cfg.screen(key);
     let cur_preset = sc.and_then(|s| s.preset.as_deref());
@@ -1960,6 +2303,12 @@ fn screen_design(l: &mut List, key: &str, save_name: &str) {
     let preset_rows = presets.len().div_ceil(3);
     let extra = if preset_rows > 0 { 24.0 + preset_rows as f32 * 40.0 } else { 0.0 };
     let r = l.a.cut_top(142.0 + extra).inset(0.0, 3.0);
+    if l.collecting() {
+        let options: Vec<_> = Design::ALL.iter().map(|&d| design(d).0).chain(presets.iter().map(String::as_str)).collect();
+        l.record(r, tr("Design"), "", &options);
+    } else {
+        l.record(r, tr("Design"), "", &[]);
+    }
     if l.dry {
         return;
     }
@@ -2027,7 +2376,7 @@ fn screen_design(l: &mut List, key: &str, save_name: &str) {
 }
 
 fn app_sets(l: &mut List) {
-    let st = l.ui.st;
+    let st = l.st;
     let cfg = &st.cfg;
     l.section(tr("App sets"));
 
@@ -2041,6 +2390,7 @@ fn app_sets(l: &mut List) {
         ""
     };
     let r = l.a.cut_top(66.0 + if name_err.is_empty() { 0.0 } else { 23.0 }).inset(0.0, 3.0);
+    l.record(r, tr("App sets"), tr("Create a set from currently open windows and their places"), &[]);
     if !l.dry {
         let c = l.ui.c;
         l.group(r);
@@ -2089,7 +2439,7 @@ fn app_sets(l: &mut List) {
         for (row_i, chunk) in tabs.chunks(3).enumerate() {
             let bar = rect(q.x, sel_r.y + 11.0 + row_i as f32 * 40.0, q.w, 34.0);
             l.ui.segments(bar, chunk);
-            tag_part(l.ui, &format!("sets-pick-{row_i}"));
+            tag_part(&mut l.ui, &format!("sets-pick-{row_i}"));
         }
     }
 
@@ -2147,7 +2497,7 @@ fn app_sets(l: &mut List) {
     } else {
         hk.map_or_else(|| tr("Set shortcut…").to_owned(), |h| h.label())
     };
-    let btn_w = l.ui.p.measure(&btn_label, 13.0, 600) + 30.0;
+    let btn_w = if l.collecting() { 0.0 } else { l.ui.p.measure(&btn_label, 13.0, 600) + 30.0 };
     let clear_extra = if !recording && hk.is_some() { 38.0 } else { 0.0 };
     if let Some(q) = l.row(tr("Shortcut"), hk_sub, btn_w + clear_extra) {
         let mut right_edge = q.right();
@@ -2223,7 +2573,7 @@ fn app_sets(l: &mut List) {
         }
         let snap_bar = rect(q.x, r.y + 48.0, q.w, 34.0);
         l.ui.segments(snap_bar, &snaps);
-        tag_part(l.ui, &format!("set-snap-{idx}"));
+        tag_part(&mut l.ui, &format!("set-snap-{idx}"));
 
         // Optional monitor selector when multiple monitors exist (or a specific monitor was saved).
         if need_mon {
@@ -2265,7 +2615,7 @@ fn app_sets(l: &mut List) {
             }
             let mon_bar = rect(q.x, r.y + 90.0, q.w, 32.0);
             l.ui.segments(mon_bar, &mon_items);
-            tag_part(l.ui, &format!("set-mon-{idx}"));
+            tag_part(&mut l.ui, &format!("set-mon-{idx}"));
         }
     }
 
@@ -2345,7 +2695,7 @@ fn app_sets(l: &mut List) {
 }
 
 fn previous_windows(l: &mut List) {
-    let st = l.ui.st;
+    let st = l.st;
     let cfg = &st.cfg;
     l.section(tr("Previous windows"));
     l.toggle(
@@ -2479,13 +2829,22 @@ mod navigation_tests {
         }
         for key in [
             "In full-screen games",
-            "As now",
+            "Stay hidden",
             "Hold the pointer at the edge",
             "How long to hold",
             "Hold the pointer at the bar's edge to bring it out without disturbing the game.",
             "No room",
             "Not all islands fit on the screen. Lower the size of the bar or the gap between islands, or take another one off.",
             "Restore the default quick settings buttons",
+            "Graphics card",
+            "GPU",
+            "On the graphics card island",
+            "Load",
+            "Temperature",
+            "Both",
+            "If temperature is unavailable, only load is shown.",
+            "No graphics card",
+            "Windows reports no graphics card",
         ] {
             assert!(smooth_core::i18n::known(key), "missing translation for {key}");
         }
@@ -2505,6 +2864,49 @@ mod navigation_tests {
             }
             assert!(seen.iter().all(|v| *v));
         }
+    }
+
+    #[test]
+    fn settings_hits_land_on_real_rows() {
+        use windows::Win32::System::WinRT::*;
+        let (_q, gfx) = unsafe {
+            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+            let q = CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+            .unwrap();
+            (q, smooth_compose::Gfx::new().unwrap())
+        };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.look.shadow = true;
+        for (q, p, title) in [
+            ("тень", Page::Colors, "Shadow"), ("shadow", Page::Colors, "Shadow"),
+            ("масштаб", Page::Bar, "Size of the bar"), ("автозапуск", Page::General, "Start with Windows"),
+        ] {
+            let hits = matches(&st, q);
+            assert_eq!((hits[0].page, hits[0].title.as_str()), (p, tr(title)), "{q}");
+        }
+        assert!(matches(&st, "ыыы").is_empty());
+        let index = st.find.index.borrow();
+        let all = &index.as_ref().unwrap().rows;
+        let ctx = Ctx { apps: 4, monitor: 0, w: 800.0, h: 600.0, zoom: 1.0 };
+        gfx.offscreen(8, 8, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            for page in Page::ALL {
+                assert!(all.iter().any(|e| e.page == page), "{page:?}");
+            }
+            for e in all {
+                assert!(Page::ALL.contains(&e.page));
+                st.find.target.set(Some((e.page, e.row)));
+                let mut list = List::new(&mut ui, e.page, rect(0.0, 0.0, 492.0, 1e5), true);
+                rows(&mut list, e.page);
+                let r = list.found.expect(&e.title);
+                assert!(r.h > 0.0 && r.y >= 0.0 && r.bottom() <= list.a.y + 1.0, "{}", e.title);
+            }
+        }).unwrap();
     }
 
     #[test]
@@ -2550,5 +2952,137 @@ mod navigation_tests {
             panic!("expected Act::Set on Reset all button");
         }
         assert!(!st.cfg.search.has_hidden_start_menu());
+    }
+
+    #[test]
+    fn header_controls_never_overlap_across_widths_and_languages() {
+        use windows::Win32::System::WinRT::*;
+        let (_q, gfx) = unsafe {
+            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+            let q = CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+            .unwrap();
+            (q, smooth_compose::Gfx::new().unwrap())
+        };
+        for key in ["Undo change", "Redo change", "Support", "Support the project"] {
+            assert!(smooth_core::i18n::known(key), "missing translation for {key}");
+        }
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+
+        // Pure layout check across a wide sweep of window widths, both languages, with and without Support.
+        for ru in [false, true] {
+            smooth_core::i18n::set_russian_here(Some(ru));
+            let save_w = gfx.shared.measure(tr("Save"), 13.0, 600, None).0
+                .max(gfx.shared.measure(tr("Saved"), 13.0, 600, None).0 + 22.0) + 28.0;
+            let sup_full_w = (gfx.shared.measure(tr("Support"), 13.0, 600, None).0 + 42.0).ceil();
+            let title_21_w = gfx.shared.measure(smooth_core::NAME, 21.0, 600, None).0.max(1.0);
+            let title_min_w = gfx.shared.measure(smooth_core::NAME, 12.0, 600, None).0.ceil() + 2.0;
+
+            let mut saw_full_support = false;
+            let mut saw_icon_support = false;
+            for sup in [Some(sup_full_w), None] {
+                for total_w in [456.0_f32, 520.0, 584.0, 637.0, 700.0, 754.0, 808.0, 820.0, 900.0, W] {
+                    let content_w = total_w - inset(total_w);
+                    let pad = if content_w < 640.0 { 16.0 } else { 32.0 };
+                    let head = rect(inset(total_w) + pad, 0.0, content_w - 2.0 * pad, HEAD);
+                    let lay = header_layout(head, save_w, sup, title_21_w, title_min_w);
+
+                    // Collect ordered items from left to right.
+                    let mut items: Vec<(&str, Rect)> = vec![];
+                    if let Some(m) = lay.mark {
+                        items.push(("mark", m));
+                    }
+                    if let Some((t, size)) = lay.title {
+                        assert!(size >= 12.0 && size <= 21.0);
+                        assert!(t.w >= title_min_w - 0.1, "title squeezed below minimum at width {total_w} ru={ru}");
+                        items.push(("title", t));
+                    }
+                    items.push(("undo", lay.undo));
+                    items.push(("redo", lay.redo));
+                    items.push(("search", lay.search));
+                    if let Some((s, full)) = lay.support {
+                        if full {
+                            saw_full_support = true;
+                            assert!(s.w > 32.0);
+                            // Support only stays full when title fits at least its minimum.
+                            assert!(lay.title.is_some(), "full Support must collapse before title disappears at {total_w}");
+                        } else {
+                            saw_icon_support = true;
+                            assert!((s.w - 32.0).abs() < 0.01);
+                        }
+                        assert!((s.h - 32.0).abs() < 0.01);
+                        items.push(("support", s));
+                    }
+                    items.push(("save", lay.save));
+                    items.push(("minimize", lay.minimize));
+                    items.push(("close", lay.close));
+
+                    // Every rect stays strictly inside `head`, and neighbours never overlap.
+                    for (name, r) in &items {
+                        assert!(r.x >= head.x - 0.01 && r.right() <= head.right() + 0.01, "{name} left head at {total_w} ru={ru}: {r:?} vs {head:?}");
+                        assert!(r.y >= head.y - 0.01 && r.bottom() <= head.bottom() + 0.01, "{name} vertical bounds at {total_w} ru={ru}");
+                        assert!(r.w >= 0.0 && r.h > 0.0);
+                    }
+                    for pair in items.windows(2) {
+                        assert!(pair[0].1.right() <= pair[1].1.x + 0.01, "{} overlaps {} at {total_w} ru={ru}: {:?} vs {:?}",
+                            pair[0].0, pair[1].0, pair[0].1, pair[1].1);
+                    }
+                    // Equal 32 px height on icon-style header buttons.
+                    assert!((lay.close.h - 32.0).abs() < 0.01);
+                    assert!((lay.minimize.h - 32.0).abs() < 0.01);
+                    assert!((lay.undo.h - 32.0).abs() < 0.01);
+                    assert!((lay.redo.h - 32.0).abs() < 0.01);
+                    // At 800x600 and larger, search keeps at least its 158 px minimum.
+                    if total_w >= 584.0 {
+                        assert!(lay.search.w >= 158.0 - 0.01, "search below minimum at {total_w} ru={ru}: {}", lay.search.w);
+                    }
+                }
+            }
+            assert!(saw_full_support && saw_icon_support, "expected both full and compact Support states for ru={ru}");
+
+            // Paint check: unavailable arrows have no spots; available arrows have Act::Undo / Act::Redo and shortcuts.
+            let mut st = State::new(Default::default(), look);
+            let ctx = Ctx { apps: 4, monitor: 0, w: 1280.0, h: 720.0, zoom: 1.0 };
+            let mut spots_empty = vec![];
+            gfx.offscreen(W as u32, H as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Page::General);
+                spots_empty = ui.out.spots;
+            }).unwrap();
+            assert!(!spots_empty.iter().any(|s| matches!(s.act, Act::Undo | Act::Redo)));
+            if !smooth_core::release::SUPPORT.is_empty() {
+                assert!(spots_empty.iter().any(|s| matches!(&s.act, Act::Url(u) if u == smooth_core::release::SUPPORT)));
+            }
+
+            let mut before = st.cfg.clone();
+            before.look.shadow = !before.look.shadow;
+            st.undo.record(Page::General, None, before, st.cfg.clone(), std::time::Instant::now());
+            let mut spots_undo = vec![];
+            gfx.offscreen(W as u32, H as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Page::General);
+                spots_undo = ui.out.spots;
+            }).unwrap();
+            let u = spots_undo.iter().find(|s| matches!(s.act, Act::Undo)).expect("undo spot when available");
+            assert!(u.tip.as_deref().is_some_and(|t| t.contains("Ctrl+Z")));
+            assert!(!spots_undo.iter().any(|s| matches!(s.act, Act::Redo)));
+
+            // Header remains intact while a search query is typed.
+            st.drafts.insert(Field::FindSetting, smooth_core::edit::TextBox::new(if ru { "тень" } else { "shadow" }));
+            let mut spots_search = vec![];
+            gfx.offscreen(W as u32, H as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Page::General);
+                spots_search = ui.out.spots;
+            }).unwrap();
+            assert!(spots_search.iter().any(|s| matches!(s.act, Act::Undo)));
+            if !smooth_core::release::SUPPORT.is_empty() {
+                assert!(spots_search.iter().any(|s| matches!(&s.act, Act::Url(u) if u == smooth_core::release::SUPPORT)));
+            }
+        }
+        smooth_core::i18n::set_russian_here(None);
     }
 }

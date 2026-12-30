@@ -205,6 +205,15 @@ pub fn link(xml: &str) -> Option<String> {
     }
     attr(tag, "launch").filter(|l| is_link(l))
 }
+/// What the program that sent it wants to hear when it is clicked, to open the very chat it is about.
+pub fn launch(xml: &str) -> Option<String> {
+    let rest = &xml[xml.find("<toast")? + 6..];
+    let tag = &rest[..end_of_tag(rest)?];
+    if !tag.starts_with(char::is_whitespace) || attr(tag, "activationType").is_some_and(|t| t.eq_ignore_ascii_case("protocol")) {
+        return None;
+    }
+    attr(tag, "launch").filter(|l| !l.trim().is_empty() && !l.contains('\0'))
+}
 /// `ms-settings:…` or `https://…`, but no file and nothing that starts a program by its path.
 fn is_link(s: &str) -> bool {
     let Some((scheme, _)) = s.split_once(':') else { return false };
@@ -280,6 +289,15 @@ fn decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_click_tells_the_program_what_it_was_about() {
+        assert_eq!(launch(r#"<toast launch="action=open&amp;chat=7" scenario="reminder"><visual/></toast>"#).as_deref(), Some("action=open&chat=7"));
+        assert_eq!(launch(r#"<toast activationType='background' launch='x>y'/>"#).as_deref(), Some("x>y"));
+        assert_eq!(launch(r#"<toast activationType="protocol" launch="https://example.com"/>"#), None, "that is a link");
+        assert_eq!(launch("<toast><visual><text>launch=\"no\"</text></visual></toast>"), None);
+        assert_eq!(launch(r#"<toast launch=" "/>"#), None);
+        assert_eq!(launch("<toasted launch=\"no\">"), None);
+    }
     #[test]
     fn reply_shapes_with_invented_message_ids() {
         let telegram = r#"<toast><actions><input type="text" id="fast" placeHolderContent="Reply &gt;"/>

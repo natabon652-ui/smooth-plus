@@ -76,6 +76,9 @@ pub(crate) fn wic() -> Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
 fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<Pixels> {
+    copy_out_sized(f, src, None, max)
+}
+fn copy_out_sized(f: &IWICImagingFactory, src: &IWICBitmapSource, target: Option<(u32, u32)>, max: u32) -> Result<Pixels> {
     unsafe {
         let (mut w, mut h) = (0, 0);
         src.GetSize(&mut w, &mut h)?;
@@ -83,12 +86,20 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
             return Err(E_FAIL.into());
         }
         let mut src = src.clone();
-        if max > 0 && w.max(h) > max {
-            let k = max as f64 / w.max(h) as f64;
-            (w, h) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
+        let dest = match target {
+            Some((tw, th)) if tw > 0 && th > 0 && (tw != w || th != h) => Some((tw, th)),
+            None if max > 0 && w.max(h) > max => {
+                let k = max as f64 / w.max(h) as f64;
+                Some((((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1)))
+            }
+            _ => None,
+        };
+        if let Some((tw, th)) = dest {
+            let mode = if tw > w || th > h { WICBitmapInterpolationModeHighQualityCubic } else { WICBitmapInterpolationModeFant };
             let s = f.CreateBitmapScaler()?;
-            s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
+            s.Initialize(&src, tw, th, mode)?;
             src = s.cast()?;
+            (w, h) = (tw, th);
         }
         let c = f.CreateFormatConverter()?;
         c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
@@ -123,6 +134,16 @@ pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
         s.InitializeFromMemory(bytes)?;
         let d = f.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         copy_out(&f, &d.GetFrame(0)?.cast()?, max)
+    }
+}
+/// Decode a picture file from memory scaled to exact `(w, h)` dimensions.
+pub fn decode_sized(bytes: &[u8], w: u32, h: u32) -> Result<Pixels> {
+    unsafe {
+        let f = wic()?;
+        let s = f.CreateStream()?;
+        s.InitializeFromMemory(bytes)?;
+        let d = f.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        copy_out_sized(&f, &d.GetFrame(0)?.cast()?, Some((w, h)), 0)
     }
 }
 pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {

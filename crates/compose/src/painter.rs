@@ -278,6 +278,42 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
         }
     }
+    /// Adjust a DIP point so it lands on an exact physical pixel under the current transform.
+    pub fn snap_point(&self, x: f32, y: f32) -> (f32, f32) {
+        (
+            ((self.base.M31 + x * self.scale).round() - self.base.M31) / self.scale,
+            ((self.base.M32 + y * self.scale).round() - self.base.M32) / self.scale,
+        )
+    }
+    /// Fill axis-aligned rectangles in exact physical screen pixels without anti-aliased seams.
+    /// Coordinates are pixel offsets from `origin` (in DIPs), snapped to the nearest physical pixel.
+    pub fn fill_pixels(&self, origin: (f32, f32), rects: &[(u32, u32, u32, u32)], col: Color) {
+        if col.a <= 0.0 || rects.is_empty() {
+            return;
+        }
+        let Some(b) = self.brush(col) else { return };
+        let ox = (self.base.M31 + origin.0 * self.scale).round();
+        let oy = (self.base.M32 + origin.1 * self.scale).round();
+        unsafe {
+            let prev_aa = self.dc.GetAntialiasMode();
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            for &(x, y, w, h) in rects {
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let rect = D2D_RECT_F {
+                    left: ox + x as f32,
+                    top: oy + y as f32,
+                    right: ox + (x + w) as f32,
+                    bottom: oy + (y + h) as f32,
+                };
+                self.dc.FillRectangle(&rect, &b);
+            }
+            self.dc.SetAntialiasMode(prev_aa);
+            self.dc.SetTransform(&self.base);
+        }
+    }
     pub fn fill_gradient(&self, a: Rect, radius: f32, stops: &[(f32, Color)], horizontal: bool) {
         let q = self.corner(a, radius);
         let end = if horizontal { (a.right(), a.y) } else { (a.x, a.bottom()) };

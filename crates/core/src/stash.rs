@@ -212,6 +212,39 @@ impl Stash {
     const PICTURE_BYTES: u64 = 400_000_000;
     const TEXT_BYTES: u64 = 1_500_000;
 
+    /// Reconcile two branches of history after a downgrade. Never call push here:
+    /// its usual limits would evict entries while importing them.
+    pub fn merge(&mut self, other: Self) {
+        use std::collections::HashSet;
+        let mut ids: HashSet<_> = self.items.iter().map(|i| i.id).collect();
+        self.next = self.next.max(other.next);
+        for mut item in other.items {
+            // Different nonempty OCR results are distinct user data, even
+            // when the two records refer to one PNG.
+            if let Some(here) = self.items.iter_mut().find(|i| {
+                i.kind == item.kind && (i.ocr == item.ocr || i.ocr.as_deref().is_none_or(str::is_empty)
+                    || item.ocr.as_deref().is_none_or(str::is_empty))
+            }) {
+                here.pinned |= item.pinned;
+                here.at = here.at.max(item.at);
+                if item.shot() && !here.shot() || here.picture.is_none() {
+                    here.picture = item.picture;
+                }
+                if here.ocr.as_deref().is_none_or(str::is_empty) && item.ocr.is_some() {
+                    here.ocr = item.ocr;
+                }
+                continue;
+            }
+            if !ids.insert(item.id) {
+                self.next += 1;
+                item.id = self.next;
+                ids.insert(item.id);
+            }
+            self.items.push(item);
+        }
+        self.items.sort_by_key(|i| std::cmp::Reverse(i.at));
+    }
+
     /// The same thing copied again moves up. Returns image files that fell out.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
         let mut new = match self.items.iter().position(|x| x.kind == kind) {

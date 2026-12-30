@@ -5,7 +5,7 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{rgb, Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island, Music};
+use smooth_core::config::{Ai, Count, Detail, DiskShows, GpuShows, Island, Music};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr, weekday_short};
@@ -164,7 +164,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
     }
     // Islands are round, so what lights up inside them is round too.
     for s in &mut ui.out.spots {
-        s.glow = s.glow.map(|_| if column { s.r.w.min(s.r.h) / 2.0 } else { s.r.h / 2.0 });
+        s.glow = s.glow.map(|_| (if column { s.r.w.min(s.r.h) } else { s.r.h } / 2.0).min(24.0));
     }
 }
 
@@ -174,6 +174,7 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
+        Island::Gpu => gpu_detail(st.gpu.as_ref()),
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
             DiskShows::Activity => format!("{}: {} {}", d.letter, percent(d.busy), tr("active")),
@@ -212,6 +213,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 Some((
                     format!("{}: {}. {}", t.note.app, t.note.title, t.note.body),
                     match &t.to {
+                        To::Event(day, _) => Act::EventDay(*day),
                         To::Memo(id) => Act::Memo(crate::notes::Action::Open(*id)),
                         To::Sender => Act::NoteOpen(t.note.id),
                         To::Thread(id) => Act::Agent(id.clone()),
@@ -237,6 +239,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Sound => w("Volume mixer"),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
+        Island::Gpu => w("Graphics card"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
@@ -256,13 +259,74 @@ fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth
 pub fn percent(v: f32) -> String {
     format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as u32)
 }
+
+/// Temperature threshold (°C) at or above which GPU indicators highlight with `warn`.
+pub const GPU_HOT: f32 = 85.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuBarText {
+    pub load: Option<String>,
+    pub heat: Option<String>,
+    pub hot: bool,
+}
+
+pub fn gpu_heat(t: f32) -> String {
+    format!("{}°C", t.round() as i32)
+}
+
+/// `2,8 из 8,0 GB` / `2.8 of 8.0 GB`, using one unit taken from `total`.
+pub fn gpu_memory_text(used: u64, total: u64) -> String {
+    if total == 0 {
+        return bytes(used);
+    }
+    let (div, unit) = match total as f64 {
+        n if n >= 1e12 => (1099511627776.0, "TB"),
+        n if n >= 1e9 => (1073741824.0, "GB"),
+        n if n >= 1e6 => (1048576.0, "MB"),
+        _ => (1024.0, "KB"),
+    };
+    let fmt = |n: u64| {
+        let v = n as f64 / div;
+        let s = if v >= 100.0 || unit == "KB" { format!("{v:.0}") } else { format!("{v:.1}") };
+        if smooth_core::i18n::russian() { s.replace('.', ",") } else { s }
+    };
+    format!("{} {} {} {unit}", fmt(used), tr("of"), fmt(total))
+}
+
+pub fn gpu_bar_text(mode: GpuShows, gpu: Option<&smooth_platform::gpu::Gpu>) -> GpuBarText {
+    let Some(g) = gpu else {
+        return GpuBarText { load: Some("—".into()), heat: None, hot: false };
+    };
+    let heat = g.heat.filter(|t| t.is_finite());
+    let hot = heat.is_some_and(|t| t >= GPU_HOT);
+    let pct = percent(g.load);
+    match (mode, heat) {
+        (GpuShows::Load, _) => GpuBarText { load: Some(pct), heat: None, hot },
+        (GpuShows::Heat, Some(t)) => GpuBarText { load: None, heat: Some(gpu_heat(t)), hot },
+        (GpuShows::Heat, None) => GpuBarText { load: Some(pct), heat: None, hot: false },
+        (GpuShows::Both, Some(t)) => GpuBarText { load: Some(pct), heat: Some(gpu_heat(t)), hot },
+        (GpuShows::Both, None) => GpuBarText { load: Some(pct), heat: None, hot: false },
+    }
+}
+
+pub fn gpu_detail(gpu: Option<&smooth_platform::gpu::Gpu>) -> String {
+    let Some(g) = gpu else { return tr("No graphics card").into() };
+    let mut parts = vec![percent(g.load)];
+    if g.total > 0 {
+        parts.push(gpu_memory_text(g.used, g.total));
+    }
+    if let Some(t) = g.heat.filter(|t| t.is_finite()) {
+        parts.push(gpu_heat(t));
+    }
+    parts.join(" · ")
+}
 pub fn load_color(c: &Palette, v: f32) -> Color {
-    if v > 0.92 {
+    if v > 0.90 {
         c.bad
-    } else if v > 0.8 {
-        c.warn
+    } else if v >= 0.75 {
+        if c.dark { c.warn } else { rgb(0xc5a600) }
     } else {
-        c.accent
+        c.good
     }
 }
 /// Always use the consumed fraction, even when the displayed number is the remainder.
@@ -678,6 +742,26 @@ fn side(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 ui.p.chart(r.inset(8.0, 1.0), &samples, 1.3, load_color(&c, st.stats.cpu), true);
             });
         }
+        Island::Gpu => {
+            let t = gpu_bar_text(st.cfg.bar.gpu, st.gpu.as_ref());
+            if let Some(g) = &st.gpu {
+                let ring = if t.hot { c.warn } else { load_color(&c, g.load) };
+                let icon = if t.hot { c.warn } else { c.dim };
+                f.add(24.0, |ui, r| {
+                    ui.p.ring(r.cx(), r.cy(), 11.0, 2.4, g.load, ring, c.track);
+                    ui.p.icon(g::GPU, r, 10.0, icon);
+                });
+            } else {
+                f.add(24.0, |ui, r| ui.p.icon(g::GPU, r, 14.0, c.dim));
+            }
+            if let Some(load) = &t.load {
+                f.caption(load, 11.5, if st.gpu.is_some() { c.text } else { c.dim });
+            }
+            if let Some(heat) = &t.heat {
+                let col = if t.hot { c.warn } else if t.load.is_some() { c.dim } else { c.text };
+                f.caption(heat, 11.0, col);
+            }
+        }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
             if st.cfg.bar.disk == DiskShows::Free {
@@ -971,6 +1055,23 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
             });
         }
+        Island::Gpu => {
+            let t = gpu_bar_text(st.cfg.bar.gpu, st.gpu.as_ref());
+            let has = st.gpu.is_some();
+            f.icon(g::GPU, 15.0, if t.hot { c.warn } else { c.dim });
+            f.gap(7.0);
+            if let Some(load) = &t.load {
+                f.sized(load, "100%", 13.0, 600, if has { c.text } else { c.dim });
+            }
+            if let Some(heat) = &t.heat {
+                if t.load.is_some() {
+                    f.gap(6.0);
+                    f.sized(heat, "100°C", 12.5, 600, if t.hot { c.warn } else { c.dim });
+                } else {
+                    f.sized(heat, "100°C", 13.0, 600, if t.hot { c.warn } else { c.text });
+                }
+            }
+        }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
             match st.cfg.bar.disk {
@@ -1096,6 +1197,15 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
     }
 }
 
+/// Tooltip for an app button, adding its known progress percentage (e.g. `Explorer · 45%`).
+pub fn app_tip(name: &str, progress: Option<smooth_platform::tray::Progress>) -> String {
+    use smooth_platform::tray::Progress::*;
+    match progress {
+        Some(Going(v) | Paused(v) | Failed(v)) => format!("{name} · {}", percent(v)),
+        _ => name.to_string(),
+    }
+}
+
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     let icon = st.cfg.bar.icon_size;
@@ -1115,9 +1225,11 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["окно", "окна", "окон"])) };
+            let mark = st.icon_mark(t);
+            let tip = app_tip(&name, mark.as_ref().and_then(|m| m.progress));
             let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-            s.tip = Some(name.clone());
+            s.tip = Some(tip);
             s.drag = Some(t.id.clone());
             s.pic = s.drag.clone();
             let edge = st.edge_on(ctx.monitor);
@@ -1129,6 +1241,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 None => Drawn::Letter(name),
             };
             ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
+            if let Some(m) = mark {
+                ui.out.marks.insert(t.id.clone(), m);
+            }
             if !t.windows.is_empty() {
                 let w = if on {
                     16.0
@@ -1486,6 +1601,7 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
             let (n, to) = (&t.note, &t.to);
             f.gap(16.0);
             f.add(32.0, |ui, r| match (to, smooth_core::color::Color::parse(&n.body)) {
+                (To::Event(..), _) => ui.p.icon(g::CALENDAR, r, 20., c.accent),
                 (To::Memo(_), _) => ui.p.icon(g::NOTE, r, 20., c.accent),
                 (To::Devices(kind), _) => ui.p.icon(super::quick::device_glyph(*kind), r, 19.0, c.warn),
                 (_, _) if !n.aumid.is_empty() || n.face.is_some() => ui.sender(n, r.center(34.0, 34.0)),
@@ -1500,7 +1616,14 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
                 ui.text(if n.title.is_empty() { &n.app } else { &n.title }, rect(r.x, 11.0, r.w, 20.0), 13.5, 600, c.text);
                 ui.text(if body.is_empty() { &n.app } else { &body }, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
             });
-            if st.can_reply(n) && st.notes.contains(n) {
+            if let To::Event(_, Some(url)) = to {
+                let label = tr("Open link");
+                let w = f.sh.measure(label, 13.0, 600, None).0.ceil() + 24.0;
+                f.gap(8.0);
+                f.add(w, |ui, r| {
+                    ui.button(r.center(w, 30.0), None, label, Kind::Normal, Act::Url(url.clone()));
+                });
+            } else if st.can_reply(n) && st.notes.contains(n) {
                 let label = tr("Reply");
                 let w = f.sh.measure(label, 13.0, 600, None).0.ceil() + 24.0;
                 f.gap(8.0);
@@ -1636,6 +1759,21 @@ pub fn code(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn load_thresholds_are_inclusive_and_independent_of_accent() {
+        use super::{load_color, rgb, Palette};
+
+        for dark in [false, true] {
+            let c = Palette::new(dark, rgb(0xff0033), 0.8);
+            let other = Palette::new(dark, rgb(0x0044ff), 0.8);
+            let yellow = if dark { c.warn } else { rgb(0xc5a600) };
+            for (load, expected) in [(0.749, c.good), (0.75, yellow), (0.90, yellow), (0.901, c.bad)] {
+                assert_eq!(load_color(&c, load), expected);
+                assert_eq!(load_color(&other, load), expected);
+            }
+        }
+    }
+
+    #[test]
     fn call_time_reserves_the_same_space_across_hour_boundaries() {
         for (s, label) in [(0,"0:00"), (756,"12:36"), (3599,"59:59"), (3600,"1:00:00"), (36000,"10:00:00")] {
             assert_eq!(super::call_time(s), (label.into(), super::call_time(0).1));
@@ -1708,5 +1846,74 @@ mod tests {
         assert_eq!(super::unseen_text(1), "1 new notification");
         assert_eq!(super::unseen_text(3), "3 new notifications");
         assert!(smooth_core::i18n::known("Dot for new notifications"));
+    }
+
+    #[test]
+    fn gpu_bar_text_handles_modes_missing_heat_missing_card_and_hot_warn() {
+        use smooth_core::config::GpuShows;
+        use smooth_platform::gpu::Gpu;
+        const GB: u64 = 1 << 30;
+        let card = Gpu { name: "RTX".into(), load: 0.42, used: (2.8 * GB as f64) as u64, total: 8 * GB, heat: Some(68.0) };
+        let hot = Gpu { heat: Some(85.0), ..card.clone() };
+        let warm = Gpu { heat: Some(84.9), ..card.clone() };
+        let no_heat = Gpu { heat: None, ..card.clone() };
+
+        assert_eq!(super::gpu_bar_text(GpuShows::Both, Some(&card)), super::GpuBarText { load: Some("42%".into()), heat: Some("68°C".into()), hot: false });
+        assert_eq!(super::gpu_bar_text(GpuShows::Load, Some(&card)), super::GpuBarText { load: Some("42%".into()), heat: None, hot: false });
+        assert_eq!(super::gpu_bar_text(GpuShows::Heat, Some(&card)), super::GpuBarText { load: None, heat: Some("68°C".into()), hot: false });
+
+        assert!(super::gpu_bar_text(GpuShows::Both, Some(&hot)).hot);
+        assert!(super::gpu_bar_text(GpuShows::Load, Some(&hot)).hot);
+        assert!(super::gpu_bar_text(GpuShows::Heat, Some(&hot)).hot);
+        assert!(!super::gpu_bar_text(GpuShows::Both, Some(&warm)).hot);
+
+        // Without temperature, all modes fall back to load alone.
+        for mode in GpuShows::ALL {
+            assert_eq!(super::gpu_bar_text(*mode, Some(&no_heat)), super::GpuBarText { load: Some("42%".into()), heat: None, hot: false });
+        }
+
+        // Without a card, show a dash rather than zeros, and a clear detail string.
+        for mode in GpuShows::ALL {
+            assert_eq!(super::gpu_bar_text(*mode, None), super::GpuBarText { load: Some("—".into()), heat: None, hot: false });
+        }
+        assert_eq!(super::gpu_detail(None), smooth_core::i18n::tr("No graphics card"));
+        let expected_mem = if smooth_core::i18n::russian() { "2,8 из 8,0 GB" } else { "2.8 of 8.0 GB" };
+        assert_eq!(super::gpu_memory_text(card.used, card.total), expected_mem);
+        assert_eq!(super::gpu_detail(Some(&no_heat)), format!("42% · {expected_mem}"));
+        assert_eq!(super::gpu_detail(Some(&card)), format!("42% · {expected_mem} · 68°C"));
+    }
+
+    #[test]
+    fn gpu_island_size_stays_steady_across_digits_and_hot_threshold() {
+        use smooth_core::config::{Edge, GpuShows, Island};
+        use smooth_platform::gpu::Gpu;
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = crate::state::State::new(Default::default(), look);
+        let ctx = crate::ui::Ctx { apps: 4, monitor: 1, w: 1920.0, h: 1080.0, zoom: 1.0 };
+
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            st.cfg.bar.edge = edge;
+            for mode in [GpuShows::Load, GpuShows::Heat, GpuShows::Both] {
+                st.cfg.bar.gpu = mode;
+                let mut first = None;
+                for (load, heat) in [(0.0, 24.0), (0.05, 42.0), (0.42, 68.0), (0.88, 85.0), (0.99, 99.0), (1.0, 100.0)] {
+                    st.gpu = Some(Gpu { name: "GPU".into(), load, used: 0, total: 0, heat: Some(heat) });
+                    let sz = super::size(&st, &sh, ctx, Island::Gpu);
+                    if let Some(prev) = first {
+                        assert_eq!(sz, prev, "size jumped for {edge:?} {mode:?} at load={load} heat={heat}");
+                    } else {
+                        first = Some(sz);
+                    }
+                }
+            }
+            // Load mode with no card keeps the exact same size as with a card.
+            st.cfg.bar.gpu = GpuShows::Load;
+            st.gpu = Some(Gpu { name: "GPU".into(), load: 0.42, used: 0, total: 0, heat: None });
+            let with_card = super::size(&st, &sh, ctx, Island::Gpu);
+            st.gpu = None;
+            let without_card = super::size(&st, &sh, ctx, Island::Gpu);
+            assert_eq!(with_card, without_card, "no-card size differs on {edge:?}");
+        }
     }
 }

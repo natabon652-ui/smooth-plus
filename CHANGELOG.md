@@ -3,24 +3,75 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
-## 0.1.1
+## 0.1.2
+
+<!-- ru -->
+
+### Главное, что поменялось
+
+- Щелчок по сообщению открывает сам чат, если программа это умеет.
+- Счётчики стали крупнее и вынесены на угол значка. Найти переключатель можно по слову «уведомления».
+- Счётчики непрочитанного и ход копирования или загрузки на значках программ, на панели и в «Ещё приложения».
+- Перетащите файлы на значок программы, чтобы открыть их в ней. Задержите над значком, и её окно выйдет вперёд. На островок «Папка» файлы тоже можно бросать: они переместятся, а с Ctrl скопируются.
+- Поиск настройки: нажмите Ctrl+F в настройках или напишите её название в «Пуске». Панель сама откроет нужное место и подсветит его.
+- Отмена и повтор в настройках: стрелки вверху окна или Ctrl+Z / Ctrl+Y возвращают изменения шаг за шагом, в том числе удалённые темы и наборы программ.
+- «Скопировать текст» со снимка или картинки: на карточке нового снимка, в Win+V и в меню картинки. Работает без интернета.
+- «QR-код» для скопированной ссылки в Win+V, чтобы открыть её на телефоне. Рисуется на этом компьютере.
+- Напоминания о событиях календаря, по умолчанию за 10 минут. Щелчок показывает нужный день, кнопка открывает ссылку на встречу.
+- История буфера обмена зашифрована для вашей учётной записи Windows, а пароли, ключи и токены не запоминаются. Картинки остаются обычными файлами.
+
+### Мелкие изменения и исправления
+
+- Новый островок «Видеокарта»: загрузка, температура и память. По умолчанию выключен.
+- Щёлкните правой кнопкой по значку программы на панели, чтобы закрепить её в «Пуске» или открепить оттуда.
+- Загрузка зелёная до 75 %, жёлтая от 75 до 90 % и красная выше, какой бы ни был цвет акцента.
+- Программа, вынутая из папки в «Пуске», плавно летит на своё место.
+- В «Пуске» значок плавно влетает в папку, даже если на ней уже видны четыре значка. Программа из папки попадает в конец «Закреплённых», если вы не выбрали ячейку сами.
+- Поле имени в «Пуске» подстраивается под название папки. При удалении папки значки плавно разлетаются по своим местам в «Закреплённых».
+- Чтобы открепить программу в «Пуске», перетащите её ниже сетки. Значок плавно уменьшается и исчезает там, где вы его отпустили. Из списка значок летит в ячейку, а при закреплении через меню плитка вырастает на месте.
+- Кнопка «Поддержать» всегда видна вверху окна настроек.
+- Настройки больше не открываются сами после включения компьютера.
+- Переключатель «Подписи при наведении» снова работает: выключите его, и подписи на панели не будут всплывать.
+- При открытии «Пуска» или островка панель на других экранах больше не выходит вперёд повторно, если она уже поверх остальных окон.
+- Подсветка под мышью одна и плавно едет везде: по пунктам и разделителям меню, между разделами списка, со списка на кнопки под ним. При прокрутке колесом она остаётся под мышью.
+- Если закрыть настройки с несохранёнными изменениями, панель спросит, сохранить ли их.
+- Подписи под мышью стали меньше, круглее и мягче.
+- В «Пуске» названия программ летят вместе со своими значками и плавно проявляются при удалении папки, вылете из папки и закреплении.
 
 <!-- en -->
 
 ### Main changes
 
-- Notes: notebooks, to-do lists, reminders, search, and a bin that keeps deleted notes for 30 days. Open them with Win+Alt+N, from their island on the bar, or from the button in quick settings.
-- Folders in Start: drag one pinned app onto another to create a folder, rename it right away or later, or ungroup it back.
+- Click a message and its app opens that very chat, if the app supports it.
+- Larger unread badges sit at the corner of app icons. Search settings for "badge" to turn them off.
+- Unread counts and copy or download progress on app icons, on the bar and in “More apps”.
+- Drop files onto an app icon to open them there. Hold them over it for a moment and its window comes forward. The Folder island takes files too: drop to move, with Ctrl to copy.
+- Find a setting: press Ctrl+F in the settings, or type its name in Start. The panel goes to it and highlights it.
+- Undo and redo in the settings: arrows in the top bar or Ctrl+Z / Ctrl+Y take back changes step by step, including deleted themes and app sets.
+- “Copy text” for screenshots and pictures: on the card of a new screenshot, in Win+V and in the menu of a picture. Works without the internet.
+- “QR code” for a copied link in Win+V, to open it on a phone. Drawn on this computer.
+- Reminders before calendar events, 10 minutes ahead by default. A click shows the day, a button opens the link to the meeting.
+- Clipboard history is encrypted for your Windows account, and passwords, keys and tokens are not remembered. Pictures stay ordinary files.
 
 ### Minor changes and fixes
 
-- The live picture of a window grows and fades together with its card.
-- Sliders follow the pointer without lag.
-- In Settings → Islands and icons → What to show, enabled islands that do not fit on the screen are marked “No room”.
-- The key helper will update along with the bar, so Windows may ask for permission once.
-- The spinning music disc keeps its full size in the compact cover and icon views too.
-- The screenshot island now has a close button to dismiss it right away while keeping the screenshot in clipboard history.
-- Right-clicking Start opens the Windows system menu; any of its items can be turned off under Settings → Start and search.
+- A new island, Graphics card: load, temperature and memory. Off by default.
+- Right-click an app icon on the bar to pin it to Start or unpin it.
+- Load is green up to 75%, yellow from 75% to 90% and red above, whatever the accent color.
+- An app taken out of a Start folder flies to its place smoothly.
+- In Start, icons glide into folders even when all four preview spots are full. Apps you take out go to the end of the pinned grid unless you choose a cell.
+- The name field fits the folder name in Start. When you delete a folder, its icons glide out into the pinned grid.
+- Drag an app below the pinned grid in Start to unpin it. Its icon shrinks and fades where you let go. Apps dragged up from the lists glide into their cells, and newly pinned tiles grow into place.
+- The “Support” button is always in the top bar of the settings.
+- The settings no longer open by themselves after Windows starts.
+- “Show names while pointing” works again: turn it off and names no longer pop up on the bar.
+- Opening Start or an island no longer brings the bar forward on other screens when it is already on top.
+- There is one hover highlight and it glides everywhere: across menu items and separators, between parts of a list, from a list to the buttons below it. It stays under the pointer while the wheel turns.
+- If you close the settings with unsaved changes, the bar asks whether to keep them.
+- Names under the pointer are smaller, rounder and softer.
+- In Start, app names travel underneath their icons and fade in smoothly when a folder is deleted, an app leaves a folder, or a pin arrives.
+
+## 0.1.1
 
 <!-- ru -->
 
@@ -39,41 +90,24 @@ those who use Smooth: what they will notice, in plain words.
 - На островке «Снимок экрана» появился крестик — снимок можно сразу убрать с панели, при этом он остаётся в буфере обмена.
 - Правый клик по значку «Пуск» открывает системное меню Windows; любые его пункты можно убрать в «Настройки → Пуск и поиск».
 
-## 0.1.0
-
 <!-- en -->
-
-The first release of Smooth Plus, a changed version of Smooth 0.5.0.
 
 ### Main changes
 
-- The bar tells you when there is a new version, and one button installs it. If it does not start, the one before comes back.
-- The keys of the bar also work in games that run as administrator. Windows asks once for a small helper; you can say no.
-- A Discord call on the bar: how long it lasts, microphone and sound. As an island of its own, or when you point at the Discord icon.
-- Reply to a message right on the island. A ring around its × shows how long it stays.
-- The bar can be at the top, at the bottom, at the left or at the right, and each screen can have its own place, theme and size.
-- Seven designs of the glass, and themes of your own.
-- Sets of programs that open together in their places, and the windows of last time after a restart.
-- Emoji and symbols in Win+V, a stopwatch and alarms, a folder on the bar, downloads as a ring.
-- New islands: the volume of each app, the language, and "Show desktop". Islands can be moved, hidden or locked in place.
-- Russian, and a first start that lets you try the bar beside the taskbar before anything in Windows changes.
-- Text on screenshots can be searched, without the internet.
+- Notes: notebooks, to-do lists, reminders, search, and a bin that keeps deleted notes for 30 days. Open them with Win+Alt+N, from their island on the bar, or from the button in quick settings.
+- Folders in Start: drag one pinned app onto another to create a folder, rename it right away or later, or ungroup it back.
 
 ### Minor changes and fixes
 
-- New settings in 15 parts, and a file that keeps all of them.
-- Folders and dragging in Start, one shape for all icons. The recently added apps there can be hidden.
-- Alt+Tab closes windows, and pointing at a small picture of a window shows the window itself.
-- A dot for new notifications, and "Clear all" for them and for the clipboard, after a question.
-- The wheel over the icon of an app changes its volume. A click on the cover opens the player. Shuffle and repeat.
-- The buttons of quick settings can be chosen and moved. Wi-Fi can be searched again. The charge of a gamepad, mouse and headphones.
-- In a full-screen game the bar can come out when the pointer is held at the edge. It is off until you choose it.
-- Search remembers what you pick. Win+N, Win+Ctrl+V and Ctrl+Esc work.
-- The cover can turn like a record, and the island can take the colour of the album. Shadow, corners and speed can be set.
-- Questions before power off, restart and other such actions; each can be turned off.
-- A click on another screen closes what is open. Windows begin right at the bar.
-- Even edges and smooth movements everywhere.
-- Devices of the sound list no longer jump when you change the output.
+- The live picture of a window grows and fades together with its card.
+- Sliders follow the pointer without lag.
+- In Settings → Islands and icons → What to show, enabled islands that do not fit on the screen are marked “No room”.
+- The key helper will update along with the bar, so Windows may ask for permission once.
+- The spinning music disc keeps its full size in the compact cover and icon views too.
+- The screenshot island now has a close button to dismiss it right away while keeping the screenshot in clipboard history.
+- Right-clicking Start opens the Windows system menu; any of its items can be turned off under Settings → Start and search.
+
+## 0.1.0
 
 <!-- ru -->
 
@@ -108,6 +142,40 @@ The first release of Smooth Plus, a changed version of Smooth 0.5.0.
 - Щелчок на другом экране закрывает то, что открыто. Окна начинаются сразу у панели.
 - Ровные края и плавные движения.
 - Список звука больше не прыгает при смене устройства.
+
+<!-- en -->
+
+The first release of Smooth Plus, a changed version of Smooth 0.5.0.
+
+### Main changes
+
+- The bar tells you when there is a new version, and one button installs it. If it does not start, the one before comes back.
+- The keys of the bar also work in games that run as administrator. Windows asks once for a small helper; you can say no.
+- A Discord call on the bar: how long it lasts, microphone and sound. As an island of its own, or when you point at the Discord icon.
+- Reply to a message right on the island. A ring around its × shows how long it stays.
+- The bar can be at the top, at the bottom, at the left or at the right, and each screen can have its own place, theme and size.
+- Seven designs of the glass, and themes of your own.
+- Sets of programs that open together in their places, and the windows of last time after a restart.
+- Emoji and symbols in Win+V, a stopwatch and alarms, a folder on the bar, downloads as a ring.
+- New islands: the volume of each app, the language, and "Show desktop". Islands can be moved, hidden or locked in place.
+- Russian, and a first start that lets you try the bar beside the taskbar before anything in Windows changes.
+- Text on screenshots can be searched, without the internet.
+
+### Minor changes and fixes
+
+- New settings in 15 parts, and a file that keeps all of them.
+- Folders and dragging in Start, one shape for all icons. The recently added apps there can be hidden.
+- Alt+Tab closes windows, and pointing at a small picture of a window shows the window itself.
+- A dot for new notifications, and "Clear all" for them and for the clipboard, after a question.
+- The wheel over the icon of an app changes its volume. A click on the cover opens the player. Shuffle and repeat.
+- The buttons of quick settings can be chosen and moved. Wi-Fi can be searched again. The charge of a gamepad, mouse and headphones.
+- In a full-screen game the bar can come out when the pointer is held at the edge. It is off until you choose it.
+- Search remembers what you pick. Win+N, Win+Ctrl+V and Ctrl+Esc work.
+- The cover can turn like a record, and the island can take the colour of the album. Shadow, corners and speed can be set.
+- Questions before power off, restart and other such actions; each can be turned off.
+- A click on another screen closes what is open. Windows begin right at the bar.
+- Even edges and smooth movements everywhere.
+- Devices of the sound list no longer jump when you change the output.
 
 ## Smooth 0.5.0
 

@@ -64,6 +64,14 @@ pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
     };
     Some((g::FOLDER, tr("Open file location"), act))
 }
+pub fn start_pin(st: &State, id: &str) -> (char, &'static str, Act) {
+    if crate::views::start::is_pinned(st, id) {
+        (g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.into(), false))
+    } else {
+        (g::PIN, tr("Pin to Start"), Act::StartPin(id.into(), true))
+    }
+}
+
 /// What else can be done with an app: to run it, to have it at hand, to be rid of it.
 pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     let mut run = vec![];
@@ -74,9 +82,7 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     if let Some((family, _)) = id.split_once('!') {
         run.push((g::SETTINGS, tr("App settings"), Act::Url(format!("ms-settings:appsfeatures-app?{family}"))));
     }
-    let mut v = vec![];
-    let start = crate::views::start::is_pinned(st, id);
-    v.push(if start { (g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.into(), false)) } else { (g::PIN, tr("Pin to Start"), Act::StartPin(id.into(), true)) });
+    let mut v = vec![start_pin(st, id)];
     let bar = st.pins().iter().any(|p| p == id);
     v.push(if bar { (g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.into())) } else { (g::PIN, tr("Pin to the bar"), Act::Pin(id.into())) });
     let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
@@ -147,6 +153,17 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
             v.push(ranked(st, q, format!("app:{}", a.id), app_hit(st, &a.id, s + known)));
+        }
+    }
+    if q.chars().count() >= 3 {
+        let query = q.to_lowercase().replace('ё', "е");
+        let below_apps = v.iter().filter(|h| matches!(h.act, Act::Launch(_))).map(|h| h.score - 1).min().unwrap_or(450);
+        for (i, setting) in crate::views::settings::matches(st, q).iter().filter(|s| {
+            let title = s.title.to_lowercase().replace('ё', "е");
+            query.split_whitespace().all(|word| title.contains(word))
+        }).take(2).enumerate() {
+            let score = below_apps.min(450) - i as i32;
+            v.push(hit(&setting.title, &setting.path, IconRef::Glyph(g::SETTINGS), tr("Settings"), setting.act(), score));
         }
     }
     // A note hit never goes through ranked(): neither the query nor the title is a history key.
@@ -222,6 +239,26 @@ mod tests {
         st.apps = ["Notepad", "Notion", "Steam", "Calculator"].iter().map(|n| smooth_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), ..Default::default() }).collect();
         st
     }
+    #[test]
+    fn start_only_finds_settings_by_title() {
+        let st = state();
+        for q in ["no", "sh", "ша", "stopwatch"] {
+            assert!(!results(&st, q).iter().any(|h| matches!(h.act, Act::FindSetting(..))));
+        }
+        assert!(crate::views::settings::matches(&st, "stopwatch").iter().any(|s| s.title == "Timer and focus"));
+    }
+
+    #[test]
+    fn settings_follow_apps_and_take_at_most_two_rows() {
+        let mut st = state();
+        st.apps[0].name = "Shadow".into();
+        let hits = results(&st, "shadow");
+        let settings: Vec<_> = hits.iter().enumerate().filter(|(_, h)| matches!(h.act, Act::FindSetting(..))).collect();
+        assert!((1..=2).contains(&settings.len()));
+        assert!(hits.iter().position(|h| matches!(h.act, Act::Launch(_))).unwrap() < settings[0].0);
+        assert!(matches!(settings[0].1.act, Act::FindSetting(Page::Colors, _)));
+    }
+
     #[test]
     fn the_obvious_answer_comes_first() {
         let st = state();

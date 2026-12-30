@@ -1,7 +1,7 @@
 //! Notifications that other apps show.
 use crate::sqlite::Db;
 use crate::Post;
-use smooth_core::toast::{face, lines, link, reply, Face, Reply};
+use smooth_core::toast::{face, launch, lines, link, reply, Face, Reply};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::path::Path;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use windows::core::*;
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IIDFromString, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoAllowSetForegroundWindow, CoCreateInstance, CoInitializeEx, CoUninitialize, IIDFromString, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::UI::Notifications::{INotificationActivationCallback, NOTIFICATION_USER_INPUT_DATA};
 
@@ -38,6 +38,8 @@ pub enum Event {
     /// Everything there is, and which of it is new.
     All(Vec<Note>, Vec<u32>),
     Replied(u32, bool),
+    /// Whether the program that sent it has been told it was clicked.
+    Opened(Box<Note>, bool),
 }
 #[derive(Clone)]
 pub enum Cmd {
@@ -46,6 +48,8 @@ pub enum Cmd {
     Clear,
     /// Include the original target along with the id, in case Windows reused it.
     Reply(Box<Note>, String),
+    /// It was clicked: the program may know better what to show than its window.
+    Open(Box<Note>),
 }
 
 type Activators = HashMap<String, Option<GUID>>;
@@ -122,14 +126,51 @@ fn dispatch(id: u32, clsid: GUID, parts: [HSTRING; 4], post: Post<Event>) {
     }
 }
 
+/// Tell the program that its notification was clicked, the way Windows does it.
+fn click(note: Box<Note>, clsid: GUID, args: String, post: Post<Event>) {
+    let (done, back) = (post.clone(), note.clone());
+    let worker = std::thread::Builder::new().name("toast-click".into()).spawn(move || {
+        let (app, args) = (HSTRING::from(note.aumid.as_str()), HSTRING::from(args));
+        let ok = unsafe {
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+                let result = CoCreateInstance::<_, INotificationActivationCallback>(&clsid, None, CLSCTX_LOCAL_SERVER).and_then(|callback| {
+                    // Otherwise its window would only blink on the taskbar.
+                    let _ = CoAllowSetForegroundWindow(&callback, None);
+                    callback.Activate(&app, &args, &[])
+                });
+                CoUninitialize();
+                result.is_ok()
+            } else {
+                false
+            }
+        };
+        if ok {
+            // Its window needs a moment to come forward.
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        done(Event::Opened(note, ok));
+    });
+    if worker.is_err() {
+        post(Event::Opened(back, false));
+    }
+}
+
+const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
+fn list() -> Option<Db> {
+    let dir = std::env::var_os("LOCALAPPDATA")?;
+    Db::open(&Path::new(&dir).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))
+}
+/// The original text of one of them.
+fn words(id: u32) -> Option<String> {
+    list()?.rows(ONE, id as i64)?.pop()?.into_iter().next()
+}
+
 /// Read them from the list that Windows itself keeps. The official way to the words of a notification brings
 /// some builds of Windows 11 down, along with whoever asked, as soon as there are three of them. It also leaves
 /// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those
 /// from the last time.
 fn read(ids: &[u32], known: &[Note], cache: &mut Activators) -> Option<Vec<Note>> {
-    const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
-    let dir = std::env::var_os("LOCALAPPDATA")?;
-    let db = Db::open(&Path::new(&dir).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))?;
+    let db = list()?;
     let mut out = vec![];
     for id in ids {
         let Some([xml, sender, at]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 3]>::try_from(r).ok()) else { continue };
@@ -213,6 +254,23 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                     match target() {
                         Some((clsid, parts)) => dispatch(id, clsid, parts, post.clone()),
                         None => post(Event::Replied(id, false)),
+                    }
+                }
+                Ok(Cmd::Open(note)) => {
+                    let mut target = || -> Option<_> {
+                        if cfg!(test) || !last.contains(&note) || !allowed(l.GetAccessStatus()) {
+                            return None;
+                        }
+                        // Windows may have given the number to another one since.
+                        if read(&[note.id], &last, &mut cache)?.pop()? != *note {
+                            return None;
+                        }
+                        let args = launch(&words(note.id)?)?;
+                        Some((cache.entry(note.aumid.clone()).or_insert_with(|| activator(&note.aumid)).as_ref().copied()?, args))
+                    };
+                    match target() {
+                        Some((clsid, args)) => click(note, clsid, args, post.clone()),
+                        None => post(Event::Opened(note, false)),
                     }
                 }
                 Ok(Cmd::Remove(id)) => {

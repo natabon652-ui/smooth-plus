@@ -137,6 +137,37 @@ pub fn run(args: &[String]) -> Result<()> {
                 st.field = Some(Field::FolderName);
             }
         }
+        if has("marks-demo") {
+            apply_marks_demo(&gfx, &mut st);
+        }
+        if has("gpu-demo") {
+            if !st.cfg.bar.order.contains(&Island::Gpu) {
+                let at = st.cfg.bar.order.iter().position(|i| *i == Island::Memory).map_or(0, |i| i + 1);
+                st.cfg.bar.order.insert(at, Island::Gpu);
+            }
+            st.cfg.bar.show(Island::Gpu, true);
+        }
+        if has("no-heat") {
+            if let Some(g) = &mut st.gpu {
+                g.heat = None;
+            }
+        }
+        if has("gpu-hot") {
+            if let Some(g) = &mut st.gpu {
+                g.load = 0.94;
+                g.heat = Some(87.0);
+            }
+        }
+        if has("no-gpu") {
+            st.gpu = None;
+            st.gpu_load.clear();
+        }
+        match val("gpu") {
+            Some("load") => st.cfg.bar.gpu = smooth_core::config::GpuShows::Load,
+            Some("heat") => st.cfg.bar.gpu = smooth_core::config::GpuShows::Heat,
+            Some("both") => st.cfg.bar.gpu = smooth_core::config::GpuShows::Both,
+            _ => {}
+        }
         if has("downloads-demo") || args.first().is_some_and(|s| s == "downloads") {
             let folder = st.downloads.clone();
             st.transfers = vec![
@@ -422,13 +453,14 @@ pub fn run(args: &[String]) -> Result<()> {
             };
             return layers(&gfx, staged, icons, &dir, &names, scale);
         }
-        let Some(list) = pick(&mut st, name) else {
+        let Some(mut list) = pick(&mut st, name) else {
             eprintln!("unknown view: {name}");
             std::process::exit(2);
         };
         if name == "bar" {
             for mode in [
                 ("pill-toast-reply", "pill-toast-reply"),
+                ("pill-event", "pill-event"),
                 ("pill-toast", "pill-toast"),
                 ("pill-device-low", "pill-device-low"),
                 ("pill-reply-empty", "pill-reply-empty"),
@@ -451,6 +483,13 @@ pub fn run(args: &[String]) -> Result<()> {
             if let Some(t) = &mut st.toast {
                 t.timer = Countdown::fixed(frac);
             }
+        }
+        if name == "clips-qr" && has("long") {
+            let long = format!("https://example.com/very-long-link/{}", "a".repeat(1300));
+            st.stash.push(StashKind::Text(long), os::util::now(), None);
+            st.clips = st.stash.find(st.draft(Field::Clips), st.sort);
+            st.selected = st.newest();
+            st.qr_item = None;
         }
         // Off-screen check with a local PNG, without reading the user's clipboard or history.
         if let ("clips" | "clips-pictures", Some(sample)) = (name, val("ocr-sample")) {
@@ -477,6 +516,49 @@ pub fn run(args: &[String]) -> Result<()> {
             st.clips = st.stash.find_with_ocr(st.draft(Field::Clips), st.sort, enabled);
             st.selected = st.newest();
         }
+        if let Some(stage) = val("text").and_then(|v| {
+            use crate::jobs::ocr::TextStage;
+            match v {
+                "busy" => Some(TextStage::Busy),
+                "done" => Some(TextStage::Done),
+                "none" => Some(TextStage::Empty),
+                "failed" => Some(TextStage::Failed),
+                "changed" => Some(TextStage::Changed),
+                "nolang" => Some(TextStage::NoLanguage),
+                _ => None,
+            }
+        }) {
+            if name == "shot" {
+                if let Some(id) = st.shot.map(|s| s.id) {
+                    st.text_copy = Some(crate::jobs::ocr::TextCopy::preview(id, stage));
+                }
+            } else if matches!(name, "clips" | "clips-pictures") {
+                if name == "clips-pictures" {
+                    st.sort = Sort::All;
+                    st.clips = st.stash.find(st.draft(Field::Clips), st.sort);
+                }
+                if let Some((idx, &id)) = st.clips.iter().enumerate().find(|(_, id)| {
+                    st.stash.get(**id).is_some_and(|i| matches!(i.kind, StashKind::Image(_)))
+                }) {
+                    st.selected = idx;
+                    st.text_copy = Some(crate::jobs::ocr::TextCopy::preview(id, stage));
+                }
+            }
+        }
+        if let Some(What::Settings(p)) = list.first_mut() {
+            if let Some(q) = val("find") {
+                st.drafts.insert(Field::FindSetting, TextBox::new(q));
+                st.field = Some(Field::FindSetting);
+            } else if let Some(hit) = val("found").and_then(|q| views::settings::matches(&st, q).first().cloned()) {
+                *p = hit.page;
+                st.find.target.set(Some((*p, hit.row)));
+            }
+            if has("undo-demo") {
+                let mut before = st.cfg.clone();
+                before.look.shadow = !before.look.shadow;
+                st.undo.record(*p, None, before, st.cfg.clone(), Instant::now());
+            }
+        }
         // Settings further down.
         st.jump.set(val("scroll").and_then(|s| s.parse().ok()));
         let out = args.get(1).cloned().unwrap_or("out.png".into());
@@ -487,7 +569,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 number("nav-progress", if has("nav-open") { 1.0 } else { -1.0 }),
                 val("nav-hover").and_then(|v| v.parse().ok()),
                 val("nav-press").and_then(|v| v.parse().ok()),
-                (number("popup-ms", 500.0), has("popup-out")))?;
+                (number("popup-ms", 500.0), has("popup-out")), has("drop-demo"))?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
             for k in wanted {
                 let i = crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -610,6 +692,16 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             });
             What::Island(Island::Pill)
         }
+        "pill-event" => {
+            st.code = None;
+            let mut note = st.notes[0].clone();
+            note.id = 0;
+            note.title = tr("Team meeting").into();
+            note.body = smooth_core::event_reminders::body(st.today().at(870), 600, false, tr("Room 2"), st.h24());
+            let to = To::Event(st.today(), Some("https://meet.example.org".into()));
+            st.toast = Some(Toast::new(note, Instant::now(), Duration::from_secs(60), to));
+            What::Island(Island::Pill)
+        }
         "pill-device-low" => {
             st.code = None;
             st.toast = Some(Toast::new(
@@ -699,7 +791,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
             What::Update
         }
-        "clips" | "clips-pictures" | "clips-search" | "clips-empty" | "clips-pinned" | "clips-emoji" | "clips-emoji-search" | "shot" | "pill-shot" => {
+        "clips" | "clips-qr" | "clips-pictures" | "clips-search" | "clips-empty" | "clips-pinned" | "clips-emoji" | "clips-emoji-search" | "shot" | "pill-shot" => {
             copy(st);
             if name.ends_with("pictures") {
                 st.sort = Sort::Pictures;
@@ -729,6 +821,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             } else {
                 st.clips = st.stash.find(st.draft(Field::Clips), st.sort);
                 st.selected = st.newest();
+                if name == "clips-qr" {
+                    if let Some((idx, &id)) = st.clips.iter().enumerate().find(|(_, id)| {
+                        st.stash.get(**id).is_some_and(|i| i.link().is_some())
+                    }) {
+                        st.selected = idx;
+                        st.qr_item = Some(id);
+                    }
+                }
             }
             match name {
                 "shot" => What::Shot,
@@ -866,6 +966,11 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu-restart" => What::Menu(Menu::Session(Session::Restart)),
         "menu-shutdown" => What::Menu(Menu::Session(Session::ShutDown)),
         "menu-stash-clear" => What::Menu(Menu::StashClear),
+        "menu-stash" => {
+            copy(st);
+            let id = st.stash.items.iter().find(|i| matches!(i.kind, StashKind::Image(_))).map_or(1, |i| i.id);
+            What::Menu(Menu::Stash(id))
+        }
         "menu-notes-clear" => What::Menu(Menu::NotesClear),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
         "tip" => What::Tip("Visual Studio Code".into()),
@@ -1049,11 +1154,24 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             }
             let mut sprites = vec![];
             for (i, s) in out.sprites.iter().enumerate() {
-                let (w, h) = ((s.r.w * scale * 1.5).ceil() as u32, (s.r.h * scale * 1.5).ceil() as u32);
-                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| draw_sprite(p, &st.pal, &s.draw, p.area()))?;
+                let mark = out.marks.get(&s.key);
+                let edge = st.edge_on(ctx.monitor);
+                let badge = mark_badge_rect(s.r, scale, 1.0, Some((edge, edge.along(r.w, r.h))));
+                let bounds = if mark.is_some_and(|m| m.badge.is_some()) {
+                    let (x, y) = (s.r.x.min(badge.x), s.r.y.min(badge.y));
+                    rect(x, y, s.r.right().max(badge.right()) - x, s.r.bottom().max(badge.bottom()) - y)
+                } else { s.r };
+                let (w, h) = ((bounds.w * scale * 1.5).ceil() as u32, (bounds.h * scale * 1.5).ceil() as u32);
+                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| {
+                    let a = if bounds == s.r { p.area() } else { s.r.offset(-bounds.x, -bounds.y) };
+                    draw_sprite(p, &st.pal, &s.draw, a);
+                    if let Some(m) = mark {
+                        draw_icon_mark(p, &st.pal, m, a, badge.offset(-bounds.x, -bounds.y));
+                    }
+                })?;
                 let name = file(&format!("-{i}"));
                 os::image::save_png(&dir.join(&name), &Pixels { w, h, bgra })?;
-                sprites.push(serde_json::json!({ "key": s.key, "at": four(s.r), "file": name }));
+                sprites.push(serde_json::json!({ "key": s.key, "at": four(bounds), "file": name }));
             }
             let view = serde_json::json!({
                 "file": file(""), "at": four(r), "radius": views::radius(&st, &what, r.h, 1.0), "sprites": sprites,
@@ -1107,6 +1225,10 @@ fn shadow(p: &Painter, pal: &Palette, r: Rect, radius: f32) {
 
 /// One view the way the compositor would show it.
 pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
+    view_with_drop(p, st, ctx, w, r, false)
+}
+
+fn view_with_drop(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, drop_demo: bool) -> Out {
     let _scr = st.on_screen(ctx.monitor);
     let pal = st.pal_for(ctx.monitor, w);
     let mut out = Out::default();
@@ -1122,8 +1244,32 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
             }
         }
         out.parts.iter().for_each(|x| draw_part(p, &pal, x));
+        let edge = st.edge_on(ctx.monitor);
+        let target = drop_demo.then(|| out.sprites.iter().filter(|s| s.magnify).nth(2)).flatten();
         for s in &out.sprites {
-            draw_sprite(p, &pal, &s.draw, s.r);
+            let mut r = s.r;
+            if let Some(t) = target.filter(|_| s.magnify) {
+                let d = edge.along(r.cx() - t.r.cx(), r.cy() - t.r.cy()).abs();
+                let near = (1.0 - d / 92.0).max(0.0);
+                let k = 1.0 + (crate::surface::GROWTH - 1.0) * near * near * (3.0 - 2.0 * near);
+                r = r.center(r.w * k, r.h * k);
+            }
+            draw_sprite(p, &pal, &s.draw, r);
+            if let Some(m) = out.marks.get(&s.key) {
+                let area = p.area();
+                let badge = mark_badge_rect(s.r, p.scale, r.w / s.r.w, Some((edge, edge.along(area.w, area.h))));
+                draw_icon_mark(p, &pal, m, r, badge);
+            }
+        }
+        if let Some(t) = target {
+            let text = tr("Open with %1").replace("%1", &st.app_name(&t.key));
+            let width = p.measure(&text, 12.0, 500).ceil() + 42.0;
+            let distance = if edge.vertical() { width / 2.0 + 29.0 } else { 43.0 };
+            let (dx, dy) = edge.xy(0.0, if edge.far() { -distance } else { distance });
+            let r = t.r.center(width, 28.0).offset(dx, dy);
+            p.fill(r, 7.0, pal.solid);
+            p.icon(g::FILE, rect(r.x + 6.0, r.y, 22.0, r.h), 16.0, pal.accent);
+            p.text(&text, rect(r.x + 31.0, r.y, width - 36.0, r.h), Ui::style(12.0, 500, pal.text, smooth_compose::Align::Left));
         }
         if let Some((r, c)) = out.wave {
             for i in 0..5 {
@@ -1150,6 +1296,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
             p.clip(r);
             let mut scroll = st.jump.get().unwrap_or(0.0);
             if matches!(w, What::Settings(_)) {
+                if let Some(row) = out.found { scroll = row.cy() - r.h * 0.5; }
                 scroll = scroll.clamp(0.0, (h - r.h).max(0.0));
             }
             p.inner(rect(r.x, r.y - scroll, r.w, h), |p| {
@@ -1160,6 +1307,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
                 for s in &o.sprites {
                     draw_sprite(p, &pal, &s.draw, s.r);
                 }
+                if let Some(row) = out.found { p.fill(row, 12.0, pal.accent.alpha(0.25)); }
                 if let Some((r, q)) = o.ring {
                     p.fill(r, q, pal.glow.alpha(if pal.dark { 0.13 } else { 0.10 }));
                 }
@@ -1172,7 +1320,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f32), nav_progress: f32, nav_hover: Option<usize>, nav_press: Option<usize>, popup: (f32, bool)) -> Result<(u32, u32, Vec<u8>)> {
+fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f32), nav_progress: f32, nav_hover: Option<usize>, nav_press: Option<usize>, popup: (f32, bool), drop_demo: bool) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
     let monitor = st.monitor;
     let _scr = st.on_screen(monitor);
@@ -1193,7 +1341,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
         } else { (0.0, 1.0) };
         let (w, h) = match list.first() {
             // A notification or a code can extend farther into the screen than the resting column.
-            None if edge.vertical() => (islands.iter().map(|(_, r)| r.w + 40.0).fold(130.0, f32::max), ctx.h),
+            None if edge.vertical() => (islands.iter().map(|(_, r)| r.w + 40.0).fold(if drop_demo { 280.0 * ctx.zoom } else { 130.0 }, f32::max), ctx.h),
             None => (ctx.w, 130.0 * ctx.zoom.max(1.0)),
             Some(x) => {
                 let s = views::size(st, sh, ctx, x);
@@ -1219,7 +1367,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
                         smooth_compose::pane::draw_island(p, &ipal, r, radius);
                         p.zoomed(r, ctx.zoom, |p| {
                             let own = p.area();
-                            view(p, st, ctx.inside(ctx.zoom), &what, own);
+                            view_with_drop(p, st, ctx.inside(ctx.zoom), &what, own, drop_demo && i == Island::Apps);
                         });
                     }
                 }
@@ -1483,6 +1631,8 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy };
     st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953, 0.23), disk('D', "Games", 120, 1862, 0.04)], down: 1.4e6, up: 9.2e4 };
     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
+    st.gpu = Some(os::gpu::Gpu { name: "NVIDIA GeForce RTX 4070".into(), load: 0.42, used: (2.8 * GB as f64) as u64, total: 8 * GB, heat: Some(68.0) });
+    st.gpu_load = (0..60).map(|i| 0.28 + 0.22 * (i as f32 * 0.28).sin().abs() + if i % 11 == 0 { 0.18 } else { 0.0 }).collect();
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
         .iter()
@@ -1516,9 +1666,9 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     }
     st.stash.items[1].pinned = true;
     st.todos = [("Send the invoice", false), ("Water the plants", false), ("Book train tickets", true)].iter().map(|t| Todo { text: t.0.into(), done: t.1, day }).collect();
-    let ev = |t: &str, place: &str, d: i64, m: i64, len: i64| Event { title: t.into(), place: place.into(), start: day.add(d).at(m), end: day.add(d).at(m + len), all_day: false };
+    let ev = |t: &str, place: &str, d: i64, m: i64, len: i64| Event { reminder: Default::default(), title: t.into(), place: place.into(), start: day.add(d).at(m), end: day.add(d).at(m + len), all_day: false };
     st.events = vec![ev("Design review", "Small room", 0, 990, 45), ev("Dinner with Ola", "", 0, 1140, 90), ev("Dentist", "", 2, 600, 30), ev("Release day", "", 4, 540, 60)];
-    st.own = vec![OwnEvent { title: "Call the bank".into(), start: day.at(17 * 60 + 30) }];
+    st.own = vec![OwnEvent { all_day: None, title: "Call the bank".into(), start: day.at(17 * 60 + 30) }];
     st.weather = Some(Weather {
         temp: 17.0,
         feels: 15.4,
@@ -2235,6 +2385,207 @@ fn shot_pill_has_dismiss_button_clear_of_picture_on_all_edges() -> Result<()> {
             assert_eq!(pic_spot.take, st.shot.map(|s| s.id));
         }
     }
+    Ok(())
+}
+
+/// Draw a small unread-count badge picture (like Discord's red circle with a number).
+fn demo_badge(gfx: &Gfx, text: &str) -> Option<Arc<Pixels>> {
+    let bgra = gfx
+        .offscreen(32, 32, 2.0, |p| {
+            p.exactly(|p| {
+                p.circle(8.0, 8.0, 6.0, rgb(0xf23f42));
+                p.text(text, rect(0.0, -0.5, 16.0, 16.0), Ui::style(7.5, 700, Color::WHITE, smooth_compose::Align::Center));
+            });
+        })
+        .ok()?;
+    Some(Arc::new(Pixels { w: 32, h: 32, bgra }))
+}
+
+fn apply_marks_demo(gfx: &Gfx, st: &mut State) {
+    use os::tray::{Mark, Progress::*};
+    for (i, t) in st.tasks.iter_mut().take(5).enumerate() {
+        if t.windows.is_empty() {
+            let h = (i * 10) as isize + 1;
+            t.windows.push(h);
+            st.owner.insert(h, t.id.clone());
+            st.wins.push(os::wins::Win {
+                hwnd: h,
+                title: t.id.clone(),
+                aumid: t.id.clone(),
+                exe: String::new(),
+                pid: 1,
+                minimized: false,
+                monitor: 1,
+            });
+        }
+    }
+    let hwnds: Vec<isize> = st.tasks.iter().take(5).filter_map(|t| t.windows.first().copied()).collect();
+    if hwnds.len() >= 5 {
+        st.marks = vec![
+            Mark { hwnd: hwnds[0], progress: None, badge: demo_badge(gfx, "9+") },
+            Mark { hwnd: hwnds[1], progress: Some(Going(0.45)), badge: None },
+            Mark { hwnd: hwnds[2], progress: Some(Paused(0.7)), badge: None },
+            Mark { hwnd: hwnds[3], progress: Some(Failed(0.3)), badge: None },
+            Mark { hwnd: hwnds[4], progress: Some(Busy), badge: None },
+        ];
+    }
+}
+
+#[test]
+fn app_marks_render_respect_setting_update_tips_and_animate_in_compositor() -> Result<()> {
+    use crate::surface::{Cx, Surface};
+    use os::tray::{Mark, Progress::*};
+    use smooth_compose::{glass::Shade, parts::Lens, Backdrop, GlassStyle};
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = &Gfx::new()?;
+    let sh = &gfx.shared;
+
+    // 1. Turning bar.marks off yields a pixel-for-pixel identical bar image to having no marks,
+    // and removes progress percentages from tooltips.
+    for edge in Edge::ALL {
+        let mut clean = demo(true, None, None);
+        clean.cfg.bar.edge = *edge;
+        let mut marked = demo(true, None, None);
+        marked.cfg.bar.edge = *edge;
+        apply_marks_demo(gfx, &mut marked);
+        // Keep the same window list in `clean` so only marks differ.
+        clean.tasks = marked.tasks.clone();
+        clean.owner = marked.owner.clone();
+        clean.wins = marked.wins.clone();
+        let (_, _, px_clean) = paint(gfx, &clean, &[], 1.0, (1920.0, 1080.0), -1.0, None, None, (500.0, false), false)?;
+        let (_, _, px_on) = paint(gfx, &marked, &[], 1.0, (1920.0, 1080.0), -1.0, None, None, (500.0, false), false)?;
+        assert_ne!(px_clean, px_on, "{edge:?}: marks-demo must visibly draw marks");
+        marked.cfg.bar.marks = false;
+        let (_, _, px_off) = paint(gfx, &marked, &[], 1.0, (1920.0, 1080.0), -1.0, None, None, (500.0, false), false)?;
+        assert_eq!(px_clean, px_off, "{edge:?}: bar.marks = false must match clean bar pixel-for-pixel");
+    }
+
+    // 2. Verify tooltips and More apps (Widget(Island::Apps)) across themes, edges and icon styles.
+    for dark in [true, false] {
+        for one_shape in [true, false] {
+            for edge in Edge::ALL {
+                let mut st = demo(dark, None, None);
+                st.cfg.bar.edge = *edge;
+                st.cfg.bar.one_shape = one_shape;
+                apply_marks_demo(gfx, &mut st);
+                let ctx = Ctx { apps: 10, monitor: st.monitor, w: 1920.0, h: 1080.0, zoom: 1.0 };
+                let (w, h) = views::bar::size(&st, sh, ctx, Island::Apps);
+                let mut out = Out::default();
+                gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    views::bar::draw(&mut ui, Island::Apps);
+                    out = ui.out;
+                })?;
+                assert_eq!(out.marks.len(), 5, "{edge:?} dark={dark} one_shape={one_shape}");
+                let tip_for = |i: usize| {
+                    let id = &st.tasks[i].id;
+                    out.spots.iter().find(|s| s.drag.as_deref() == Some(id.as_str())).and_then(|s| s.tip.clone()).unwrap()
+                };
+                assert_eq!(tip_for(0), "Explorer");
+                assert_eq!(tip_for(1), "Notepad · 45%");
+                assert_eq!(tip_for(2), "Calculator · 70%");
+                assert_eq!(tip_for(3), "Paint · 30%");
+                assert_eq!(tip_for(4), "Terminal");
+                // Progress stays inside the icon. The badge extends into the island padding.
+                for s in &out.sprites {
+                    if let Some(m) = out.marks.get(&s.key) {
+                        if m.progress.is_some() {
+                            let b = mark_bar_rect(s.r);
+                            assert!(b.x >= s.r.x && b.right() <= s.r.right() && b.y >= s.r.y && b.bottom() <= s.r.bottom());
+                        }
+                        if m.badge.is_some() {
+                            let b = mark_badge_rect(s.r, 1.0, 1.0, Some((*edge, edge.along(w, h))));
+                            assert!(b.x >= 0.0 && b.right() <= w && b.y >= 0.0 && b.bottom() <= h);
+                            assert!(b.y < s.r.y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. More apps popup (Widget(Island::Apps)) draws marks and exposes progress tooltip when known.
+    {
+        let mut st = demo(true, None, None);
+        apply_marks_demo(gfx, &mut st);
+        st.marks[1].badge = demo_badge(gfx, "9+");
+        // Force apps 1.. into the overflow popup (`ctx.apps = 1`).
+        let ctx = Ctx { apps: 1, monitor: st.monitor, w: 1920.0, h: 1080.0, zoom: 1.0 };
+        let what = What::Widget(Island::Apps);
+        let (w, h) = views::size(&st, sh, ctx, &what);
+        let mut out = Out::default();
+        let px_on = gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            views::draw(&mut ui, &what);
+            out = ui.out;
+        })?;
+        assert!(out.spots.iter().any(|s| s.tip.as_deref() == Some("Notepad · 45%")));
+        assert!(out.spots.iter().any(|s| s.tip.as_deref() == Some("Calculator · 70%")));
+        st.cfg.bar.marks = false;
+        let mut out_off = Out::default();
+        let px_off = gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            views::draw(&mut ui, &what);
+            out_off = ui.out;
+        })?;
+        assert_ne!(px_on, px_off);
+        assert!(out_off.spots.iter().all(|s| s.tip.is_none()));
+    }
+
+    // 4. Exercise live compositor Surface: fast-path topic::MARKS updates, Busy pause/resume, smooth removal, and settings toggle.
+    let mut st = demo(true, None, None);
+    apply_marks_demo(gfx, &mut st);
+    let lens = Lens::new(gfx)?;
+    let style = GlassStyle::new(gfx, Backdrop::Solid, 1.0, Shade { on: false, strength: 1.0, soft: 0.5 })?;
+    let ctx = Ctx { apps: 10, monitor: st.monitor, w: 1920.0, h: 1080.0, zoom: 1.0 };
+    let what = What::Island(Island::Apps);
+    let sz = views::bar::size(&st, sh, ctx, Island::Apps);
+    let r = rect(400.0, 8.0, sz.0, sz.1);
+    let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+    let mut surf = Surface::new(&cx, &style, (1920.0, 1080.0), &what, r, (0.5, 0.0), 0.0)?;
+    assert_eq!(surf.page.out.marks.len(), 5);
+    assert_eq!(views::topics(&what) & views::topic::MARKS, views::topic::MARKS);
+    assert_eq!(views::topics(&What::Island(Island::Status)) & views::topic::MARKS, 0);
+    assert_eq!(views::topics(&What::Island(Island::Pill)) & views::topic::MARKS, 0);
+
+    // Pause and resume Busy compositor animations cleanly.
+    surf.page.sync_marks(false, cx.motion);
+    surf.page.sync_marks(true, cx.motion);
+
+    // Fast-path topic::MARKS update transitions progress smoothly and updates tooltip.
+    let h1 = st.tasks[1].windows[0];
+    st.marks[1] = Mark { hwnd: h1, progress: Some(Going(0.82)), badge: None };
+    let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+    surf.update(&cx, &style, &what, r, views::topic::MARKS, cx.motion.follow())?;
+    let tip = surf.page.out.spots.iter().find(|s| s.drag.as_deref() == Some(st.tasks[1].id.as_str())).and_then(|s| s.tip.clone());
+    assert_eq!(tip.as_deref(), Some("Notepad · 82%"));
+
+    // Turning bar.marks off removes every mark smoothly and settles cleanly.
+    st.cfg.bar.marks = false;
+    let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+    surf.update(&cx, &style, &what, r, views::topic::MARKS, cx.motion.follow())?;
+    assert!(surf.page.out.marks.is_empty());
+    assert!(surf.tick(Instant::now() + Duration::from_secs(2)).is_none());
+
+    // 5. Settings page `Icons` exposes the toggle next to `bar.peek` and Russian translation exists.
+    assert!(smooth_core::i18n::known("Message counts and download progress on icons"));
+    let settings_st = demo(true, None, None);
+    for term in ["уведомления", "счётчик", "кружок", "сообщения", "badge", "notifications"] {
+        assert!(views::settings::matches(&settings_st, term).iter().any(|s| s.title == tr("Message counts and download progress on icons")), "{term}");
+    }
+    let mut settings_spots = vec![];
+    gfx.offscreen(840, 960, 1.0, |p| {
+        let mut ui = Ui::new(p, &settings_st, ctx);
+        views::settings::body(&mut ui, Page::Icons);
+        settings_spots = ui.out.spots;
+    })?;
+    let peek_pos = settings_spots.iter().position(|s| s.label == tr("Show the whole window when pointing at its picture")).expect("peek toggle");
+    let marks_pos = settings_spots.iter().position(|s| s.label == tr("Message counts and download progress on icons")).expect("marks toggle");
+    assert_eq!(marks_pos, peek_pos + 1);
+    assert!(matches!(settings_spots[marks_pos].role, Role::Toggle(true)));
     Ok(())
 }
 

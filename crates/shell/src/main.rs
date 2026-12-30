@@ -7,8 +7,10 @@ mod clicks;
 mod clips;
 mod discord;
 mod drop;
+mod drops;
 mod guard;
 mod helper;
+mod history;
 mod icons;
 mod input;
 mod install;
@@ -107,7 +109,7 @@ fn main() {
     smooth_core::i18n::set_russian(util::system_look().russian);
     match first {
         "" if install::is_setup() => end(install::setup()),
-        "" | "--try" => run(first == "--try"),
+        "" | "--try" | install::AT_LOGON => run(first),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");
@@ -161,9 +163,12 @@ fn reload() {
     let _ = std::process::Command::new(&exe).spawn();
 }
 
-fn run(trial: bool) {
+fn run(first: &str) {
+    let trial = first == "--try";
     let since = Instant::now();
     while !guard::alone() {
+        // Two entries can start it with Windows: the second one leaves the first alone.
+        if first == install::AT_LOGON { return; }
         // The other copy may be about to end. Then this one takes its place.
         match win::call(win::Call::Show) {
             Some(pid) if !guard::ended(pid, Duration::from_millis(1500)) => return,
@@ -184,6 +189,9 @@ fn run(trial: bool) {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
         guard::start();
+        if !hands_off {
+            install::renew_autostart();
+        }
     }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {

@@ -39,6 +39,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
         }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
+            Island::Gpu => gpu_size(st),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Sound => (384.0, (PAD * 2.0 + 34.0 + 38.0 + 12.0 + 28.0 + sound_list(st)).min(max).min(520.0)),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
@@ -67,6 +68,15 @@ fn sound_list(st: &State) -> f32 {
     } else {
         super::quick::session_height(st)
     }
+}
+
+fn gpu_size(st: &State) -> (f32, f32) {
+    let Some(g) = &st.gpu else {
+        return (340.0, PAD * 2.0 + 30.0 + 96.0);
+    };
+    let name = if g.name.is_empty() { 0.0 } else { 26.0 };
+    let heat = if g.heat.is_some_and(f32::is_finite) { 10.0 + 46.0 } else { 0.0 };
+    (340.0, PAD * 2.0 + 30.0 + name + 80.0 + 10.0 + 64.0 + heat)
 }
 
 fn title(ui: &mut Ui, a: &mut Rect, s: &str, right: &str) {
@@ -119,6 +129,59 @@ pub fn draw(ui: &mut Ui, w: &What) {
             }
             ui.p.chart(r, &h, 2.0, load_color(&c, st.stats.cpu), true);
             top(ui, a, false);
+        }
+        Island::Gpu => {
+            title(ui, &mut a, tr("Graphics card"), "");
+            let Some(g) = &st.gpu else {
+                ui.empty(a, g::GPU, tr("No graphics card"), tr("Windows reports no graphics card"));
+                return;
+            };
+            if !g.name.is_empty() {
+                ui.text(&g.name, a.cut_top(18.0), 12.5, 400, c.dim);
+                a.cut_top(8.0);
+            }
+            let mut r = a.cut_top(80.0);
+            a.cut_top(10.0);
+            ui.card(r);
+            r = r.inset(14.0, 12.0);
+            let left = r.cut_left(86.0);
+            ui.text(&percent(g.load), rect(left.x, left.y + 4.0, left.w, 32.0), 26.0, 600, c.text);
+            ui.text(tr("Load"), rect(left.x, left.y + 36.0, left.w, 16.0), 11.5, 400, c.dim);
+            let mut h: Vec<f32> = st.gpu_load.iter().copied().collect();
+            if h.is_empty() {
+                h.push(g.load);
+            }
+            while h.len() < 60 {
+                h.insert(0, 0.0);
+            }
+            ui.p.chart(r, &h, 2.0, load_color(&c, g.load), true);
+
+            let mem_card = a.cut_top(64.0);
+            ui.card(mem_card);
+            let mut q = mem_card.inset(14.0, 11.0);
+            let mut row = q.cut_top(20.0);
+            let mem = gpu_memory_text(g.used, g.total);
+            let mw = ui.p.measure(&mem, 12.5, 400) + 4.0;
+            ui.right(&mem, row.cut_right(mw), 12.5, 400, c.dim);
+            ui.text(tr("Memory"), row, 13.0, 600, c.text);
+            let b = rect(q.x, q.bottom() - 10.0, q.w, 7.0);
+            let v = if g.total > 0 { (g.used as f32 / g.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+            ui.p.fill(b, 3.5, c.track);
+            if v > 0.0 {
+                ui.p.fill(rect(b.x, b.y, (b.w * v).max(7.0), b.h), 3.5, load_color(&c, v));
+            }
+
+            if let Some(t) = g.heat.filter(|t| t.is_finite()) {
+                a.cut_top(10.0);
+                let heat_card = a.cut_top(46.0);
+                ui.card(heat_card);
+                let mut q = heat_card.inset(14.0, 0.0);
+                let hot = t >= GPU_HOT;
+                let temp = gpu_heat(t);
+                let tw = ui.p.measure(&temp, 15.0, 600) + 4.0;
+                ui.right(&temp, q.cut_right(tw), 15.0, 600, if hot { c.warn } else { c.text });
+                ui.text(tr("Temperature"), q, 13.0, 600, c.text);
+            }
         }
         Island::Network => {
             title(ui, &mut a, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
@@ -216,9 +279,18 @@ pub fn draw(ui: &mut Ui, w: &What) {
             for (n, t) in rest.iter().enumerate() {
                 let r = rect(12.0 + (n % 5) as f32 * 84.0, 12.0 + (n / 5) as f32 * 86.0, 84.0, 86.0).inset(2.0, 2.0);
                 let name = st.app_name(&t.id);
+                let mark = st.icon_mark(t);
+                let tip = app_tip(&name, mark.as_ref().and_then(|m| m.progress));
                 let s = ui.spot(r, &name, 14.0, Act::App(t.id.clone()));
                 s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-                ui.tile(&t.id, rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0));
+                if tip != name {
+                    s.tip = Some(tip);
+                }
+                let icon_r = rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0);
+                ui.tile(&t.id, icon_r);
+                if let Some(m) = &mark {
+                    draw_icon_mark(ui.p, &c, m, icon_r, mark_badge_rect(icon_r, ui.p.scale, 1.0, None));
+                }
                 ui.center(&name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 400, c.text);
                 if !t.windows.is_empty() {
                     let col = if st.alert(t) { c.warn } else { c.accent };
@@ -955,5 +1027,27 @@ mod tests {
         assert_eq!(sorted_folder_items(&st).iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b.txt", "a.txt", "Alpha"]);
         st.cfg.bar.folder_sort = FolderSort::Name;
         assert_eq!(sorted_folder_items(&st).iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Alpha", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn gpu_widget_size_adapts_to_heat_and_missing_card() {
+        let mut st = example();
+        let ctx = Ctx { w: 1920.0, h: 1080.0, monitor: 1, apps: 4, zoom: 1.0 };
+        let what = What::Widget(Island::Gpu);
+        let no_card = size(&st, ctx, &what);
+        st.gpu = Some(smooth_platform::gpu::Gpu {
+            name: "NVIDIA GeForce RTX 4070".into(),
+            load: 0.42,
+            used: 3 << 30,
+            total: 8 << 30,
+            heat: None,
+        });
+        let no_heat = size(&st, ctx, &what);
+        st.gpu.as_mut().unwrap().heat = Some(68.0);
+        let full = size(&st, ctx, &what);
+        assert_eq!(no_card.0, 340.0);
+        assert!(no_card.1 < no_heat.1);
+        assert!(no_heat.1 < full.1);
+        assert_eq!(full.1 - no_heat.1, 56.0);
     }
 }

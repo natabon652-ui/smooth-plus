@@ -35,10 +35,33 @@ pub fn autostart() -> bool {
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
     !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
 }
+/// Tells a start with Windows from one by hand: only the latter asks a running bar for its settings.
+pub const AT_LOGON: &str = "--autostart";
+fn run_line(exe: &Path) -> String {
+    format!("\"{}\" {AT_LOGON}", exe.display())
+}
+/// The entry that versions up to 0.1.1 wrote for this very program, in the new form.
+fn renewed(line: &str, exe: &Path) -> Option<String> {
+    line.trim().trim_matches('"').eq_ignore_ascii_case(&exe.display().to_string()).then(|| run_line(exe))
+}
+pub fn renew_autostart() {
+    // Task Manager's switch stays as it is.
+    if let Some(line) = util::reg_text(HKEY_CURRENT_USER, RUN, APP).and_then(|l| renewed(&l, &exe())) {
+        let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &line);
+    }
+}
+#[test]
+fn only_our_own_old_entry_is_renewed() {
+    let exe = Path::new(r"E:\a b\smooth.exe");
+    let new = "\"E:\\a b\\smooth.exe\" --autostart";
+    assert_eq!(renewed("\"E:\\a b\\smooth.exe\"", exe).as_deref(), Some(new));
+    assert_eq!(renewed(new, exe), None);
+    assert_eq!(renewed("\"E:\\other\\smooth.exe\"", exe), None);
+}
 pub fn set_autostart(on: bool) -> Done {
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &run_line(&exe()))
     } else {
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
         Ok(())

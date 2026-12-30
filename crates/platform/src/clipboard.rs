@@ -42,6 +42,14 @@ impl Drop for Open {
 pub fn owner() -> isize {
     unsafe { GetClipboardOwner() }.map_or(0, crate::util::id)
 }
+/// Windows clipboard sequence number; increments whenever any program changes the clipboard.
+pub fn sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+/// Whether the clipboard has not changed between two sequence readings. Zero means unknown.
+pub fn sequence_unchanged(before: u32, now: u32) -> bool {
+    before == 0 || now == 0 || before == now
+}
 /// The program that window belongs to, if it can be told.
 pub fn owner_program() -> Option<String> {
     let h = unsafe { GetClipboardOwner() }.ok()?;
@@ -223,9 +231,15 @@ fn put(format: u32, data: &[u8]) -> bool {
         SetClipboardData(format, Some(HANDLE(g.0))).is_ok()
     }
 }
-pub fn write(owner: isize, c: &Clip) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteChecked {
+    Written,
+    Changed,
+    Failed,
+}
+
+fn write_open(c: &Clip) -> bool {
     unsafe {
-        let Some(_open) = Open::new(owner) else { return false };
         let _ = EmptyClipboard();
         match c {
             Clip::Text(t) => put(CF_UNICODETEXT.0 as u32, &t.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>()),
@@ -247,6 +261,21 @@ pub fn write(owner: isize, c: &Clip) -> bool {
     }
 }
 
+pub fn write(owner: isize, c: &Clip) -> bool {
+    let Some(_open) = Open::new(owner) else { return false };
+    write_open(c)
+}
+
+/// Write `c` only if the clipboard sequence number still matches `expected`.
+/// Checked while holding the clipboard open so a newer user copy is never overwritten.
+pub fn write_if_unchanged(owner: isize, expected: u32, c: &Clip) -> WriteChecked {
+    let Some(_open) = Open::new(owner) else { return WriteChecked::Failed };
+    if !sequence_unchanged(expected, sequence()) {
+        return WriteChecked::Changed;
+    }
+    if write_open(c) { WriteChecked::Written } else { WriteChecked::Failed }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +288,14 @@ mod tests {
         let want = [[255, 255, 255, 255], [127, 127, 255, 255], [255, 0, 0, 255]];
         assert_eq!((back.w, back.h), (3, 2));
         assert_eq!(back.bgra, want.into_iter().chain([[0, 0, 0, 255]; 3]).flatten().collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn clipboard_sequence_comparison_detects_changes() {
+        assert!(sequence_unchanged(42, 42));
+        assert!(!sequence_unchanged(42, 43));
+        assert!(!sequence_unchanged(u32::MAX, 1));
+        assert!(sequence_unchanged(0, 42));
+        assert!(sequence_unchanged(42, 0));
     }
 }

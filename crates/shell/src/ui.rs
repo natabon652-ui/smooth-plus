@@ -44,6 +44,9 @@ pub mod g {
     pub const DOWN: char = '\u{E70D}';
     pub const UP: char = '\u{E70E}';
     pub const BACK: char = '\u{E72B}';
+    pub const UNDO: char = '\u{E7A7}';
+    pub const REDO: char = '\u{E7A6}';
+    pub const HEART: char = '\u{EB52}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const FILE: char = '\u{E8A5}';
     pub const GLOBE: char = '\u{E774}';
@@ -57,6 +60,7 @@ pub mod g {
     pub const TIMER: char = '\u{E916}';
     pub const CLOCK: char = '\u{E823}';
     pub const CPU: char = '\u{E950}';
+    pub const GPU: char = '\u{F211}';
     pub const MEMORY: char = '\u{EEA0}';
     pub const DISK: char = '\u{EDA2}';
     pub const NETWORK: char = '\u{E968}';
@@ -71,6 +75,7 @@ pub mod g {
     pub const APPS: char = '\u{E71D}';
     pub const INFO: char = '\u{E946}';
     pub const LINK: char = '\u{E71B}';
+    pub const QR: char = '\u{ED14}';
     pub const SHIELD: char = '\u{EA18}';
     pub const PICTURE: char = '\u{E8B9}';
     pub const TEXT: char = '\u{E8D2}';
@@ -209,6 +214,18 @@ impl PartialEq for Drawn {
     }
 }
 
+/// Taskbar badge and progress bar attached to an app icon sprite.
+#[derive(Clone)]
+pub struct IconMark {
+    pub progress: Option<smooth_platform::tray::Progress>,
+    pub badge: Option<Rc<Bitmap>>,
+}
+impl PartialEq for IconMark {
+    fn eq(&self, o: &Self) -> bool {
+        self.progress == o.progress && same_opt_bmp(&self.badge, &o.badge)
+    }
+}
+
 /// Circular countdown ring around a toast's close button, animated in the compositor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CountdownSpec {
@@ -230,7 +247,10 @@ pub struct Out {
     pub caret: Option<Rect>,
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
+    pub found: Option<Rect>,
     pub sprites: Vec<Sprite>,
+    /// Taskbar marks (badge and progress bar) attached to sprites, keyed by `Sprite::key`.
+    pub marks: std::collections::HashMap<String, IconMark>,
     pub parts: Vec<Part>,
     pub wave: Option<(Rect, Color)>,
     /// Round cover or note, rotated by the compositor when playing.
@@ -341,9 +361,9 @@ impl<'a, 'p> Ui<'a, 'p> {
             Kind::Normal => (self.c.track, self.c.text),
             Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
         };
-        let q = (r.h / 2.0).min(14.0);
+        let q = if self.sculpted && kind != Kind::Quiet { 11.0 } else { (r.h / 2.0).min(14.0) };
         if self.sculpted && kind != Kind::Quiet {
-            relief(self.p, r, 11.0, bg, self.c.dark, false);
+            relief(self.p, r, q, bg, self.c.dark, false);
         } else {
             self.p.fill(r, q, bg);
         }
@@ -361,10 +381,12 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.spot(r, label, q, act)
     }
     /// The whole row is interactive. Padding positions only the switch itself.
-    pub fn toggle(&mut self, r: Rect, pad: f32, radius: f32, on: bool, label: &str, act: Act) {
+    pub fn toggle(&mut self, r: Rect, pad: f32, radius: f32, on: bool, label: &str, act: Act) -> &mut Spot {
         let (w, h) = if self.sculpted { (60.0, 31.0) } else { (42.0, 24.0) };
         self.knob(rect(r.right() - pad - w, r.cy() - h / 2.0, w, h), on, label);
-        self.spot(r, label, radius, act).role = Role::Toggle(on);
+        let s = self.spot(r, label, radius, act);
+        s.role = Role::Toggle(on);
+        s
     }
     /// The switch itself, as large as `t`.
     pub fn knob(&mut self, t: Rect, on: bool, label: &str) {
@@ -457,11 +479,19 @@ impl<'a, 'p> Ui<'a, 'p> {
         let marked = t.selection();
         let marked = (marked.0 != marked.1).then(|| (x(marked.0), x(marked.1)));
         // Keep the caret in view.
-        let shift = (caret - a.w + 4.0).max(0.0);
+        let folder = f == Field::FolderName;
+        let shift = (caret - a.w + if folder { 0.0 } else { 4.0 }).max(0.0);
         self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
         self.p.clip(a.inset(-1.0, 0.0));
         if let Some((l, r)) = marked.filter(|_| on) {
-            self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
+            let (left, right, h) = if folder {
+                ((l - shift).max(0.0), (r - shift).min(a.w), (size * 1.5).min(a.h - 4.0))
+            } else {
+                (l - shift, r - shift, size * 1.5)
+            };
+            if right > left {
+                self.p.fill(rect(a.x + left, a.cy() - h / 2.0, right - left, h), 4.0, self.c.accent.alpha(0.35));
+            }
         }
         if !shown.is_empty() {
             self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
@@ -683,6 +713,16 @@ pub fn draw_part(p: &mut Painter, c: &Palette, part: &Part) {
     }
 }
 
+/// What stays behind for a moment when the icons leave a folder.
+pub fn folder_plate(p: &Painter, c: &Palette, r: Rect, label: Option<&str>) -> Rect {
+    let back = crate::views::start::folder_back(r);
+    p.fill(back, 12.0, c.track);
+    if let Some(name) = label {
+        p.text(name, rect(r.x + 9.0, r.bottom() - 31.0, r.w - 18.0, 20.0), Ui::style(12.0, 400, c.text, Align::Center));
+    }
+    back
+}
+
 pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
     match d {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
@@ -707,9 +747,9 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
                 p.fill(pic, 11.0, c.track);
             } else {
                 if *preview_folder {
-                    let back = rect(q.cx() - 24.0, q.y + 8.0, 48.0, 48.0);
+                    let back = crate::views::start::folder_back(r);
                     p.fill(back, 12.0, c.track);
-                    let mr = rect(back.x + 6.0, back.y + 6.0, 17.0, 17.0);
+                    let mr = crate::views::start::folder_slot(back, 0);
                     match icon {
                         Some(b) => p.image_fit(b, mr, 1.0),
                         None => letter(p, c, name, mr),
@@ -724,22 +764,17 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
             }
         }
         Drawn::FolderTile { name, icons, lifted, editing } => {
-            let q = r.inset(4.0, 3.0);
-            let back = rect(q.cx() - 24.0, q.y + 8.0, 48.0, 48.0);
-            p.fill(back, 12.0, c.track);
+            let back = folder_plate(p, c, r, (!*lifted && !*editing).then_some(name));
             if !*lifted {
                 if icons.is_empty() {
                     p.icon(g::FOLDER, back, 24.0, c.dim);
                 }
                 for (n, (ico, app_name)) in icons.iter().take(4).enumerate() {
-                    let mr = rect(back.x + 6.0 + (n % 2) as f32 * 19.0, back.y + 6.0 + (n / 2) as f32 * 19.0, 17.0, 17.0);
+                    let mr = crate::views::start::folder_slot(back, n);
                     match ico {
                         Some(b) => p.image_fit(b, mr, 1.0),
                         None => letter(p, c, app_name, mr),
                     }
-                }
-                if !*editing {
-                    p.text(name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), Ui::style(12.0, 400, c.text, Align::Center));
                 }
             }
         }
@@ -825,6 +860,131 @@ pub fn draw_record(p: &Painter, c: &Palette, art: &RecordArt, r: Rect) {
         let center = if c.dark { c.solid.mix(Color::BLACK, 0.35) } else { c.solid };
         p.circle(disc.cx(), disc.cy(), hole, center);
     });
+}
+
+/// Progress bar bounds inside an app icon `r` (in DIPs), sitting cleanly inside the icon's bottom shape.
+pub fn mark_bar_rect(r: Rect) -> Rect {
+    let s = r.w.min(r.h);
+    let h = (s * 0.115).clamp(2.5, 4.0);
+    let inset_x = (s * 0.12).max(2.0);
+    let inset_b = (s * 0.06).max(1.2);
+    let w = (r.w - inset_x * 2.0).max(h);
+    rect(r.x + (r.w - w) / 2.0, r.bottom() - inset_b - h, w, h)
+}
+
+const RIM: f32 = 0.6;
+pub const BADGE_END: f32 = 17.0;
+
+/// Outer bounds including the rim. Keep the visible picture at least 14 physical pixels.
+pub fn mark_badge_rect(r: Rect, k: f32, zoom: f32, bar: Option<(smooth_core::config::Edge, f32)>) -> Rect {
+    use crate::views::bar::{H, SLOT};
+    use smooth_core::config::Edge;
+    let icon = r.w.min(r.h);
+    let diameter = ((12.0 + icon * 0.15).max(14.0 / k) * zoom).min(26.0);
+    let q = diameter * 0.5 + RIM;
+    let corner = icon * zoom * 0.5 - diameter * 0.1;
+    let (x, y) = if let Some((edge, length)) = bar {
+        // Leave space for a fully magnified neighbour and the rounded ends of the glass.
+        let reach = corner.min(SLOT - icon * crate::surface::GROWTH * 0.5 - q - 1.0);
+        let along = edge.along(r.cx(), r.cy()) + if edge.vertical() { -reach } else { reach };
+        // The left bar has its running indicator on the right, so mirror the badge.
+        let near = (H * 0.5 - 1.0 - corner).max(q + 2.0);
+        let across = if edge == Edge::Right { H - near } else { near };
+        edge.xy(along.clamp(BADGE_END, (length - BADGE_END).max(BADGE_END)), across)
+    } else {
+        (r.cx() + corner, r.cy() - corner)
+    };
+    rect(x - q, y - q, q * 2.0, q * 2.0)
+}
+
+#[test]
+fn badge_fits_glass_and_layer_at_both_ends() {
+    use crate::views::bar::{H, SLOT};
+    use smooth_core::config::Edge;
+    let length = 5.0 * SLOT + 10.0;
+    for &edge in Edge::ALL {
+        let (w, h) = edge.xy(length, H);
+        for k in [0.6, 1.0, 1.5].into_iter().flat_map(|scale| [1.0, 1.25, 1.5].map(|dpi| scale * dpi)) {
+            for size in [16.0, 26.0, 32.0] {
+                for center in [5.0 + SLOT * 1.5, length - 5.0 - SLOT * 0.5] {
+                    let (x, y) = edge.xy(center, if edge == Edge::Right { 21.0 } else { 19.0 });
+                    let icon = rect(x - size / 2.0, y - size / 2.0, size, size);
+                    let badge = |z| mark_badge_rect(icon, k, z, Some((edge, length)));
+                    let rest = badge(1.0);
+                    assert!(badge(crate::surface::GROWTH).w > rest.w);
+                    for z in [1.0, 1.2, crate::surface::GROWTH] {
+                        let b = badge(z);
+                        assert!(b.x >= 0.0 && b.y >= 0.0 && b.right() <= w && b.bottom() <= h);
+                        let along = edge.along(b.cx(), b.cy());
+                        let across = edge.along(b.cy(), b.cx());
+                        let d = along - along.clamp(20.0, length - 20.0);
+                        assert!(d.hypot(across - 20.0) + b.w / 2.0 <= 20.0);
+                        let from_dot = if edge == Edge::Right { H - across } else { across };
+                        assert!(from_dot + b.w / 2.0 < 34.0);
+                        assert!((along - center).abs() + b.w / 2.0 + size * crate::surface::GROWTH / 2.0 < SLOT);
+                        assert!((b.w - RIM * 2.0) * k >= 13.999);
+                        // The independent badge texture is sampled at twice the resting scale.
+                        let layer = (rest.w * k * 2.0).ceil();
+                        assert!(b.w * k <= layer && b.h * k <= layer);
+                    }
+                }
+            }
+        }
+    }
+    let b = mark_badge_rect(rect(0.0, 0.0, 40.0, 40.0), 1.0, 1.0, None);
+    assert_eq!(b.w - RIM * 2.0, 18.0);
+}
+
+pub fn draw_badge(p: &Painter, dark: bool, badge: &Bitmap, r: Rect) {
+    p.exactly(|p| {
+        p.circle(r.cx(), r.cy(), r.w * 0.5, if dark { Color::BLACK } else { Color::WHITE });
+        p.image_fit(badge, r.inset(RIM, RIM), 1.0);
+    });
+}
+
+pub fn mark_track_color(_c: &Palette) -> Color {
+    Color::BLACK.alpha(0.55)
+}
+
+pub fn mark_progress_color(c: &Palette, p: smooth_platform::tray::Progress) -> Color {
+    use smooth_platform::tray::Progress::*;
+    match p {
+        Busy | Going(_) => c.accent,
+        Paused(_) => c.warn,
+        Failed(_) => c.bad,
+    }
+}
+
+/// Draw a taskbar progress bar and/or badge overlay onto an app icon (static / offscreen / More apps).
+pub fn draw_icon_mark(p: &Painter, c: &Palette, m: &IconMark, icon_r: Rect, badge_r: Rect) {
+    if let Some(prog) = m.progress {
+        let bar = mark_bar_rect(icon_r);
+        let q = bar.h / 2.0;
+        let track = mark_track_color(c);
+        let fill = mark_progress_color(c, prog);
+        p.exactly(|p| {
+            p.fill(bar, q, track);
+            match prog {
+                smooth_platform::tray::Progress::Busy => {
+                    let seg_w = (bar.w * 0.40).max(bar.h).min(bar.w);
+                    let seg_x = bar.x + (bar.w - seg_w) * 0.5;
+                    p.fill(rect(seg_x, bar.y, seg_w, bar.h), q, fill);
+                }
+                smooth_platform::tray::Progress::Going(v)
+                | smooth_platform::tray::Progress::Paused(v)
+                | smooth_platform::tray::Progress::Failed(v) => {
+                    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                    if v > 0.001 {
+                        let w = (bar.w * v).max(bar.h).min(bar.w);
+                        p.fill(rect(bar.x, bar.y, w, bar.h), q, fill);
+                    }
+                }
+            }
+        });
+    }
+    if let Some(badge) = &m.badge {
+        draw_badge(p, c.dark, badge, badge_r);
+    }
 }
 
 /// `1,5 GB` style, short.

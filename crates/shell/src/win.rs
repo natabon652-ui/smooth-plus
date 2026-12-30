@@ -39,6 +39,8 @@ pub enum Ev {
     Clipboard,
     Settings(u32),
     Display,
+    /// The clock or the time zone was set.
+    ClockChanged,
     /// Woke up from sleep.
     Resumed,
     /// The screen went on or off, or the session was locked or unlocked.
@@ -53,9 +55,10 @@ pub enum Ev {
     Staying,
     /// Another instance was started with this request.
     Call(Call),
-    /// Files or text dragged over a window; `None` when it leaves.
+    /// External files or text in desktop pixels; `None` when the drag ends.
     Drag(isize, Option<(i32, i32)>),
-    Drop(isize, Vec<String>, Option<String>),
+    Keep(smooth_core::stash::StashKind),
+    Drop(crate::drops::Action, Vec<String>),
     /// A screen reader or another tool wants something from the place with this number.
     Ask(isize, usize, crate::uia::Ask),
 }
@@ -196,6 +199,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             // A settings drag across a DPI boundary does not change the display topology.
             WM_DPICHANGED if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW.0 != 0 => return LRESULT(0),
             WM_DISPLAYCHANGE | WM_DPICHANGED => push(Ev::Display),
+            WM_TIMECHANGE if me == HOST_ID.get() => push(Ev::ClockChanged),
             WM_POWERBROADCAST => match w.0 as u32 {
                 PBT_APMRESUMEAUTOMATIC => push(Ev::Resumed),
                 PBT_POWERSETTINGCHANGE => {
@@ -380,12 +384,85 @@ pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
 }
 pub fn visible(h: isize, on: bool) {
     unsafe {
-        let _ = ShowWindow(hwnd(h), if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        if IsWindowVisible(hwnd(h)).as_bool() != on || on && IsIconic(hwnd(h)).as_bool() {
+            let _ = ShowWindow(hwnd(h), if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
     }
 }
-pub fn raise(h: isize) {
+
+enum Above {
+    Layer(isize),
+    Hidden,
+    Other { bounds: RECT, cloaked: bool },
+    Unknown,
+}
+
+fn overlaps(a: RECT, b: RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+}
+
+/// Walk upwards from the lowest requested layer. Layers of another screen are
+/// just like any other windows outside this rectangle, even when interleaved.
+fn needs_raise(screen: RECT, layers: &[isize], above: impl IntoIterator<Item = Above>) -> bool {
+    let mut next = 1;
+    for (n, window) in above.into_iter().enumerate() {
+        // The list can change under GetWindow, even looping back on itself.
+        if n >= 64 { return true; }
+        match window {
+            Above::Layer(h) => {
+                if layers.get(next) != Some(&h) { return true; }
+                next += 1;
+            }
+            Above::Other { bounds, cloaked } if !cloaked && overlaps(screen, bounds) => return true,
+            Above::Unknown => return true,
+            _ => {}
+        }
+    }
+    next != layers.len()
+}
+
+/// Bottom to top. When only the strip at the edge is active, raise input alone.
+pub fn raise(m: &smooth_platform::util::Monitor, layers: &[isize]) {
+    let screen = RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h };
+    let mut current = hwnd(layers[0]);
+    let above = std::iter::from_fn(|| unsafe {
+        let Ok(w) = GetWindow(current, GW_HWNDPREV) else {
+            // A disappearing window can also end the walk early.
+            return (!GetTopWindow(None).is_ok_and(|top| top == current)).then_some(Above::Unknown);
+        };
+        current = w;
+        if layers.contains(&id(w)) {
+            return Some(Above::Layer(id(w)));
+        }
+        if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+            return Some(Above::Hidden);
+        }
+        let mut bounds = RECT::default();
+        if GetWindowRect(w, &mut bounds).is_err() {
+            return Some(Above::Unknown);
+        }
+        let cloaked = overlaps(screen, bounds) && smooth_platform::wins::cloaked(w);
+        Some(Above::Other { bounds, cloaked })
+    });
+    if !needs_raise(screen, layers, above) { return; }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if layers.len() > 1 && raise_together(layers, flags).is_ok() { return; }
+    for &h in layers {
+        unsafe {
+            let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        }
+    }
+}
+
+fn raise_together(layers: &[isize], flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
     unsafe {
-        let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        let mut batch = BeginDeferWindowPos(layers.len() as i32)?;
+        let mut after = HWND_TOPMOST;
+        for &h in layers.iter().rev() {
+            batch = DeferWindowPos(batch, hwnd(h), Some(after), 0, 0, 0, 0, flags)?;
+            after = hwnd(h);
+        }
+        EndDeferWindowPos(batch)
     }
 }
 pub fn destroy(h: isize) {
@@ -418,7 +495,9 @@ pub fn capture(h: Option<isize>) {
 /// Take the keyboard.
 pub fn focus(h: isize) {
     unsafe {
-        smooth_platform::wins::focus(h, false);
+        if GetForegroundWindow() != hwnd(h) {
+            smooth_platform::wins::focus(h, false);
+        }
         let _ = SetFocus(Some(hwnd(h)));
     }
 }
@@ -456,5 +535,54 @@ pub fn call_if(c: Call, accept: impl FnOnce(u32) -> bool) -> Option<u32> {
         GetWindowThreadProcessId(h, Some(&mut pid));
         if !accept(pid) { return None; }
         PostMessageW(Some(h), call_message(), WPARAM(c as usize), LPARAM(0)).ok().map(|_| pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{needs_raise, Above::*, RECT};
+
+    const SCREEN: RECT = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+    const NEXT: RECT = RECT { left: 0, right: 1920, ..SCREEN };
+    const LAYERS: &[isize] = &[1, 2, 3]; // show, over, input
+
+    #[test]
+    fn layers_already_on_top_stay_put() {
+        assert!(!needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3)]));
+        assert!(!needs_raise(SCREEN, &[3], []));
+    }
+
+    #[test]
+    fn wrong_order_or_missing_layer_needs_repair() {
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(3), Layer(2)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), Unknown]));
+        assert!(needs_raise(SCREEN, &[3], std::iter::repeat_with(|| Hidden)));
+    }
+
+    #[test]
+    fn even_one_pixel_over_any_layer_counts() {
+        let popup = || Other { bounds: RECT { left: -1, ..NEXT }, cloaked: false };
+        assert!(needs_raise(SCREEN, LAYERS, [popup(), Layer(2), Layer(3)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), popup(), Layer(3)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), popup()]));
+        assert!(needs_raise(SCREEN, &[3], [popup()]));
+    }
+
+    #[test]
+    fn hidden_cloaked_empty_and_off_screen_windows_do_not_count() {
+        assert!(!needs_raise(SCREEN, LAYERS, [
+            Layer(2), Hidden, Other { bounds: SCREEN, cloaked: true }, Layer(3),
+            Other { bounds: RECT { left: -50, right: -50, ..SCREEN }, cloaked: false },
+            Other { bounds: RECT { top: 50, bottom: 50, ..SCREEN }, cloaked: false },
+            Other { bounds: NEXT, cloaked: false },
+        ]));
+    }
+
+    #[test]
+    fn another_screens_three_layers_can_be_above_or_between_ours() {
+        let other = || Other { bounds: NEXT, cloaked: false };
+        assert!(!needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), other(), other(), other()]));
+        assert!(!needs_raise(SCREEN, LAYERS, [other(), Layer(2), other(), Layer(3), other()]));
     }
 }
