@@ -97,12 +97,12 @@ impl Palette {
         let p = match design {
             Design::Standard => return p,
             Design::Liquid => {
-                let k = 0.46 + 0.30 * t;
+                let k = 0.47 + 0.30 * t;
                 let (tint, sheen, rim, bevel) = if dark {
                     (
-                        tint(Color::from_hsl(hue, 0.22, 0.10), k - 0.04, Color::from_hsl(hue, 0.26, 0.06), k + 0.04),
-                        [(0.0, w(0.20)), (0.18, w(0.06)), (0.42, w(0.0)), (0.70, w(0.0)), (0.90, w(0.04)), (1.0, w(0.10))],
-                        [(0.0, w(0.85)), (0.30, w(0.22)), (0.65, w(0.10)), (1.0, w(0.55))],
+                        tint(Color::from_hsl(hue, 0.10, 0.11), k - 0.02, Color::from_hsl(hue, 0.12, 0.07), k + 0.04),
+                        [(0.0, w(0.10)), (0.2, w(0.055)), (0.4, w(0.02)), (0.6, w(0.0)), (0.8, w(0.01)), (1.0, w(0.05))],
+                        [(0.0, w(0.95)), (0.30, w(0.34)), (0.65, w(0.16)), (1.0, w(0.80))],
                         [(0.0, w(0.95)), (0.5, w(0.22)), (1.0, w(0.70))],
                     )
                 } else {
@@ -110,7 +110,7 @@ impl Palette {
                     let k = 1.0 - (1.0 - k) * 0.72;
                     (
                         tint(Color::from_hsl(hue, 0.35, 0.98), k - 0.05, Color::from_hsl(hue, 0.40, 0.93), k),
-                        [(0.0, w(0.60)), (0.18, w(0.24)), (0.42, w(0.0)), (0.70, w(0.0)), (0.90, w(0.16)), (1.0, w(0.34))],
+                        [(0.0, w(0.45)), (0.2, w(0.24)), (0.4, w(0.08)), (0.6, w(0.0)), (0.8, w(0.06)), (1.0, w(0.24))],
                         [(0.0, w(1.0)), (0.30, w(0.55)), (0.65, b(0.10)), (1.0, w(0.90))],
                         [(0.0, w(1.0)), (0.5, w(0.40)), (1.0, w(0.95))],
                     )
@@ -120,7 +120,7 @@ impl Palette {
                     tint,
                     card: p.card.alpha(p.card.a + more),
                     track: p.track.alpha(p.track.a + more),
-                    finish: Finish { sheen: Slope::new(sheen, (0.10, 1.0)), rim: Slope::new(rim, ACROSS), bevel: Some(Slope::new(bevel, ACROSS)), drift: None, vivid: 1.9 },
+                    finish: Finish { sheen: Slope::new(sheen, (0.0, 1.0)), rim: Slope::new(rim, ACROSS), bevel: Some(Slope::new(bevel, ACROSS)), drift: None, vivid: 1.9 },
                     ..p
                 }
             }

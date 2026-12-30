@@ -3322,6 +3322,10 @@ impl Surface {
         Ok(())
     }
     pub fn show_popup(&self, motion: Motion, fallback: (f32, f32)) -> Result<()> {
+        if let (What::Tip(_), Some(origin)) = (&self.what, self.popup_origin) {
+            // A few words need no leap out of a point.
+            return self.glass.pop_in(origin, motion.popover());
+        }
         if let Some(origin) = self.popup_origin {
             return self.glass.grow_in(origin, motion.feedback(), motion.popover());
         }
@@ -3333,8 +3337,8 @@ impl Surface {
             b.finish_landing()?;
         }
         match self.popup_origin {
-            Some(origin) => self.glass.shrink_to(origin, motion.feedback(), motion.popover()),
-            None => self.glass.pop_out(motion.popover().mul_f32(0.8)),
+            Some(origin) if !matches!(self.what, What::Tip(_)) => self.glass.shrink_to(origin, motion.feedback(), motion.popover()),
+            _ => self.glass.pop_out(motion.popover().mul_f32(0.8)),
         }
     }
     fn zoom(cx: &Cx, what: &What) -> f32 {

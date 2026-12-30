@@ -35,6 +35,21 @@ pub fn unseen_text(n: usize) -> String {
     plural(n as u64, "new notification", "new notifications", ["новое уведомление", "новых уведомления", "новых уведомлений"])
 }
 
+/// The size of the only picture on the small island of music, if that is what it shows.
+fn small_art(st: &State, column: bool) -> Option<f32> {
+    if !st.small() || st.track.is_none() || st.pill() != Pill::Media || st.cfg.bar.music == Music::Dots {
+        return None;
+    }
+    let icon = st.cfg.bar.icon_size;
+    Some(if st.cfg.bar.music_record { icon.max(if column { SIDE_MEDIA_ART } else { MEDIA_ART }) } else { icon })
+}
+/// Where the dot lies on that picture: on its edge at the top right, round or not.
+fn dot_on_art(area: Rect, size: f32, round: bool) -> Rect {
+    let out = size / 2.0 * if round { std::f32::consts::FRAC_1_SQRT_2 } else { 0.80 };
+    let d = UNSEEN_DOT + SIGN_LINE * 2.0;
+    rect(area.cx() + out - d / 2.0, area.cy() - out - d / 2.0, d, d)
+}
+
 /// Position of the unseen-notification dot inside its island, clear of rounded corners and content.
 fn unseen_dot_rect(area: Rect, i: Island, pill: &Pill, column: bool) -> Rect {
     let r = (area.w.min(area.h) / 2.0).min(24.0);
@@ -159,8 +174,11 @@ pub fn draw(ui: &mut Ui, i: Island) {
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h, column }, st, ctx, i);
     if st.unseen_island() == Some(i) {
-        let dot = unseen_dot_rect(area, i, &st.pill(), column);
-        ui.out.sprites.push(Sprite { key: UNSEEN_KEY.into(), r: dot, draw: Drawn::Dot(c.accent), magnify: false });
+        let (r, draw) = match small_art(st, column).filter(|_| i == Island::Pill) {
+            Some(size) => (dot_on_art(area, size, st.cfg.bar.music_record), Drawn::Sign(c.accent, c.solid)),
+            None => (unseen_dot_rect(area, i, &st.pill(), column), Drawn::Dot(c.accent)),
+        };
+        ui.out.sprites.push(Sprite { key: UNSEEN_KEY.into(), r, draw, magnify: false });
     }
     // Islands are round, so what lights up inside them is round too.
     for s in &mut ui.out.spots {
@@ -597,6 +615,7 @@ fn side_pill(f: &mut Flow, st: &State, ctx: Ctx) {
                 match &st.cover {
                     Some(k) if st.cfg.bar.music_record => ui.out.record = Some((b, RecordArt::Cover(k.1.clone()))),
                     Some(k) => ui.p.image(&k.1, b, 10.0, 1.0),
+                    None if st.cfg.bar.music_record => ui.out.record = Some((b, RecordArt::Note)),
                     None => ui.tile(&t.app, b),
                 }
             });
@@ -1357,10 +1376,8 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
         }
         let playing = st.track.is_some() && st.pill() == Pill::Media;
         let cover = st.cover.as_ref().filter(|_| playing && st.cfg.bar.music == Music::Cover);
-        let record = st.cfg.bar.music_record && (cover.is_some() || playing && st.cfg.bar.music == Music::Small);
         let icon = st.cfg.bar.icon_size;
-        let disc = if f.column { SIDE_MEDIA_ART } else { MEDIA_ART };
-        let size = if record { icon.max(disc) } else { icon };
+        let size = small_art(st, f.column).unwrap_or(icon);
         f.gap(11.0);
         f.add(size, |ui, r| {
             let r = r.center(size, size);
@@ -1370,7 +1387,7 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
                 } else {
                     ui.p.exactly(|p| p.image(&k.1, r, icon * crate::tile::ROUND, 1.0));
                 }
-            } else if playing && st.cfg.bar.music_record && st.cfg.bar.music == Music::Small {
+            } else if playing && st.cfg.bar.music_record {
                 ui.out.record = Some((r, RecordArt::Note));
             } else if playing {
                 music_icon(ui.p, r, icon * crate::tile::ROUND);
@@ -1422,6 +1439,7 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
                 match &st.cover {
                     Some(k) if st.cfg.bar.music_record => ui.out.record = Some((r, RecordArt::Cover(k.1.clone()))),
                     Some(k) => ui.p.image(&k.1, r, 9.0, 1.0),
+                    None if st.cfg.bar.music_record => ui.out.record = Some((r, RecordArt::Note)),
                     None => ui.picture(&IconRef::App(t.app.clone()), r),
                 }
             });

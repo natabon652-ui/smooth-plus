@@ -171,6 +171,8 @@ pub enum Drawn {
     /// Name to take a letter from while there is no icon.
     Letter(String),
     Dot(Color),
+    /// A dot on a picture, with a line of the second colour around it that keeps them apart.
+    Sign(Color, Color),
     /// The mark of Start.
     Mark,
     /// An island in the settings: its sign, its name, and whether it is being held.
@@ -193,6 +195,7 @@ impl PartialEq for Drawn {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
+            (Drawn::Sign(a, x), Drawn::Sign(b, y)) => a == b && x == y,
             (Drawn::Mark, Drawn::Mark) => true,
             (Drawn::Chip(a, b, x), Drawn::Chip(c, d, y)) => a == c && b == d && x == y,
             (
@@ -723,11 +726,18 @@ pub fn folder_plate(p: &Painter, c: &Palette, r: Rect, label: Option<&str>) -> R
     back
 }
 
+/// How wide the line around a dot on a picture is.
+pub const SIGN_LINE: f32 = 1.5;
+
 pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
     match d {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
+        Drawn::Sign(col, line) => p.exactly(|p| {
+            p.circle(r.cx(), r.cy(), r.h / 2.0, *line);
+            p.circle(r.cx(), r.cy(), r.h / 2.0 - SIGN_LINE, *col);
+        }),
         Drawn::Chip(glyph, name, held) => {
             let (back, icon, text) = if *held { (c.accent, c.on_accent, c.on_accent) } else { (c.raised, c.dim, c.text) };
             relief(p, r, 12.0, if *held { back } else { c.track }, c.dark, false);
@@ -935,7 +945,40 @@ fn badge_fits_glass_and_layer_at_both_ends() {
     assert_eq!(b.w - RIM * 2.0, 18.0);
 }
 
+/// A dot of one colour, with no number or sign in it.
+fn plain_dot(b: &Bitmap) -> bool {
+    let (cx, cy, q) = (b.w as f32 * 0.5, b.h as f32 * 0.5, b.w.min(b.h) as f32 * 0.33);
+    let inside: Vec<&[u8]> = b
+        .bgra
+        .chunks_exact(4)
+        .enumerate()
+        .filter(|(i, _)| ((*i as u32 % b.w) as f32 + 0.5 - cx).hypot((*i as u32 / b.w) as f32 + 0.5 - cy) <= q)
+        .map(|(_, p)| p)
+        .collect();
+    let n = inside.len().max(1) as i32;
+    let mean = [0, 1, 2, 3].map(|c| inside.iter().map(|p| p[c] as i32).sum::<i32>() / n);
+    let off = inside.iter().filter(|p| (0..4).any(|c| (p[c] as i32 - mean[c]).abs() > 36)).count();
+    !inside.is_empty() && mean[3] > 200 && off * 50 <= inside.len()
+}
+
+#[test]
+fn only_a_badge_without_a_number_is_a_dot() {
+    let disc = |digit: bool| {
+        let px = (0..32 * 32).flat_map(|i| {
+            let (x, y) = (i % 32, i / 32);
+            let d = (x as f32 - 15.5).hypot(y as f32 - 15.5);
+            if digit && (14..18).contains(&x) && (9..23).contains(&y) { [255; 4] } else if d < 15.0 { [40, 40, 240, 255] } else { [0; 4] }
+        });
+        Bitmap::new(32, 32, px.collect())
+    };
+    assert!(plain_dot(&disc(false)));
+    assert!(!plain_dot(&disc(true)));
+    assert!(!plain_dot(&Bitmap::new(8, 8, vec![0; 256])));
+}
+
 pub fn draw_badge(p: &Painter, dark: bool, badge: &Bitmap, r: Rect) {
+    // There is nothing to read in a dot, so it need not cover the icon.
+    let r = if plain_dot(badge) { r.inset(r.w * 0.25, r.h * 0.25) } else { r };
     p.exactly(|p| {
         p.circle(r.cx(), r.cy(), r.w * 0.5, if dark { Color::BLACK } else { Color::WHITE });
         p.image_fit(badge, r.inset(RIM, RIM), 1.0);

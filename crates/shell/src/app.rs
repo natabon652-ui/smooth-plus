@@ -4168,9 +4168,10 @@ impl App {
                 if self.st.marks == v {
                     return;
                 }
-                let before = self.st.cfg.bar.marks.then(|| self.st.task_marks());
+                let shown = self.st.cfg.bar.marks || self.st.cfg.bar.counts;
+                let before = shown.then(|| self.st.task_marks());
                 self.st.marks = v;
-                if !self.st.cfg.bar.marks {
+                if !shown {
                     return;
                 }
                 let after = self.st.task_marks();

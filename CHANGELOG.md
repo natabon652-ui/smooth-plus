@@ -3,6 +3,38 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 1.2.1
+
+<!-- ru -->
+
+### Главное, что поменялось
+
+- Отметка без числа на значке программы стала маленькой точкой и больше не закрывает значок.
+- Счётчики сообщений и ход загрузки на значках теперь выключаются отдельно: «Островки и значки» → «Значки программ».
+- «Жидкое стекло» стало гладким: ступенек по краям больше нет, вместо них плавный свет и тонкая яркая линия.
+- Подписи под мышью появляются плавно, а стекло панели при этом больше не мигает.
+
+### Мелкие изменения и исправления
+
+- Настройка «Клавиши в играх от администратора» объясняет простыми словами, зачем она нужна.
+- Живая картинка окна раскрывается вровень со своей карточкой, а не раньше неё.
+- Если у песни нет обложки, значок музыки остаётся такой же круглой пластинкой и того же размера. Точка о новых уведомлениях стоит ровно на краю значка.
+
+<!-- en -->
+
+### Main changes
+
+- A badge without a number is now a small dot and no longer covers the app icon.
+- Message counts and download progress on icons now have a switch each: “Islands and icons” → “App icons”.
+- “Liquid glass” is smooth now: no more steps along its edges, but a soft light and a thin bright line.
+- Names under the pointer appear softly, and the glass of the bar no longer flashes when they do.
+
+### Minor changes and fixes
+
+- The setting “Keys in games run as administrator” says in plain words what it is for.
+- The live picture of a window opens together with its card, not ahead of it.
+- Without a cover the music icon stays the same round record of the same size. The dot for new notifications sits neatly on the edge of the icon.
+
 ## 0.1.2
 
 <!-- ru -->

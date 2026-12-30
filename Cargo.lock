@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-compose"
-version = "0.1.2"
+version = "1.2.1"
 dependencies = [
  "smooth-motion",
  "smooth-shapes",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "0.1.2"
+version = "1.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -138,11 +138,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "0.1.2"
+version = "1.2.1"
 
 [[package]]
 name = "smooth-platform"
-version = "0.1.2"
+version = "1.2.1"
 dependencies = [
  "smooth-core",
  "windows",
@@ -152,14 +152,14 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "0.1.2"
+version = "1.2.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "smooth-shell"
-version = "0.1.2"
+version = "1.2.1"
 dependencies = [
  "serde_json",
  "smooth-compose",

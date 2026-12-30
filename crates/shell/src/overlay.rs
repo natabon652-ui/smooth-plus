@@ -129,6 +129,11 @@ pub fn panel_owner(st: &State, w: &What) -> Option<Island> {
     let out = matches!(w, What::Home | What::Update | What::Code | What::Shot) && st.speaks();
     list.into_iter().find(|i| st.cfg.bar.shows(*i) || *i == Pill && out)
 }
+/// The point of `r` that is nearest to a button. What grows out of it never lies on the glass beside it: the window
+/// manager shows that without its blur for a moment when something in front of it moves away.
+fn within(r: Rect, x: f32, y: f32) -> (f32, f32) {
+    (x.clamp(r.x, r.right().max(r.x)), y.clamp(r.y, r.bottom().max(r.y)))
+}
 pub fn in_the_middle(w: &What) -> bool {
     matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher)
 }
@@ -780,14 +785,6 @@ impl Overlay {
         let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet);
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify && grown.is_none_or(|g| g.0 != i.0)).map(|i| i.1);
         let picker = mine(&shown.picker);
-        let popup_origin = |p: &Panel| {
-            if in_the_middle(&p.what) || picker.as_ref() == Some(p) {
-                return None;
-            }
-            // Menus at an empty point keep the click as their origin.
-            (matches!(p.what, What::Menu(_)) || p.from.w > 0.0 && p.from.h > 0.0)
-                .then(|| (p.from.cx() * cx.base, p.from.cy() * cx.base))
-        };
         let rect_of = |p: &Panel| {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             match &p.what {
@@ -807,6 +804,14 @@ impl Overlay {
                 }
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
             }
+        };
+        let popup_origin = |p: &Panel| {
+            if in_the_middle(&p.what) || picker.as_ref() == Some(p) {
+                return None;
+            }
+            // Menus at an empty point keep the click as their origin.
+            let from = matches!(p.what, What::Menu(_)) || p.from.w > 0.0 && p.from.h > 0.0;
+            from.then(|| within(rect_of(p), p.from.cx(), p.from.cy())).map(|(x, y)| (x * cx.base, y * cx.base))
         };
         let one = one.filter(|_| !unseen && !first);
         if self.pop.as_ref().is_some_and(|s| s.hosts() != host.map(|h| h.0) || host.is_some() && s.beside() != beside) {
@@ -1638,6 +1643,25 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn what_grows_out_of_a_button_stays_off_the_glass_beside_it() {
+        // Names under, over and beside a button of the bar.
+        for (r, button) in [
+            (rect(100.0, 58.0, 260.0, 25.0), (230.0, 28.0)),
+            (rect(100.0, 990.0, 260.0, 25.0), (230.0, 1050.0)),
+            (rect(58.0, 300.0, 260.0, 25.0), (28.0, 312.0)),
+            (rect(1600.0, 300.0, 260.0, 25.0), (1892.0, 312.0)),
+        ] {
+            let (x, y) = within(r, button.0, button.1);
+            // On the way, at any size, it lies in the place where it comes to rest.
+            for k in [0.0, 0.3, 0.7, 1.0] {
+                let now = rect(x + (r.x - x) * k, y + (r.y - y) * k, r.w * k, r.h * k);
+                assert!(now.x >= r.x - 0.01 && now.y >= r.y - 0.01 && now.right() <= r.right() + 0.01 && now.bottom() <= r.bottom() + 0.01);
+            }
+        }
+        // A menu that opens under the pointer still comes out of it.
+        assert_eq!(within(rect(10.0, 10.0, 100.0, 100.0), 10.0, 10.0), (10.0, 10.0));
+    }
     #[test]
     fn late_hide_reclaims_each_display_without_a_new_strip_position() {
         for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {

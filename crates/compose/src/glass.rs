@@ -135,7 +135,7 @@ pub struct Glass {
     /// Light on the tint, and what the design has besides: lights that drift in the glass, and its thick edge.
     sheen: SpriteVisual,
     drift: RefCell<Option<ContainerVisual>>,
-    bevel: RefCell<Option<ShapeVisual>>,
+    bevel: RefCell<Option<SpriteVisual>>,
     shadow: SpriteVisual,
     rim: SpriteVisual,
     outline: Outline,
@@ -173,13 +173,16 @@ struct Outline {
     inside: CompositionNineGridBrush,
     line: CompositionNineGridBrush,
     pictures: [Layer; 2],
+    /// Light that fades inwards from the edge, for a thick piece, and how far it reaches in, in pixels.
+    thick: RefCell<Option<(CompositionNineGridBrush, Layer)>>,
+    depth: Cell<f32>,
     /// How round it is painted, in pixels.
     round: Cell<f32>,
 }
 impl Outline {
     fn new(gfx: &Rc<Gfx>, props: &CompositionPropertySet) -> Result<Outline> {
         let c = &gfx.compositor;
-        let o = Outline { inside: c.CreateNineGridBrush()?, line: c.CreateNineGridBrush()?, pictures: [gfx.layer()?, gfx.layer()?], round: Cell::new(-1.0) };
+        let o = Outline { inside: c.CreateNineGridBrush()?, line: c.CreateNineGridBrush()?, pictures: [gfx.layer()?, gfx.layer()?], thick: RefCell::new(None), depth: Cell::new(0.0), round: Cell::new(-1.0) };
         o.set(props, 0.0)?;
         for (b, l) in [&o.inside, &o.line].into_iter().zip(&o.pictures) {
             l.stretch()?;
@@ -190,6 +193,7 @@ impl Outline {
     /// Paint it for a radius that it rests at. On the way there the corners are stretched.
     fn set(&self, props: &CompositionPropertySet, q: f32) -> Result<()> {
         let same = (self.round.get() - q).abs() < 0.01;
+        self.thicken(props, q, !same)?;
         if same && !self.pictures.iter().any(|l| l.stale()) {
             return Ok(());
         }
@@ -211,6 +215,48 @@ impl Outline {
             }
         }
         Ok(())
+    }
+    fn thicken(&self, props: &CompositionPropertySet, q: f32, moved: bool) -> Result<()> {
+        let (thick, depth) = (self.thick.borrow(), self.depth.get());
+        let Some((b, l)) = &*thick else { return Ok(()) };
+        if !moved && !l.stale() {
+            return Ok(());
+        }
+        // The corners of the picture hold both the curve and the light.
+        let own = q.max(depth).max(1.0).ceil();
+        let n = own * 2.0 + 2.0;
+        l.paint(n, n, 1.0, |p| {
+            p.exactly(|p| {
+                for (width, a) in pane::edge(depth, 0.98, 24) {
+                    p.stroke(rect(0.0, 0.0, n, n), q, width, Color::WHITE.alpha(a));
+                }
+            })
+        })?;
+        b.SetInsets(own)?;
+        for side in [h!("LeftInsetScale"), h!("TopInsetScale"), h!("RightInsetScale"), h!("BottomInsetScale")] {
+            let e = b.Compositor()?.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Max(Min(Max(g.r, {depth}), Min(g.w, g.h) / 2), 1) / {own}")))?;
+            e.SetReferenceParameter(h!("g"), props)?;
+            b.StartAnimation(side, &e)?;
+        }
+        Ok(())
+    }
+    /// The shape of the light in a thick edge.
+    fn thick(&self, gfx: &Rc<Gfx>, props: &CompositionPropertySet, depth: f32) -> Result<CompositionNineGridBrush> {
+        let new = self.thick.borrow().is_none();
+        if new {
+            let (b, l) = (gfx.compositor.CreateNineGridBrush()?, gfx.layer()?);
+            b.SetSource(l.brush())?;
+            self.thick.replace(Some((b, l)));
+        }
+        let other = (self.depth.replace(depth) - depth).abs() > 0.01;
+        self.thicken(props, self.round.get().max(0.0), new || other)?;
+        let thick = self.thick.borrow();
+        let (b, l) = thick.as_ref().unwrap();
+        if new {
+            // The first time it is painted it is laid point for point.
+            l.stretch()?;
+        }
+        Ok(b.clone())
     }
     /// The same brush, but only inside of `shape`.
     fn within(b: &impl Interface, shape: &CompositionNineGridBrush) -> Result<CompositionMaskBrush> {
@@ -533,36 +579,26 @@ impl Glass {
         }
         fade(&v, None, 1.0, time, Duration::ZERO)
     }
-    /// The light in a thick edge: lines on the edge, one over the other, of which the inner half is seen.
+    /// The light in a thick edge. It is painted once and stretched, as the outline is.
     fn edge(&self, s: Option<&Slope<3>>, scale: f32, time: Duration) -> Result<()> {
         let c = &self.gfx.compositor;
         let Some(s) = s else {
             return self.bevel.borrow().as_ref().map_or(Ok(()), |v| fade(v, None, 0.0, time, Duration::ZERO));
         };
+        let shape = self.outline.thick(&self.gfx, &self.props, pane::DEPTH * scale)?;
         if self.bevel.borrow().is_none() {
-            let v = c.CreateShapeVisual()?;
-            v.SetSize(self.overlay()?.Size()?)?;
+            let v = c.CreateSpriteVisual()?;
+            v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+            v.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
+            v.SetBorderMode(CompositionBorderMode::Soft)?;
             v.SetOpacity(0.0)?;
             v.SetIsVisible(self.framed.get())?;
-            let geo = c.CreateRoundedRectangleGeometry()?;
-            geo.StartAnimation(h!("Offset"), &self.expr(h!("Vector2(g.px - g.w * g.ax, g.py - g.h * g.ay)"))?)?;
-            geo.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
-            geo.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Min(g.r, Min(g.w, g.h) / 2), Min(g.r, Min(g.w, g.h) / 2))"))?)?;
-            for (width, _) in pane::EDGE {
-                let line = c.CreateSpriteShapeWithGeometry(&geo)?;
-                line.SetStrokeThickness(width * 2.0 * scale)?;
-                v.Shapes()?.Append(&line)?;
-            }
-            // Its lines reach over the edge, so it is cut like the content.
-            self.content.Parent()?.Children()?.InsertAtBottom(&v)?;
+            self.base.Children()?.InsertAbove(&v, &self.sheen)?;
             self.bevel.replace(Some(v));
         }
         let v = self.bevel.borrow().clone().unwrap();
-        for (line, (_, k)) in v.Shapes()?.into_iter().zip(pane::EDGE) {
-            let line: CompositionSpriteShape = line.cast()?;
-            if let Some(b) = blend(c, line.StrokeBrush(), &pane::fainter(s, k), time)? {
-                line.SetStrokeBrush(&b)?;
-            }
+        if let Some(b) = blend(c, paint_of(&v), &pane::fainter(s, pane::THICK), time)? {
+            v.SetBrush(&Outline::within(&b, &shape)?)?;
         }
         fade(&v, None, 1.0, time, Duration::ZERO)
     }
@@ -622,9 +658,6 @@ impl Glass {
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
         let s = Vector2 { X: w, Y: h };
-        if let Some(v) = &*self.bevel.borrow() {
-            v.SetSize(s)?;
-        }
         if let Some(v) = &*self.drift.borrow() {
             v.SetSize(s)?;
         }

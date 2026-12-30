@@ -642,7 +642,7 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
             let tab = tabs(self.page).iter().find(|x| x.0 == self.page).map_or("", |x| tr(x.1));
             let part = if tab.is_empty() { self.heading.as_str() } else { tab };
             let path = if part.is_empty() || part == group { group.to_owned() } else { format!("{group} › {part}") };
-            let options = if title == tr("Message counts and download progress on icons") {
+            let options = if title == tr("Message counts on icons") {
                 &["уведомления", "сообщения", "badge", "notifications"][..]
             } else { options };
             let entry = smooth_core::find::Entry::new(title, sub, options, &[group, tab, &self.heading]);
@@ -1395,9 +1395,9 @@ fn rows(l: &mut List, p: Page) {
                 l.stuck_toggle(title, tr("This account has no administrator rights."), false);
             } else {
                 let sub = if st.helper == crate::helper::Status::Failed {
-                    tr("The helper did not start. In such games Windows handles the keys.")
+                    tr("Could not turn this on. In such games Win and Alt+Tab open what Windows has.")
                 } else {
-                    tr("Win, Alt+Tab and the others work there too. Only a small helper gets administrator rights.")
+                    tr("So that Win and Alt+Tab open the bar in games run as administrator too. Windows asks for permission once.")
                 };
                 l.switch(title, sub, cfg.general.helper, defaults().general.helper, Act::Helper(!cfg.general.helper));
             }
@@ -1502,7 +1502,8 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Using the mouse"));
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, defaults().bar.labels, |c| c.bar.labels ^= true);
             l.toggle(tr("Show the whole window when pointing at its picture"), "", cfg.bar.peek, defaults().bar.peek, |c| c.bar.peek ^= true);
-            l.toggle(tr("Message counts and download progress on icons"), tr("A red circle with a number like in Discord, and a copy or download progress bar"), cfg.bar.marks, defaults().bar.marks, |c| c.bar.marks ^= true);
+            l.toggle(tr("Message counts on icons"), tr("A red circle with a number like in Discord, or a small dot"), cfg.bar.counts, defaults().bar.counts, |c| c.bar.counts ^= true);
+            l.toggle(tr("Copy and download progress on icons"), tr("A thin bar at the bottom of the icon"), cfg.bar.marks, defaults().bar.marks, |c| c.bar.marks ^= true);
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, defaults().bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             if !cfg.bar.hidden_apps.is_empty() { l.section(tr("Hidden apps")); }
             for id in &cfg.bar.hidden_apps {

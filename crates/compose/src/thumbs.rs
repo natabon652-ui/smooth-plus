@@ -27,6 +27,10 @@ struct Tree {
     _target: IDCompositionTarget,
 }
 
+/// What we hand to the window manager ourselves is seen about this much earlier, in seconds, than what the compositor
+/// of our glass hands over. The pictures wait for their card.
+const EARLY: f32 = 0.015;
+
 /// The pictures of one card. They move and fade with it as a whole.
 struct Group {
     host: IDCompositionVisual2,
@@ -127,7 +131,7 @@ impl Thumbs {
             }
         };
         let (time, wait) = (time.as_secs_f32(), delay.as_secs_f32());
-        let ok = self.tree.as_ref().is_some_and(|t| t.ride(&host, span, place, wait + time, |t| ease((t - wait) / time)).is_ok());
+        let ok = self.tree.as_ref().is_some_and(|t| t.ride(&host, span + EARLY, |t| place((t - EARLY).max(0.0)), wait + time + EARLY, |t| ease((t - EARLY - wait) / time)).is_ok());
         if !ok {
             self.drop_shown();
             return false;

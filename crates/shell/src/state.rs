@@ -1633,11 +1633,8 @@ impl State {
         self.languages.get(self.language).filter(|_| self.languages.len() > 1)
     }
     pub fn has_record_art(&self) -> bool {
-        self.track.is_some() && match self.cfg.bar.music {
-            Music::Small => true,
-            Music::Full | Music::Cover => self.cover.is_some(),
-            Music::Dots => false,
-        }
+        // Without a cover the note is on the record, so its shape stays the same from song to song.
+        self.track.is_some() && self.cfg.bar.music != Music::Dots
     }
 
     /// The pill as small as it gets: a picture and no words, until there is something to tell.
@@ -1679,9 +1676,10 @@ impl State {
         bmp
     }
     /// Combined taskbar badge and progress bar across all windows of `t`.
-    /// Returns `None` when `bar.marks` is disabled or no window of `t` carries a mark.
+    /// Without what is turned off in `bar.marks` and `bar.counts`. `None` when no window of `t` carries a mark.
     pub fn app_mark(&self, t: &Task) -> Option<AppMark> {
-        if !self.cfg.bar.marks || self.marks.is_empty() {
+        let (progress, counts) = (self.cfg.bar.marks, self.cfg.bar.counts);
+        if !progress && !counts || self.marks.is_empty() {
             return None;
         }
         let mut matched: Vec<&os::tray::Mark> = t.windows.iter().filter_map(|h| self.marks.iter().find(|m| m.hwnd == *h)).collect();
@@ -1692,7 +1690,9 @@ impl State {
                 }
             }
         }
-        merge_marks(matched)
+        let m = merge_marks(matched)?;
+        let m = AppMark { progress: m.progress.filter(|_| progress), badge: m.badge.filter(|_| counts) };
+        (m.progress.is_some() || m.badge.is_some()).then_some(m)
     }
     /// Ready-to-draw mark (progress + cached badge bitmap) for `t`.
     pub fn icon_mark(&self, t: &Task) -> Option<crate::ui::IconMark> {
@@ -2111,10 +2111,16 @@ mod tests {
         st.marks[3].progress = Some(Failed(0.2));
         assert_eq!(st.app_mark(&task).unwrap().progress, Some(Failed(0.2)));
 
-        // Turning the setting off hides marks completely without losing stored marks.
-        st.cfg.bar.marks = false;
+        // Each has its own switch, and nothing stored is lost.
+        st.cfg.bar.counts = false;
+        let m = st.app_mark(&task).unwrap();
+        assert!(m.badge.is_none() && m.progress.is_some());
+        (st.cfg.bar.counts, st.cfg.bar.marks) = (true, false);
+        let m = st.app_mark(&task).unwrap();
+        assert!(m.badge.is_some() && m.progress.is_none());
+        st.cfg.bar.counts = false;
         assert_eq!(st.app_mark(&task), None);
-        st.cfg.bar.marks = true;
+        (st.cfg.bar.counts, st.cfg.bar.marks) = (true, true);
         assert_eq!(st.app_mark(&task).unwrap().progress, Some(Failed(0.2)));
     }
 }

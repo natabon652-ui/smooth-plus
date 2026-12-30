@@ -139,6 +139,12 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         if has("marks-demo") {
             apply_marks_demo(&gfx, &mut st);
+            // The same badge as a dot without a number.
+            if has("dot") {
+                if let Some(m) = st.marks.first_mut() {
+                    m.badge = demo_badge(&gfx, "");
+                }
+            }
         }
         if has("gpu-demo") {
             if !st.cfg.bar.order.contains(&Island::Gpu) {
@@ -230,6 +236,9 @@ pub fn run(args: &[String]) -> Result<()> {
             st.cfg.bar.music = smooth_core::config::Music::Small;
         } else if has("music=dots") {
             st.cfg.bar.music = smooth_core::config::Music::Dots;
+        }
+        if has("no-cover") {
+            st.cover = None;
         }
         if has("record") {
             st.cfg.bar.music_record = true;
@@ -1246,6 +1255,10 @@ fn view_with_drop(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, drop
         out.parts.iter().for_each(|x| draw_part(p, &pal, x));
         let edge = st.edge_on(ctx.monitor);
         let target = drop_demo.then(|| out.sprites.iter().filter(|s| s.magnify).nth(2)).flatten();
+        // Under the dot that lies on it, as on the bar.
+        if let Some((r, bmp)) = &out.record {
+            draw_record(p, &pal, bmp, *r);
+        }
         for s in &out.sprites {
             let mut r = s.r;
             if let Some(t) = target.filter(|_| s.magnify) {
@@ -1276,9 +1289,6 @@ fn view_with_drop(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, drop
                 let h = r.h * [0.45, 0.8, 1.0, 0.6, 0.3][i];
                 p.fill(rect(r.x + i as f32 * 5.6, r.cy() - h / 2.0, 3.4, h), 1.7, c);
             }
-        }
-        if let Some((r, bmp)) = &out.record {
-            draw_record(p, &pal, bmp, *r);
         }
         if let Some(spec) = &out.countdown {
             p.ring(spec.r.cx(), spec.r.cy(), spec.radius, spec.width, spec.fraction, spec.color, spec.track);
@@ -1902,7 +1912,11 @@ fn unseen_dot_appears_in_every_state_without_resizing_and_updates_detail_and_tip
                 assert_eq!(pill_sz, base_pill, "Pill resized for {edge:?} {music:?}");
                 assert_eq!(status_sz, base_status, "Status resized for {edge:?} {music:?}");
                 let dot = out_pill.sprites.iter().find(|s| s.key == "unseen").expect("unseen dot on Pill");
-                assert!(dot.draw == Drawn::Dot(st.pal_on(st.monitor).accent));
+                let c = st.pal_on(st.monitor);
+                let on_picture = matches!(music, smooth_core::config::Music::Cover | smooth_core::config::Music::Small);
+                assert!(dot.draw == if on_picture { Drawn::Sign(c.accent, c.solid) } else { Drawn::Dot(c.accent) });
+                // Never cut off by the edge of the island.
+                assert!(dot.r.x >= 1.0 && dot.r.y >= 1.0 && dot.r.right() <= pill_sz.0 - 1.0 && dot.r.bottom() <= pill_sz.1 - 1.0, "{edge:?} {music:?} {:?} in {pill_sz:?}", dot.r);
                 assert!(!out_status.sprites.iter().any(|s| s.key == "unseen"), "dot must be in exactly one place");
                 let spot = out_pill.spots.first().expect("pill spot");
                 assert!(spot.detail.contains("2 new notifications"), "missing detail: {}", spot.detail);
@@ -2176,8 +2190,8 @@ fn record_and_album_glass_work_across_edges_modes_and_transitions() -> Result<()
             assert_eq!(spin(&st), SpinWant::Freeze);
             st.cfg.bar.music_record = true;
             st.cover = None;
-            assert_eq!(probe(&st)?.record.is_some(), *music == Music::Small);
-            assert_eq!(spin(&st), if *music == Music::Small { SpinWant::Spin } else { SpinWant::Freeze });
+            assert_eq!(matches!(probe(&st)?.record, Some((_, RecordArt::Note))), want);
+            assert_eq!(spin(&st), if want { SpinWant::Spin } else { SpinWant::Freeze });
             st.track = None;
             assert!(probe(&st)?.record.is_none());
             assert_eq!(spin(&st), SpinWant::Freeze);
@@ -2312,7 +2326,7 @@ fn compact_music_record_matches_full_disc_size_across_edges() -> Result<()> {
             }
         }
 
-        // Cover mode without album art draws the non-spinning icon at icon_size.
+        // Without album art the note is on a record of the same size, so the island keeps its shape and width.
         let mut no_cover = demo(false, None, None);
         no_cover.code = None;
         no_cover.cover = None;
@@ -2321,8 +2335,9 @@ fn compact_music_record_matches_full_disc_size_across_edges() -> Result<()> {
         no_cover.cfg.bar.icon_size = 26.0;
         no_cover.cfg.bar.music_record = true;
         let (nc_sz, nc_out) = probe(&no_cover)?;
-        assert!(nc_out.record.is_none());
-        assert_eq!(if edge.vertical() { nc_sz.1 } else { nc_sz.0 }, 26.0 + 22.0);
+        let (nc_r, nc_art) = nc_out.record.expect("the note should be a disc as well");
+        assert!(matches!(nc_art, RecordArt::Note) && nc_r.w == full_r.w.max(26.0));
+        assert_eq!(if edge.vertical() { nc_sz.1 } else { nc_sz.0 }, full_r.w.max(26.0) + 22.0);
 
         // Dots mode stays unchanged.
         let mut dots = demo(false, None, None);
@@ -2458,7 +2473,7 @@ fn app_marks_render_respect_setting_update_tips_and_animate_in_compositor() -> R
         let (_, _, px_clean) = paint(gfx, &clean, &[], 1.0, (1920.0, 1080.0), -1.0, None, None, (500.0, false), false)?;
         let (_, _, px_on) = paint(gfx, &marked, &[], 1.0, (1920.0, 1080.0), -1.0, None, None, (500.0, false), false)?;
         assert_ne!(px_clean, px_on, "{edge:?}: marks-demo must visibly draw marks");
-        marked.cfg.bar.marks = false;
+        (marked.cfg.bar.marks, marked.cfg.bar.counts) = (false, false);
         let (_, _, px_off) = paint(gfx, &marked, &[], 1.0, (1920.0, 1080.0), -1.0, None, None, (500.0, false), false)?;
         assert_eq!(px_clean, px_off, "{edge:?}: bar.marks = false must match clean bar pixel-for-pixel");
     }
@@ -2524,7 +2539,7 @@ fn app_marks_render_respect_setting_update_tips_and_animate_in_compositor() -> R
         })?;
         assert!(out.spots.iter().any(|s| s.tip.as_deref() == Some("Notepad · 45%")));
         assert!(out.spots.iter().any(|s| s.tip.as_deref() == Some("Calculator · 70%")));
-        st.cfg.bar.marks = false;
+        (st.cfg.bar.marks, st.cfg.bar.counts) = (false, false);
         let mut out_off = Out::default();
         let px_off = gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
             let mut ui = Ui::new(p, &st, ctx);
@@ -2564,17 +2579,17 @@ fn app_marks_render_respect_setting_update_tips_and_animate_in_compositor() -> R
     assert_eq!(tip.as_deref(), Some("Notepad · 82%"));
 
     // Turning bar.marks off removes every mark smoothly and settles cleanly.
-    st.cfg.bar.marks = false;
+    (st.cfg.bar.marks, st.cfg.bar.counts) = (false, false);
     let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
     surf.update(&cx, &style, &what, r, views::topic::MARKS, cx.motion.follow())?;
     assert!(surf.page.out.marks.is_empty());
     assert!(surf.tick(Instant::now() + Duration::from_secs(2)).is_none());
 
     // 5. Settings page `Icons` exposes the toggle next to `bar.peek` and Russian translation exists.
-    assert!(smooth_core::i18n::known("Message counts and download progress on icons"));
+    assert!(smooth_core::i18n::known("Message counts on icons"));
     let settings_st = demo(true, None, None);
     for term in ["уведомления", "счётчик", "кружок", "сообщения", "badge", "notifications"] {
-        assert!(views::settings::matches(&settings_st, term).iter().any(|s| s.title == tr("Message counts and download progress on icons")), "{term}");
+        assert!(views::settings::matches(&settings_st, term).iter().any(|s| s.title == tr("Message counts on icons")), "{term}");
     }
     let mut settings_spots = vec![];
     gfx.offscreen(840, 960, 1.0, |p| {
@@ -2583,8 +2598,9 @@ fn app_marks_render_respect_setting_update_tips_and_animate_in_compositor() -> R
         settings_spots = ui.out.spots;
     })?;
     let peek_pos = settings_spots.iter().position(|s| s.label == tr("Show the whole window when pointing at its picture")).expect("peek toggle");
-    let marks_pos = settings_spots.iter().position(|s| s.label == tr("Message counts and download progress on icons")).expect("marks toggle");
+    let marks_pos = settings_spots.iter().position(|s| s.label == tr("Message counts on icons")).expect("marks toggle");
     assert_eq!(marks_pos, peek_pos + 1);
+    assert_eq!(settings_spots[marks_pos + 1].label, tr("Copy and download progress on icons"));
     assert!(matches!(settings_spots[marks_pos].role, Role::Toggle(true)));
     Ok(())
 }

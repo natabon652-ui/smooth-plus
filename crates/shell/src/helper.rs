@@ -72,7 +72,7 @@ impl App {
         self.st.gentle = true;
         self.dirty |= topic::VIEW;
         match event {
-            Event::Explain => self.say(tr("Smooth Plus asks for administrator rights"), tr("For its small helper, so that Win works in games run as administrator. You can say no.")),
+            Event::Explain => self.say(tr("Smooth Plus asks for administrator rights"), tr("So that Win opens the bar in games run as administrator too. You can say no.")),
             Event::Denied(reason) => {
                 self.st.helper = Status::Off;
                 self.set(|c| c.general.helper = false);

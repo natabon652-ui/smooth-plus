@@ -5,8 +5,17 @@ use smooth_shapes::color::{Color, Palette};
 use smooth_shapes::design::Slope;
 use smooth_shapes::{rect, Rect};
 
-/// The lines that make up a thick edge: how far each reaches in, and how much of its light it has.
-pub const EDGE: [(f32, f32); 4] = [(9.0, 0.05), (6.0, 0.07), (3.5, 0.10), (1.8, 0.16)];
+/// How far the light in a thick edge reaches in.
+pub const DEPTH: f32 = 11.0;
+/// How much of that light there is at the very edge.
+pub const THICK: f32 = 0.42;
+
+/// The lines, one over the other and the widest first, that make up a light which is `peak` at the edge and fades
+/// inwards: how far each reaches in, and how strong it is. So many that none of them is seen by itself.
+pub fn edge(depth: f32, peak: f32, lines: usize) -> impl Iterator<Item = (f32, f32)> {
+    let light = move |i: usize| if i >= lines { 0.0 } else { peak * (1.0 - (i as f32 + 0.5) / lines as f32).powf(2.6) };
+    (0..lines).rev().map(move |i| (depth * (i + 1) as f32 / lines as f32, 1.0 - (1.0 - light(i)) / (1.0 - light(i + 1))))
+}
 
 pub fn fainter<const N: usize>(s: &Slope<N>, k: f32) -> Slope<N> {
     let mut s = *s;
@@ -83,7 +92,7 @@ fn exact(p: &Painter, c: &Palette, a: Rect, radius: f32, rim: f32) {
     }
     p.fill_slope(a, radius, &f.sheen);
     if let Some(s) = &f.bevel {
-        for (width, k) in EDGE {
+        for (width, k) in edge(DEPTH, THICK, 14) {
             p.stroke_slope(a, radius, width, &fainter(s, k));
         }
     }
@@ -120,6 +129,18 @@ mod tests {
                     assert!(r.right() > a.x && r.x < a.right() && r.bottom() > a.y && r.y < a.bottom());
                 }
             }
+        }
+    }
+    #[test]
+    fn a_thick_edge_has_no_steps() {
+        for peak in [THICK, 0.98] {
+            let lines: Vec<_> = edge(DEPTH, peak, 24).collect();
+            // From the inside to the edge, what is seen is the sum of all that reach there.
+            let mut clear = 1.0;
+            let seen: Vec<f32> = lines.iter().map(|(_, a)| { clear *= 1.0 - a; 1.0 - clear }).collect();
+            assert!(seen[0] < 0.01 && (seen[23] - peak).abs() < peak * 0.08);
+            assert!(seen.windows(2).all(|s| s[1] >= s[0] && s[1] - s[0] < 0.12));
+            assert!(lines.windows(2).all(|l| l[1].0 < l[0].0) && lines.iter().all(|l| (0.0..1.0).contains(&l.1)));
         }
     }
     #[test]

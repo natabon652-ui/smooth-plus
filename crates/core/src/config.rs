@@ -550,8 +550,10 @@ pub struct Bar {
     pub middle_click_closes: bool,
     pub labels: bool,
     pub peek: bool,
-    /// Show taskbar badges and progress bars on app icons.
+    /// Show progress bars on app icons.
     pub marks: bool,
+    /// Show unread counts and dots on app icons.
+    pub counts: bool,
     pub show_downloads: bool,
     pub device_battery: bool,
     pub disk: DiskShows,
@@ -884,6 +886,7 @@ impl Default for Bar {
             labels: true,
             peek: true,
             marks: true,
+            counts: true,
             show_downloads: true,
             device_battery: true,
             disk: DiskShows::Free,
@@ -1133,6 +1136,12 @@ impl Config {
         if let Some(b) = t.get("bar").and_then(|v| v.as_table()) {
             if !b.contains_key("press") && b.get("hops").and_then(|v| v.as_bool()) == Some(false) {
                 c.bar.press = Press::Still;
+            }
+        }
+        // One switch used to stand for both the counts and the progress.
+        if let Some(b) = t.get("bar").and_then(|v| v.as_table()) {
+            if !b.contains_key("counts") {
+                c.bar.counts = c.bar.marks;
             }
         }
         // Whoever chose the quick settings before there were notes gets that one too, once: the order that is saved from
@@ -1422,7 +1431,10 @@ mod tests {
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
         let file = crate::backup::write(&c, &Default::default()).unwrap();
         let (restored, _) = crate::backup::read(&file).unwrap();
-        assert!(!restored.bar.marks);
+        assert!(!restored.bar.marks && restored.bar.counts);
+        // Whoever had turned both off with the one switch keeps both off.
+        assert!(!Config::parse("[bar]\nmarks = false").bar.counts);
+        assert!(Config::parse("[bar]\nmarks = false\ncounts = true").bar.counts);
     }
 
     #[test]
