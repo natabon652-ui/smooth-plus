@@ -9,6 +9,8 @@
 Smooth Plus делается отдельно, с автором оригинала и с Microsoft не связана. Описание исходной программы:
 [docs/README-smooth-0.5.0.md](docs/README-smooth-0.5.0.md). Что изменено: [CHANGELOG.md](CHANGELOG.md).
 
+![Вся панель на рабочем столе](docs/images/plus/desktop-ru.png)
+
 ![Пуск, главная панель и быстрые настройки](docs/images/plus/windows-ru.png)
 
 ## 🔥 Гиперкастомизация
@@ -26,6 +28,10 @@ Smooth Plus делается отдельно, с автором оригина�
 - ⚡ **Быстрые настройки из твоих кнопок:** выбери нужные и расставь как хочешь.
 
 ![Семь оформлений и светлая тема](docs/images/plus/themes-ru.png)
+
+![Панель сверху, снизу, слева и справа](docs/images/plus/sides-ru.png)
+
+![Окно выезжает из панели или открывается отдельно](docs/images/plus/open-ru.png)
 
 ![Окно настроек](docs/images/plus/settings-ru.png)
 
@@ -82,6 +88,8 @@ This is a changed version of [Smooth](https://github.com/fursonek/smooth) 0.5.0;
 Changed since 26 December 2026. Smooth Plus is made separately and is not connected with the author of the original or with Microsoft.
 About the original program: [docs/README-smooth-0.5.0.md](docs/README-smooth-0.5.0.md). What has changed: [CHANGELOG.md](CHANGELOG.md).
 
+![The whole bar on the desktop](docs/images/plus/desktop-en.png)
+
 ![Start, the home panel and quick settings](docs/images/plus/windows-en.png)
 
 ## 🔥 Make it yours
@@ -99,6 +107,10 @@ Build the bar you want. Almost everything is done with the mouse, and you see th
 - ⚡ **Quick settings made of your buttons:** pick the ones you need and arrange them as you like.
 
 ![Seven designs and the light theme](docs/images/plus/themes-en.png)
+
+![The bar at the top, bottom, left and right](docs/images/plus/sides-en.png)
+
+![A window slides out of the bar or opens separately](docs/images/plus/open-en.png)
 
 ![The settings](docs/images/plus/settings-en.png)
 
