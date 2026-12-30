@@ -88,7 +88,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Menu(Menu::Remind(_)) => tr("Remind me").into(),
         What::Menu(Menu::NotesClear) => tr("Clear notifications?").into(),
         What::Menu(_) => tr("Menu").into(),
-        What::Tip(t) => t.clone(),
+        What::Tip(t) | What::SettingsTip(t, _) => t.clone(),
         What::AppVolume => st.app_volume.as_ref().map_or_else(
             || tr("Volume").into(),
             |v| format!("{}: {}", st.app_name(&v.id), if v.muted { tr("Muted").into() } else { bar::percent(v.volume) }),
@@ -133,7 +133,7 @@ pub fn topics(w: &What) -> u32 {
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA | DISCORD | DISCORD_TIME,
         What::Carried(_) | What::Lifted => APPS | ICONS,
         What::Menu(_) => VIEW,
-        What::Tip(_) => 0,
+        What::Tip(_) | What::SettingsTip(..) => 0,
         What::AppVolume => SOUND | ICONS | VIEW,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
     }
@@ -201,6 +201,7 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Downloads => ("downloads".into(), st.transfers.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join("\n")),
         What::Widget(I::Folder) => ("folder".into(), format!("{}|{:?}", st.folder_path, st.cfg.bar.folder_sort)),
         What::AppVolume => (format!("app-volume:{}", st.app_volume.as_ref().map_or("", |v| v.id.as_str())), String::new()),
+        What::SettingsTip(..) => ("settings-tip".into(), String::new()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }
@@ -223,7 +224,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Carried(_) => widgets::PREVIEW,
         What::Lifted => start::LIFTED,
         What::Menu(m) => menu::size(st, sh, ctx, m),
-        What::Tip(t) => (sh.measure(t, 11.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 20.0 } else { 0.0 }, 25.0),
+        What::Tip(t) | What::SettingsTip(t, _) => (sh.measure(t, 11.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 20.0 } else { 0.0 }, 25.0),
         What::AppVolume => bar::APP_VOLUME_SIZE,
         What::Settings(_) => {
             let (w, h, _) = settings::fit(st, ctx);
@@ -246,7 +247,8 @@ pub fn seam(old: &[(u8, f32)], new: &[(u8, f32)]) -> Option<(f32, f32)> {
 
 /// Whether one simply takes the place of the other, as colours under a moving pointer do.
 pub fn flows(a: &What, b: &What) -> bool {
-    matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
+    a.is_settings_tip() && b.is_settings_tip()
+        || matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
 }
 /// A tip that names a colour shows it too.
 fn swatch(t: &str) -> Option<smooth_core::color::Color> {
@@ -269,7 +271,7 @@ fn usual_radius(w: &What, h: f32, zoom: f32) -> f32 {
         What::Settings(_) => 22.0 * zoom,
         What::Menu(_) => 18.0,
         What::Carried(_) | What::Lifted => 15.0,
-        What::Tip(_) => h / 2.0,
+        What::Tip(_) | What::SettingsTip(..) => h / 2.0,
         What::AppVolume => 18.0,
         What::Widget(_) | What::Weather | What::Downloads | What::Windows(_) => 24.0,
         _ => 28.0,
@@ -291,7 +293,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::draw(ui, *q),
         What::Widget(_) | What::Weather | What::Downloads | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
-        What::Tip(t) => {
+        What::Tip(t) | What::SettingsTip(t, _) => {
             let mut a = ui.p.area();
             if let Some(c) = swatch(t) {
                 a.cut_left(9.0);

@@ -56,6 +56,8 @@ impl App {
             }
             Act::FoldSetting(page, key) => {
                 self.st.settings_view.toggle(page, key);
+                let open = self.st.settings_view.expanded(page, key);
+                self.st.settings_view.reveal_fold.set(open.then_some((page, key)));
                 self.st.gentle = true;
                 self.dirty |= topic::VIEW;
             }

@@ -48,10 +48,22 @@ pub enum What {
     Lifted,
     Menu(Menu),
     Tip(String),
+    /// A hint from the settings window, with the monitor that owns that window.
+    SettingsTip(String, isize),
     /// Volume of one app, shown beside its icon on the bar while turning the wheel on it.
     AppVolume,
     Settings(Page),
     Welcome(u8),
+}
+
+impl What {
+    pub fn is_tip(&self) -> bool {
+        matches!(self, Self::Tip(_) | Self::SettingsTip(..))
+    }
+
+    pub fn is_settings_tip(&self) -> bool {
+        matches!(self, Self::SettingsTip(..))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -716,6 +728,7 @@ pub enum Pill {
 
 pub struct State {
     pub cfg: Config,
+    pub taskbar_gap: bool,
     /// While the settings are open: what they were before anything was tried out there.
     pub kept: Option<Config>,
     /// Undo/redo history for the current settings session; kept in memory only.
@@ -1025,6 +1038,7 @@ impl State {
             changing_theme: false,
             finger: None,
             cfg,
+            taskbar_gap: false,
             kept: None,
             undo: Default::default(),
             filed: String::new(),
@@ -1489,7 +1503,7 @@ impl State {
     /// Settings window skin on `monitor`, scaling radii by `look.round`.
     pub fn skin_for(&self, monitor: isize) -> crate::skin::Skin {
         let look = self.look_on(monitor);
-        let dark = self.palette_of(&look).dark;
+        let dark = self.dark_for(&look);
         let accent = self.accent_of(&look);
         let translucent = self.look.transparency && look.glass != smooth_core::config::Glass::Solid;
         crate::skin::of(
@@ -1505,9 +1519,37 @@ impl State {
         )
     }
 
+    fn dark_for(&self, look: &smooth_core::config::Look) -> bool {
+        use smooth_core::config::Theme;
+        look.design.dark(match look.theme {
+            Theme::Dark => true,
+            Theme::Light => false,
+            Theme::Auto => self.look.dark,
+        })
+    }
+
     /// Palette for a specific view on `monitor`. Settings windows use their skin palette;
     /// the resting music island takes the album colour.
     pub fn pal_for(&self, monitor: isize, what: &What) -> Palette {
+        if let What::SettingsTip(_, owner) = what {
+            use smooth_core::color::rgb;
+            let dark = self.dark_for(&self.look_on(*owner));
+            let (surface, text, rim) = if dark {
+                (rgb(0x26282c), rgb(0xe9eaec), Color::WHITE)
+            } else {
+                (rgb(0xfafafb), rgb(0x2a2c30), Color::BLACK)
+            };
+            let rim = rim.alpha(0.10);
+            let mut pal = Palette::new(dark, text, 0.6);
+            pal.solid = surface;
+            pal.tint = (surface, surface);
+            pal.text = text;
+            pal.rim = rim;
+            for (_, color) in &mut pal.finish.rim.stops {
+                *color = rim;
+            }
+            return pal;
+        }
         if matches!(what, What::Settings(_)) {
             return self.skin_for(monitor).window;
         }
@@ -1975,6 +2017,43 @@ mod tests {
         assert_eq!(st.pal_for(0, &What::Island(Island::Status)), bar);
         assert_ne!(st.pal_for(0, &What::Settings(Page::General)), bar);
         assert_ne!(st.skin_for(0).sidebar, bar);
+    }
+
+    #[test]
+    fn settings_tips_follow_the_window_theme_with_neutral_high_contrast_colors() {
+        use smooth_core::color::rgb;
+        use smooth_core::config::{Design, Glass, SettingsSkin, Theme};
+
+        let look = os::util::SystemLook { dark: false, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = State::new(Config::default(), look);
+        let tip = What::SettingsTip("Default".into(), 0);
+        let bar_tip = What::Tip("Default".into());
+        for theme in [Theme::Light, Theme::Dark] {
+            st.cfg.look.theme = theme;
+            for design in Design::ALL {
+                st.cfg.look.design = design;
+                let dark = theme == Theme::Dark || design == Design::Obsidian;
+                let (surface, text, rim) = if dark {
+                    (rgb(0x26282c), rgb(0xe9eaec), Color::WHITE.alpha(0.10))
+                } else {
+                    (rgb(0xfafafb), rgb(0x2a2c30), Color::BLACK.alpha(0.10))
+                };
+                for skin in SettingsSkin::ALL {
+                    st.cfg.look.settings_skin = skin;
+                    for (glass, wall) in [(Glass::Live, rgb(0x943552)), (Glass::Solid, rgb(0x153b80))] {
+                        st.cfg.look.glass = glass;
+                        st.wall = [wall; 2];
+                        st.pal = st.palette_of(&st.cfg.look);
+                        let pal = st.pal_for(0, &tip);
+                        assert_eq!(pal.dark, st.skin_for(0).window.dark);
+                        assert_eq!((pal.solid, pal.tint, pal.text), (surface, (surface, surface), text));
+                        assert!(pal.text.contrast(pal.solid) >= 7.0);
+                        assert!(pal.finish.rim.stops.iter().all(|(_, color)| *color == rim));
+                        assert_eq!(st.pal_for(0, &bar_tip), st.pal_on(0));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::{layout, views};
 use smooth_compose::{Bitmap, Gfx, Painter};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{rgb, Color, Palette};
-use smooth_core::config::{Agents, Config, Design, Edge, Island};
+use smooth_core::config::{Agents, Config, Design, Edge, Hide, Island};
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Sky, Town, Weather};
@@ -29,6 +29,9 @@ use windows::Win32::System::WinRT::*;
 
 /// `what out.png [light] [ru] [edge=left] [zoom=1.2] [gap=8] [round=1] [music=small|cover|dots] [record] [album-glass] [scale=1.5] [design=liquid] [skin=frosted] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
 /// picture is used as it is, so that several views can be put back into one scene.
+/// For settings-bar, `taskbar-gap` shows the Windows taskbar hint and defaults to `hide=always`.
+/// Add `tip` to show a hover hint in settings.
+/// Use `hide=always|covered|never` to choose the hide mode explicitly.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
@@ -42,6 +45,17 @@ pub fn run(args: &[String]) -> Result<()> {
         if has("friend-layout") {
             st.cfg.bar = crate::first_settings().bar;
         }
+        st.taskbar_gap = has("taskbar-gap");
+        if st.taskbar_gap {
+            st.cfg.general.replace_taskbar = true;
+            st.cfg.bar.hide = Hide::Always;
+        }
+        st.cfg.bar.hide = match val("hide") {
+            Some("always") => Hide::Always,
+            Some("covered") => Hide::Covered,
+            Some("never") => Hide::Never,
+            _ => st.cfg.bar.hide,
+        };
         // An accent without a bitmap can also model a monochrome wallpaper.
         if args.first().is_some_and(|s| s.starts_with("settings-")) && val("wall").is_none() && val("accent").is_some() {
             st.wall = [st.accent; 2];
@@ -474,6 +488,9 @@ pub fn run(args: &[String]) -> Result<()> {
             eprintln!("unknown view: {name}");
             std::process::exit(2);
         };
+        if has("tip") && matches!(list.as_slice(), [What::Settings(_)]) {
+            list.push(What::SettingsTip(String::new(), st.monitor));
+        }
         if name == "bar" {
             for mode in [
                 ("pill-toast-reply", "pill-toast-reply"),
@@ -1280,10 +1297,10 @@ fn shadow(p: &Painter, pal: &Palette, r: Rect, radius: f32) {
 
 /// One view the way the compositor would show it.
 pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
-    view_with_drop(p, st, ctx, w, r, false)
+    view_with_spots(p, st, ctx, w, r, false, false)
 }
 
-fn view_with_drop(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, drop_demo: bool) -> Out {
+fn view_with_spots(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, drop_demo: bool, body_spots: bool) -> Out {
     let _scr = st.on_screen(ctx.monitor);
     let pal = st.pal_for(ctx.monitor, w);
     let mut out = Out::default();
@@ -1359,7 +1376,13 @@ fn view_with_drop(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, drop
             p.inner(rect(r.x, r.y - scroll, r.w, h), |p| {
                 let mut ui = Ui::with_pal(p, st, ctx, pal);
                 views::body(&mut ui, w);
-                let o = ui.out;
+                let mut o = ui.out;
+                if body_spots {
+                    out.spots.extend(o.spots.drain(..).filter_map(|mut spot| {
+                        spot.r = spot.r.offset(r.x, r.y - scroll);
+                        r.contains(spot.r.cx(), spot.r.cy()).then_some(spot)
+                    }));
+                }
                 if let Some((r, open)) = o.fold_arrow {
                     p.icon(if open { crate::ui::g::UP } else { crate::ui::g::DOWN }, r, 14.0, pal.dim);
                 }
@@ -1435,7 +1458,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
                         smooth_compose::pane::draw_island(p, &ipal, r, radius);
                         p.zoomed(r, ctx.zoom, |p| {
                             let own = p.area();
-                            view_with_drop(p, st, ctx.inside(ctx.zoom), &what, own, drop_demo && i == Island::Apps);
+                            view_with_spots(p, st, ctx.inside(ctx.zoom), &what, own, drop_demo && i == Island::Apps, false);
                         });
                     }
                 }
@@ -1446,6 +1469,8 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
                         let skin = settings_skin.clone().unwrap_or_else(|| st.skin_for(monitor));
                         let win_pal = st.pal_for(monitor, x);
                         let nav_pal = skin.sidebar;
+                        let show_tip = list.get(1).is_some_and(What::is_settings_tip);
+                        let mut tip = None;
                         p.zoomed(r, desk_zoom, |p| {
                             let ctx = ctx.inside(desk_zoom);
                             let r = p.area();
@@ -1462,7 +1487,12 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
                             if let Some(b) = &picture {
                                 p.exactly(|p| p.image_pane(b, r, main, main_rad));
                             }
-                            view(p, st, ctx, x, r);
+                            let out = view_with_spots(p, st, ctx, x, r, false, show_tip);
+                            if show_tip {
+                                let off = format!("{} — {}", tr("Default setting"), tr("Off"));
+                                tip = out.spots.into_iter().filter(|s| s.tip.is_some())
+                                    .min_by_key(|s| s.tip.as_ref() != Some(&off));
+                            }
                             let width = settings::nav_width(r.w, r.h);
                             let nav = rect(0.0, 0.0, width, r.h);
                             let radius = settings::nav_radius(st, monitor);
@@ -1497,6 +1527,19 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
                             });
                             p.unclip();
                         });
+                        if let Some(spot) = tip {
+                            let what = What::SettingsTip(spot.tip.unwrap(), monitor);
+                            let (w, h) = views::size(st, sh, ctx, &what);
+                            let from = spot.r;
+                            let from = rect(r.x + from.x * desk_zoom, r.y + from.y * desk_zoom,
+                                from.w * desk_zoom, from.h * desk_zoom);
+                            let to = layout::by_button(st, Ctx { w: p.area().w, h: p.area().h, ..ctx }, from, (w, h), 9.0);
+                            let pal = st.pal_for(monitor, &what);
+                            let radius = views::radius_on(st, monitor, &what, h, 1.0);
+                            shadow(p, &pal, to, radius);
+                            smooth_compose::pane::draw(p, &pal, to, radius);
+                            view(p, st, ctx, &what, to);
+                        }
                     } else {
                         let vpal = st.pal_for(monitor, x);
                         glass(p, &vpal, r, views::radius_on(st, monitor, x, r.h, 1.0));

@@ -63,6 +63,55 @@ fn ask(what: impl FnOnce() + Send + 'static) {
     });
     let _ = asker.send(Box::new(what));
 }
+
+/// Read the work areas on the taskbar worker, after any queued reservation changes.
+pub fn read_hidden_gap(strips: Vec<isize>, reply: impl FnOnce(bool) + Send + 'static) {
+    ask(move || unsafe {
+        let strips: Vec<_> = strips.into_iter().filter_map(|id| {
+            let mut r = RECT::default();
+            (GetWindowRect(crate::util::hwnd(id), &mut r).is_ok() && r.left < r.right && r.top < r.bottom).then_some(r)
+        }).collect();
+        reply(explorer_bars().into_iter().any(|h| {
+            let mut bar = RECT::default();
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            !IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut bar).is_ok()
+                && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONULL), &mut info).as_bool()
+                && keeps_gap(info.rcMonitor, info.rcWork, bar, &strips)
+        }));
+    });
+}
+
+fn edge_gap(s: RECT, r: RECT, edge: u32) -> Option<(RECT, i32)> {
+    Some(match edge {
+        ABE_TOP => (RECT { bottom: r.top, ..s }, r.top - s.top),
+        ABE_BOTTOM => (RECT { top: r.bottom, ..s }, s.bottom - r.bottom),
+        ABE_LEFT => (RECT { right: r.left, ..s }, r.left - s.left),
+        ABE_RIGHT => (RECT { left: r.right, ..s }, s.right - r.right),
+        _ => return None,
+    })
+}
+
+fn keeps_gap(screen: RECT, work: RECT, bar: RECT, strips: &[RECT]) -> bool {
+    [ABE_TOP, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT].into_iter().any(|edge| {
+        let matches = |r| edge_gap(screen, r, edge).is_some_and(|(gap, depth)| depth > 0 && gap == bar);
+        matches(work) || strips.iter().copied().any(|strip| {
+            // A strip of ours may extend the gap as far as the work area on this edge.
+            let touches_work = match edge {
+                ABE_TOP => strip.bottom == work.top && strip.top < work.top,
+                ABE_BOTTOM => strip.top == work.bottom && strip.bottom > work.bottom,
+                ABE_LEFT => strip.right == work.left && strip.left < work.left,
+                ABE_RIGHT => strip.left == work.right && strip.right > work.right,
+                _ => false,
+            };
+            let spans_work = if edge == ABE_TOP || edge == ABE_BOTTOM {
+                strip.left <= work.left && strip.right >= work.right
+            } else {
+                strip.top <= work.top && strip.bottom >= work.bottom
+            };
+            touches_work && spans_work && matches(strip)
+        })
+    })
+}
 /// Wait until all that was asked so far is done, but not for longer than that.
 pub fn finish(time: Duration) -> bool {
     let (tx, rx) = channel();
@@ -251,14 +300,7 @@ impl Request {
     /// always granted. The bar uses that room itself, so only what it needs beyond it is asked for. Without this,
     /// windows would begin a whole taskbar too far away. The room of any other dock stays its own.
     fn beyond(self, r: RECT, taskbars: &[RECT]) -> RECT {
-        let s = self.screen;
-        let (gap, room) = match self.edge {
-            ABE_TOP => (RECT { bottom: r.top, ..s }, r.top - s.top),
-            ABE_BOTTOM => (RECT { top: r.bottom, ..s }, s.bottom - r.bottom),
-            ABE_LEFT => (RECT { right: r.left, ..s }, r.left - s.left),
-            ABE_RIGHT => (RECT { left: r.right, ..s }, s.right - r.right),
-            _ => return r,
-        };
+        let Some((gap, room)) = edge_gap(self.screen, r, self.edge) else { return r };
         if !self.over || room <= 0 || !taskbars.contains(&gap) {
             return r;
         }
@@ -474,6 +516,28 @@ mod tests {
                 // A small bar over a large taskbar still has a strip.
                 let small = Request { depth: 30, ..req };
                 assert_eq!(away(small.beyond(small.fit(free).unwrap(), &[taskbar])), 50);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_taskbar_gap_matches_the_work_area_or_an_adjacent_smooth_strip() {
+        for (x, y) in [(0, 0), (-1920, -1080)] {
+            let s = RECT { left: x, top: y, right: x + 1920, bottom: y + 1080 };
+            for (bar, work, strip, reduced) in [
+                (RECT { bottom: y + 48, ..s }, RECT { top: y + 48, ..s },
+                    RECT { top: y + 48, bottom: y + 55, ..s }, RECT { top: y + 55, ..s }),
+                (RECT { top: s.bottom - 48, ..s }, RECT { bottom: s.bottom - 48, ..s },
+                    RECT { top: s.bottom - 55, bottom: s.bottom - 48, ..s }, RECT { bottom: s.bottom - 55, ..s }),
+                (RECT { right: x + 48, ..s }, RECT { left: x + 48, ..s },
+                    RECT { left: x + 48, right: x + 55, ..s }, RECT { left: x + 55, ..s }),
+                (RECT { left: s.right - 48, ..s }, RECT { right: s.right - 48, ..s },
+                    RECT { left: s.right - 55, right: s.right - 48, ..s }, RECT { right: s.right - 55, ..s }),
+            ] {
+                assert!(keeps_gap(s, work, bar, &[]));
+                assert!(keeps_gap(s, reduced, bar, &[strip]));
+                assert!(!keeps_gap(s, reduced, bar, &[])); // Another dock.
+                assert!(!keeps_gap(s, s, bar, &[strip])); // Auto-hide left the full work area.
             }
         }
     }

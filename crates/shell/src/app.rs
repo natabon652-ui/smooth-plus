@@ -95,6 +95,7 @@ pub enum Tick {
     Restyle,
     /// The bar has another size: it needs more or less of the screen.
     Room,
+    TaskbarGap,
     Display,
     Trim,
     /// The second click of a double click on a tray icon did not come.
@@ -488,6 +489,7 @@ pub struct App {
     pub screens: Vec<Overlay>,
     pub shown: Shown,
     pub dirty: u32,
+    taskbar_gap_changed: bool,
     timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
     pub clipboard_history: crate::history::History,
@@ -693,6 +695,7 @@ impl App {
             screens: vec![],
             shown: Shown::default(),
             dirty: topic::ALL,
+            taskbar_gap_changed: false,
             timers: vec![],
             unsaved: Unsaved::default(),
             clipboard_history,
@@ -907,7 +910,8 @@ impl App {
         let still = !matches!(self.grab, crate::input::Grab::None | crate::input::Grab::Press { .. });
         self.st.finger = self.st.finger.filter(|_| matches!(self.grab, crate::input::Grab::Slide(..)));
         let clicked = self.clicked();
-        self.st.gentle = !still && (clicked || dirty & topic::NEWS != 0 && dirty & topic::EDIT == 0);
+        let taskbar_gap_changed = std::mem::take(&mut self.taskbar_gap_changed);
+        self.st.gentle = !still && (clicked || taskbar_gap_changed || dirty & topic::NEWS != 0 && dirty & topic::EDIT == 0);
         let mut failed = false;
         for s in &mut self.screens {
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
@@ -1514,6 +1518,7 @@ impl App {
                 self.reserve();
                 self.look_around();
             }
+            Tick::TaskbarGap => self.read_taskbar_gap(),
             Tick::Display => {
                 self.rebuild();
                 self.watch_pointer();
@@ -1640,6 +1645,12 @@ impl App {
             Ev::StripChanged(h) => {
                 for s in &mut self.screens {
                     s.requery_strip(h);
+                }
+                if self.watch_taskbar_gap() {
+                    if !self.waiting(Tick::TaskbarGap) {
+                        self.read_taskbar_gap();
+                    }
+                    self.later(Tick::TaskbarGap, 500);
                 }
             }
             Ev::StripPlaced(h) => {
@@ -1911,6 +1922,11 @@ impl App {
     pub fn message(&mut self, m: Msg) {
         let st = &mut self.st;
         match m {
+            Msg::TaskbarGap(gap) => {
+                if self.watch_taskbar_gap() {
+                    self.set_taskbar_gap(gap);
+                }
+            }
             Msg::Click(c) => self.clicked_somewhere(c),
             Msg::Key(k) => {
                 if matches!(k, keys::Key::Switch(_)) { self.switch_generation = 0; }
@@ -2642,6 +2658,38 @@ impl App {
             if screen.refresh_strip_room() {
                 self.dirty |= topic::VIEW;
             }
+        }
+    }
+
+    fn watch_taskbar_gap(&self) -> bool {
+        !self.run.hands_off && !self.run.trial && self.st.cfg.general.replace_taskbar
+    }
+
+    fn set_taskbar_gap(&mut self, gap: bool) {
+        if self.st.taskbar_gap != gap {
+            self.st.taskbar_gap = gap;
+            if let Some(page) = self.settings_page() {
+                self.taskbar_gap_changed = page == Page::Bar;
+                self.dirty |= topic::VIEW;
+            }
+        }
+    }
+
+    fn read_taskbar_gap(&self) {
+        if self.watch_taskbar_gap() {
+            let strips = self.screens.iter().filter_map(Overlay::strip_hwnd).collect();
+            let reply = self.link.post(Msg::TaskbarGap);
+            taskbar::read_hidden_gap(strips, move |gap| reply(gap));
+        }
+    }
+
+    fn refresh_taskbar_gap(&mut self) {
+        if self.watch_taskbar_gap() {
+            self.read_taskbar_gap();
+            self.later(Tick::TaskbarGap, 500);
+        } else {
+            self.cancel(Tick::TaskbarGap);
+            self.set_taskbar_gap(false);
         }
     }
 
@@ -3556,6 +3604,7 @@ impl App {
         self.cancel(Tick::Unhover);
         self.set_field(None);
         if self.shown.desk.is_none() {
+            self.refresh_taskbar_gap();
             (self.st.kept, self.st.saved) = (Some(self.st.cfg.clone()), false);
             self.st.undo.clear();
             self.st.settings_view = Default::default();
@@ -3575,6 +3624,8 @@ impl App {
         self.st.drafts.insert(Field::FindSetting, TextBox::default());
         self.st.find.target.set(None);
         self.st.find.reveal.set(false);
+        self.st.settings_view.reveal_fold.set(None);
+        self.st.settings_view.fold_revealed.set(false);
         let fresh = self.shown.desk.as_ref().is_none_or(|p| p.what != what);
         if fresh {
             self.st.settings_from = None;
@@ -4760,6 +4811,9 @@ impl App {
         } else if was.games != now.games {
             self.look_around();
         }
+        if was.bar.hide != now.bar.hide || was.general.replace_taskbar != now.general.replace_taskbar {
+            self.refresh_taskbar_gap();
+        }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
         }
@@ -5498,6 +5552,7 @@ mod tests {
             screens: vec![],
             shown: Shown::default(),
             dirty: 0,
+            taskbar_gap_changed: false,
             timers: vec![],
             unsaved: Unsaved::default(),
             clipboard_history: Default::default(),
@@ -6671,6 +6726,27 @@ mod tests {
         let place = desk.page.order().into_iter().find(|&p| desk.page.spot(p).unwrap().label == query).unwrap();
         let row = desk.page.place(place).unwrap();
         assert!(row.y >= area.y && row.bottom() <= area.bottom());
+    }
+
+    #[test]
+    fn fold_setting_action_sets_reveal_only_when_opening() {
+        let (mut app, _, _queue) = test_app();
+        app.run.trial = true;
+        app.st.first_launch = true;
+        let at = || crate::acts::At { monitor: 1, slot: Slot::Desk, from: Rect::default(), x: 0.0, y: 0.0 };
+        app.open(What::Settings(Page::Colors), Some(1), None);
+        assert_eq!(app.st.settings_view.reveal_fold.get(), None);
+        app.act(Act::FoldSetting(Page::Colors, "more"), at());
+        assert!(app.st.settings_view.expanded(Page::Colors, "more"));
+        assert_eq!(app.st.settings_view.reveal_fold.get(), Some((Page::Colors, "more")));
+        // Closing clears any pending reveal.
+        app.act(Act::FoldSetting(Page::Colors, "more"), at());
+        assert!(!app.st.settings_view.expanded(Page::Colors, "more"));
+        assert_eq!(app.st.settings_view.reveal_fold.get(), None);
+        // Opening another page clears a pending reveal.
+        app.act(Act::FoldSetting(Page::Colors, "more"), at());
+        app.open(What::Settings(Page::Islands), Some(1), None);
+        assert_eq!(app.st.settings_view.reveal_fold.get(), None);
     }
 
     #[test]

@@ -92,7 +92,7 @@ Windows|Add an app|sets
 Clipboard|Remember what I copy|feeds.clipboard
 Clipboard|Win+V|general.clips_key
 Clipboard|Skip keys and tokens|feeds.skip_secrets
-Clipboard|Show a screenshot preview|alerts.shots
+Alerts|Show a screenshot preview|alerts.shots
 Clipboard|Recognize text in screenshots|feeds.screenshot_ocr
 Alerts|Do not disturb|alerts.do_not_disturb
 Alerts|Show on the music island|alerts.in_pill

@@ -3,6 +3,34 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 1.3.1
+
+<!-- ru -->
+
+### Главное, что поменялось
+
+- Если спрятанная панель задач Windows всё ещё держит пустую полосу у края экрана, настройки подсказывают, как её убрать, и открывают нужную страницу параметров Windows.
+- Подписи под мышью в окне настроек стали спокойного нейтрального цвета и больше не окрашиваются от обоев.
+- Когда в настройках раскрывают «Дополнительно», страница сама плавно прокручивается к тому, что открылось.
+
+### Мелкие изменения и исправления
+
+- Вариант скрытия панели «Когда мешает» теперь называется «Когда окно рядом».
+- Переключатель миниатюры снимка экрана теперь стоит рядом с уведомлениями.
+
+<!-- en -->
+
+### Main changes
+
+- If the hidden Windows taskbar still holds an empty strip at the edge of the screen, the settings say how to get rid of it and open the right page of the Windows settings.
+- The hints under the pointer in the settings window have a calm neutral colour and no longer take the colour of the wallpaper.
+- When “More” is opened in the settings, the page scrolls smoothly to what has opened.
+
+### Minor changes and fixes
+
+- The choice “When in the way” for hiding the bar is now called “When a window is near”.
+- The switch for the preview of a screenshot is now next to the notifications.
+
 ## 1.3.0
 
 <!-- ru -->

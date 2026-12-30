@@ -444,6 +444,14 @@ impl App {
 
     /// Tooltips, and pictures of an app's windows when pointing at it.
     fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
+        if matches!(hit, Some((_, Slot::Desk, _)))
+            && self.shown.tip.as_ref().is_some_and(|p| p.what.is_settings_tip())
+            && spot.as_ref().and_then(|s| s.1.as_ref()).is_some_and(|t| !t.is_empty())
+        {
+            self.cancel(Tick::Tip);
+            self.show_tip();
+            return;
+        }
         self.hide_tip();
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
@@ -527,7 +535,13 @@ impl App {
                 let k = s.scale;
                 (s.m.id, rect((a.x - s.m.x as f32) / k, (a.y - s.m.y as f32) / k, a.w / k, a.h / k))
             } else { (mon, r) };
-            self.shown.tip = Some(Panel::new(What::Tip(t), mon, r));
+            let what = if slot == Slot::Desk {
+                let owner = self.shown.desk.as_ref().map_or(self.screens[n].m.id, |desk| desk.monitor);
+                What::SettingsTip(t, owner)
+            } else {
+                What::Tip(t)
+            };
+            self.shown.tip = Some(Panel::new(what, mon, r));
             self.dirty |= if slot == Slot::Desk { topic::SETTINGS_TIP } else { topic::VIEW };
         }
     }
@@ -1885,6 +1899,9 @@ impl App {
         self.show_focus(Some((self.screens[n].input, slot, p)));
     }
     pub fn show_focus(&mut self, f: Option<(isize, Slot, Place)>) {
+        self.show_focus_mode(f, true);
+    }
+    fn show_focus_mode(&mut self, f: Option<(isize, Slot, Place)>, scroll: bool) {
         if f.is_none() && self.focus.is_none() {
             return;
         }
@@ -1896,7 +1913,7 @@ impl App {
         self.focus = f;
         if let Some((w, slot, p)) = f {
             if let Some(n) = self.index(w) {
-                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.focus(cx, &s.what.clone(), Some(p)));
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.focus_mode(cx, &s.what.clone(), Some(p), scroll));
                 self.focus_name = self.screens[n].spot(slot, p).map(|s| s.0.label.clone()).unwrap_or_default();
             }
         }
@@ -1941,6 +1958,7 @@ impl App {
         if self.hover.is_some_and(|h| swapped.contains(&(h.0, h.1))) {
             self.hover = None;
         }
+        let fold_revealed = self.st.settings_view.fold_revealed.take();
         if std::mem::take(&mut self.focus_tray) && self.panel() == Some(&What::Quick(Quick::Main)) && self.shown.menu.is_none() {
             if let Some((n, slot)) = self.front() {
                 let p = self.screens[n].surface(slot).and_then(|s| first_tray(s.page.order().into_iter().filter_map(|p| Some((p, &s.page.spot(p)?.act)))));
@@ -1950,7 +1968,7 @@ impl App {
             }
         } else if let Some((w, slot, p)) = self.focus {
             let there = self.index(w).is_some_and(|n| self.screens[n].spot(slot, p).is_some());
-            self.show_focus(there.then_some((w, slot, p)));
+            self.show_focus_mode(there.then_some((w, slot, p)), !fold_revealed || slot != Slot::Desk);
         }
         if let (Some((w, x, y)), Grab::None) = (self.pointer, &self.grab) {
             if let Some(n) = self.index(w) {

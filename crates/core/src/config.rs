@@ -1390,6 +1390,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn obsolete_hidden_reservation_key_is_ignored() {
+        let settings = "[bar]\nhide = 'covered'\nreserve_space = false\ngap = 13.0\n";
+        let expected = Config::parse(settings);
+        assert_eq!(expected.bar.hide, Hide::Covered);
+        assert!(!expected.bar.reserve_space);
+        assert_eq!(expected.bar.gap, 13.0);
+        for value in [false, true] {
+            assert_eq!(Config::parse(&format!("{settings}reserve_hidden = {value}\n")), expected);
+        }
+    }
+
+    #[test]
     fn settings_skin_defaults_recovers_unknown_and_round_trips() {
         // Missing key defaults to Frosted without touching SavedTheme.
         let old = Config::parse("[look]\ntheme = \"light\"\n");

@@ -279,6 +279,7 @@ pub struct Out {
     /// Settings measure these in list coordinates, before painting any tiles.
     pub sections: Vec<(u8, f32)>,
     pub cards: Vec<Rect>,
+    pub folds: Vec<(&'static str, f32, f32)>,
     pub fold_arrow: Option<(Rect, bool)>,
     pub heading: Option<Rect>,
     pub sprites: Vec<Sprite>,

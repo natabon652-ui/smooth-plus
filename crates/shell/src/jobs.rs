@@ -40,6 +40,7 @@ pub enum Msg {
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
     Tray(os::tray::Event),
+    TaskbarGap(bool),
     Discord(crate::discord::Event),
     Windows(os::wins::Change),
     Placed(Option<u64>, isize, Option<bool>),

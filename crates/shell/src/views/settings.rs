@@ -19,7 +19,7 @@ pub const HEAD: f32 = 68.0;
 const ROW_PAD: f32 = 16.0;
 const ROW_RADIUS: f32 = 13.0;
 const ROW_CLEAR: f32 = 4.0;
-const LIST_BOTTOM: f32 = 12.0;
+pub const LIST_BOTTOM: f32 = 12.0;
 
 pub fn narrow(w: f32, h: f32) -> bool {
     w < 900.0 || h < 580.0
@@ -352,6 +352,7 @@ pub fn fixed(ui: &mut Ui, p: Page) {
         l.flush_card();
         l.ui.out.found = l.found;
         l.ui.out.cards = l.cards;
+        l.ui.out.folds = l.folds;
         1e5 - l.a.h
     };
     ui.out.body = Some((a, h + LIST_BOTTOM));
@@ -531,6 +532,8 @@ pub struct SettingsView {
     folds: std::cell::RefCell<Vec<(Page, &'static str)>>,
     pub cards_scroll: f32,
     pub restore_cards: std::cell::Cell<bool>,
+    pub reveal_fold: std::cell::Cell<Option<(Page, &'static str)>>,
+    pub fold_revealed: std::cell::Cell<bool>,
     pub(crate) skip_card: std::cell::Cell<Option<f32>>,
 }
 
@@ -657,6 +660,7 @@ struct List<'u, 'a, 'p> {
     card_w: f32,
     card_tail: Option<Rect>,
     cards: Vec<Rect>,
+    folds: Vec<(&'static str, f32, f32)>,
 }
 
 type Pick<'x> = (&'x str, bool, Change);
@@ -681,6 +685,7 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
             card_w: 800.0,
             card_tail: None,
             cards: vec![],
+            folds: vec![],
         }
     }
 
@@ -829,7 +834,7 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
         self.flush_card();
         self.a.cut_top(12.0);
         let header = self.a.cut_top(62.0);
-        self.fold_key = Some(key);
+        let prev_key = self.fold_key.replace(key);
         // This fold contains prose only. Give it one destination for both paragraphs.
         if key == "online" {
             self.record(header, title, note, &[]);
@@ -837,7 +842,7 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
         if self.collecting() {
             title.clone_into(&mut self.heading);
             rows(self);
-            self.fold_key = None;
+            self.fold_key = prev_key;
             return;
         }
         let view = &self.st.settings_view;
@@ -888,7 +893,10 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
             self.a.cut_top(4.0);
         }
         self.boundary(4);
-        self.fold_key = None;
+        if self.dry && open {
+            self.folds.push((key, header.y, self.a.y));
+        }
+        self.fold_key = prev_key;
     }
 
     fn link(&mut self, title: &str, target: Page) {
@@ -1926,13 +1934,21 @@ fn rows(l: &mut List, p: Page) {
             l.pick(
                 tr("Automatically hide the bar"),
                 tr("Touch the edge of the screen to bring it back"),
-                picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
+                picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When a window is near") => Hide::Covered, tr("Always") => Hide::Always),
             );
             l.boundary(1);
             match cfg.bar.hide {
                 Hide::Never => l.child(|l| l.toggle(tr("Keep windows clear of the bar"), tr("Maximized windows stop at the edge of the bar."), cfg.bar.reserve_space, defaults().bar.reserve_space, |c| c.bar.reserve_space ^= true)),
                 Hide::Covered => l.note(tr("The bar hides when a window reaches it. Notifications, codes and volume can still appear.")),
                 Hide::Always => l.note(tr("Notifications, codes and volume can still appear.")),
+            }
+            if cfg.bar.hide != Hide::Never && cfg.general.replace_taskbar && st.taskbar_gap {
+                l.button(
+                    tr("The hidden Windows taskbar still holds an empty strip."),
+                    tr("In the Windows settings, open Taskbar behaviors and set its position to Bottom."),
+                    tr("Open Windows settings"),
+                    Act::Url("ms-settings:taskbar".into()),
+                );
             }
             l.boundary(2);
             l.fold("more", tr("More"), tr("Open separate pop-ups"), |l| {
@@ -2311,6 +2327,7 @@ fn rows(l: &mut List, p: Page) {
             }
             l.toggle(tr("Do not disturb"), tr("New ones wait quietly in the home panel"), cfg.alerts.do_not_disturb, defaults().alerts.do_not_disturb, |c| c.alerts.do_not_disturb ^= true);
             l.toggle(tr("Show on the music island"), "", cfg.alerts.in_pill, defaults().alerts.in_pill, |c| c.alerts.in_pill ^= true);
+            l.toggle(tr("Show a screenshot preview"), tr("Drag a new screenshot from the music island to another app."), cfg.alerts.shots, defaults().alerts.shots, |c| c.alerts.shots ^= true);
             l.pick(tr("Time on screen"), "", picks!(cfg.alerts.seconds, alerts.seconds; tr("4 s") => 4, tr("6 s") => 6, tr("10 s") => 10, tr("20 s") => 20));
             l.toggle(tr("Reply from the island"), "", cfg.alerts.reply, defaults().alerts.reply, |c| c.alerts.reply ^= true);
             l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, defaults().alerts.codes, |c| c.alerts.codes ^= true);
@@ -2348,7 +2365,6 @@ fn rows(l: &mut List, p: Page) {
             );
             l.note(tr("History is encrypted and opens only under your Windows account. Pictures are stored as ordinary files."));
             l.section(tr("Screenshots"));
-            l.toggle(tr("Show a screenshot preview"), tr("Drag a new screenshot from the music island to another app."), cfg.alerts.shots, defaults().alerts.shots, |c| c.alerts.shots ^= true);
             l.toggle(
                 tr("Recognize text in screenshots"),
                 if cfg.feeds.clipboard { tr("Search in Win+V. Windows reads screenshots offline on this PC.") } else { tr("Requires “Remember what I copy”") },
@@ -3410,6 +3426,36 @@ mod navigation_tests {
     }
 
     #[test]
+    fn nearby_window_option_is_searchable_in_both_languages() {
+        let st = rich_settings();
+        for russian in [false, true] {
+            smooth_core::i18n::set_russian_here(Some(russian));
+            let hits = matches(&st, tr("When a window is near"));
+            assert!(hits.iter().any(|e| e.page == Page::Bar && e.title == tr("Automatically hide the bar")));
+        }
+        smooth_core::i18n::set_russian_here(None);
+    }
+
+    #[test]
+    fn taskbar_gap_hint_depends_on_the_hidden_bar_settings() {
+        let mut st = rich_settings();
+        let title = tr("The hidden Windows taskbar still holds an empty strip.");
+        for &hide in Hide::ALL {
+            for gap in [false, true] {
+                for replace in [false, true] {
+                    st.cfg.bar.hide = hide;
+                    st.cfg.general.replace_taskbar = replace;
+                    st.taskbar_gap = gap;
+                    let mut list = List::collect(&st, Page::Bar);
+                    rows(&mut list, Page::Bar);
+                    assert_eq!(list.entries.iter().any(|e| e.title == title),
+                        hide != Hide::Never && gap && replace);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn discord_preview_is_on_and_the_switch_restores_a_separate_island() {
         let mut cfg = Config::default();
         cfg.bar.show(Island::Discord, true);
@@ -3556,6 +3602,17 @@ mod navigation_tests {
                 }
                 assert!(pending.is_empty(), "{page:?} missing controls for {pending:?}");
             }
+            for russian in [false, true] {
+                smooth_core::i18n::set_russian_here(Some(russian));
+                let mut ui = Ui::new(p, &st, ctx);
+                ui.use_skin(Rc::new(st.skin_for(0)));
+                let mut list = List::new(&mut ui, Page::Bar, rect(0.0, 0.0, 558.0, 1e5), false);
+                rows(&mut list, Page::Bar);
+                let label = tr("When a window is near");
+                let option = ui.out.spots.iter().find(|s| s.label == label).unwrap();
+                assert!(ui.p.measure(label, 13.0, 600) + 10.0 <= option.r.w);
+            }
+            smooth_core::i18n::set_russian_here(None);
         }).unwrap();
     }
 

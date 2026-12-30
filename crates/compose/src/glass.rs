@@ -464,12 +464,21 @@ impl Glass {
 
     /// Change how it looks, in `time`.
     pub fn style(&self, s: &GlassStyle, p: &Palette, time: Duration) -> Result<()> {
+        self.style_with_backdrop(s, &s.backdrop, p, time)
+    }
+
+    /// Keep the moving outline and shadow with a solid surface.
+    pub fn solid_style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
+        self.style_with_backdrop(s, &Backdrop::Solid, p, Duration::ZERO)
+    }
+
+    fn style_with_backdrop(&self, s: &GlassStyle, backdrop: &Backdrop, p: &Palette, time: Duration) -> Result<()> {
         let c = &self.gfx.compositor;
         self.keep(time)?;
         self.outline.set(&self.props, self.outline.round.get())?;
         let fill = |v: &SpriteVisual, b: &dyn Fn() -> Result<CompositionBrush>| v.SetBrush(&Outline::within(&b()?, &self.outline.inside)?);
         let solid = || c.CreateColorBrushWithColor(ui_color(p.solid))?.cast();
-        match &s.backdrop {
+        match backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
                     let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
@@ -485,7 +494,7 @@ impl Glass {
             Backdrop::Solid => fill(&self.backdrop, &solid)?,
         }
         if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live);
+            let live = matches!(backdrop, Backdrop::Live);
             if live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
                 let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;

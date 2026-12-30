@@ -352,6 +352,7 @@ struct ListSplit {
     seam: f32,
     scale: f32,
     fold: bool,
+    old_thumb: (f32, f32),
     card: Option<SplitCard>,
     outgoing: ContainerVisual,
     incoming: ContainerVisual,
@@ -563,6 +564,24 @@ fn list_change(old: &[(u8, f32)], new: &[(u8, f32)], fold_rim: bool) -> Option<(
     Some((start - rim, was - rim, seam - rim, id == 3))
 }
 
+/// Scroll target when a settings fold opens so what opened is visible without losing the header.
+fn fold_target_scroll(header_y: f32, end_y: f32, view_h: f32, scroll: f32, limit: f32) -> f32 {
+    const TOP_PAD: f32 = 8.0;
+    let fold_bottom = end_y + settings::LIST_BOTTOM;
+    if fold_bottom - header_y <= view_h {
+        if header_y >= scroll && fold_bottom <= scroll + view_h {
+            scroll
+        } else if fold_bottom > scroll + view_h {
+            (fold_bottom - view_h).clamp(0.0, limit)
+        } else {
+            let pad = TOP_PAD.min(view_h - (fold_bottom - header_y));
+            (header_y - pad).clamp(0.0, limit)
+        }
+    } else {
+        (header_y - TOP_PAD).clamp(0.0, limit)
+    }
+}
+
 /// Opacities `(outgoing, incoming)` for the middle bands of a list split.
 /// When one band is empty (at most a pixel past `start`), use the taller band
 /// as a curtain revealed or covered by the moving edge so a translucent plate
@@ -575,6 +594,184 @@ fn band_opacities(start: f32, was: f32, seam: f32) -> ((f32, f32), (f32, f32)) {
     } else {
         ((1.0, 1.0), (0.0, 0.0))
     }
+}
+
+#[test]
+fn fold_target_scroll_geometry() {
+    let bottom = settings::LIST_BOTTOM;
+    // Short fold partially below the view: scroll just enough to show end + bottom margin.
+    assert_eq!(fold_target_scroll(350.0, 490.0, 400.0, 0.0, 490.0 + bottom - 400.0), 490.0 + bottom - 400.0);
+    // Short fold barely fits: header sits at the top edge (0) and bottom stays visible.
+    let end = 300.0 + 400.0 - bottom;
+    assert_eq!(fold_target_scroll(300.0, end, 400.0, 100.0, 300.0), 300.0);
+    // Fold taller than the view: header sits 8 px below the top edge.
+    assert_eq!(fold_target_scroll(300.0, 800.0, 400.0, 100.0, 412.0), 292.0);
+    // Tall fold already near the top never scrolls negative.
+    assert_eq!(fold_target_scroll(5.0, 600.0, 400.0, 0.0, 212.0), 0.0);
+    // Already completely visible: do not move at all (both from 0 and scrolled).
+    assert_eq!(fold_target_scroll(200.0, 340.0, 400.0, 0.0, 0.0), 0.0);
+    assert_eq!(fold_target_scroll(400.0, 540.0, 400.0, 250.0, 300.0), 250.0);
+    // Header scrolled above top while bottom fits: bring header back in without losing bottom.
+    assert_eq!(fold_target_scroll(200.0, 340.0, 400.0, 220.0, 300.0), 192.0);
+    // Never scroll header out of view.
+    for (hy, ey, vh, sc) in [
+        (350.0, 490.0, 400.0, 0.0),
+        (300.0, 800.0, 400.0, 100.0),
+        (300.0, 688.0, 400.0, 50.0),
+        (10.0, 500.0, 300.0, 0.0),
+    ] {
+        let limit = (ey + bottom - vh).max(0.0);
+        let to = fold_target_scroll(hy, ey, vh, sc, limit);
+        assert!(to <= hy + 1e-4, "header scrolled out: to={to} > hy={hy}");
+        assert!(to >= 0.0 && to <= limit + 1e-4);
+    }
+}
+
+#[test]
+fn opening_a_fold_scrolls_smoothly_and_closing_only_clamps() -> Result<()> {
+    use windows::Win32::System::WinRT::*;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })?
+    };
+    let gfx = &Gfx::new()?;
+    let look = smooth_platform::util::SystemLook {
+        dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None,
+    };
+    let lens = Lens::new(gfx)?;
+    let style = GlassStyle::new(gfx, smooth_compose::Backdrop::Solid, 1.0,
+        smooth_compose::glass::Shade { on: false, strength: 1.0, soft: 0.5 })?;
+
+    let make_state = || {
+        let mut st = State::new(Default::default(), look);
+        st.gentle = true;
+        st.cfg.look.shadow = true;
+        st
+    };
+
+    // 1. Short fold on narrow 800x600 at scale 1.0 and 1.5.
+    for scale in [1.0_f32, 1.5] {
+        let st = make_state();
+        let ctx = Ctx { w: 800.0, h: 600.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
+        let r = rect(0.0, 0.0, 776.0, 510.0);
+        let colors = What::Settings(SettingsPage::Colors);
+        let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale, base: scale, lens: &lens, changing_theme: false, pal: None };
+        let mut desk = Surface::new(&cx, &style, (ctx.w, ctx.h), &colors, r, (0.5, 0.5), 0.0)?;
+        desk.glass.show()?;
+        let closed_scroll = desk.page.scrolled();
+        assert_eq!(closed_scroll, 0.0);
+
+        st.settings_view.toggle(SettingsPage::Colors, "more");
+        st.settings_view.reveal_fold.set(Some((SettingsPage::Colors, "more")));
+        let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale, base: scale, lens: &lens, changing_theme: false, pal: None };
+        desk.update(&cx, &style, &colors, r, views::topic::VIEW, cx.motion.follow())?;
+        assert!(st.settings_view.reveal_fold.get().is_none());
+        assert!(st.settings_view.fold_revealed.take());
+        let body = desk.page.body.as_ref().unwrap();
+        let &(_, hy, ey) = desk.page.out.folds.iter().find(|&&(k, _, _)| k == "more").unwrap();
+        assert!(body.split.is_some(), "fold open must split and scroll as one movement");
+        assert!(body.scroll > 0.0, "narrow 800x600 scale={scale}: expected scroll");
+        assert!(hy >= body.scroll, "header must stay visible");
+        assert!(ey + settings::LIST_BOTTOM <= body.scroll + body.area.h + 0.5);
+
+        // Second click to close while still moving reverses cleanly and only clamps.
+        st.settings_view.toggle(SettingsPage::Colors, "more");
+        st.settings_view.reveal_fold.set(None);
+        let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale, base: scale, lens: &lens, changing_theme: false, pal: None };
+        desk.update(&cx, &style, &colors, r, views::topic::VIEW, cx.motion.follow())?;
+        let body = desk.page.body.as_ref().unwrap();
+        assert!(body.split.is_some());
+        assert!(body.scroll <= body.limit() + 1e-4);
+        desk.tick(Instant::now() + Duration::from_secs(5));
+        assert!(desk.page.body.as_ref().unwrap().split.is_none());
+    }
+
+    // 2. Fold taller than the view at 800x600 (both animated and reduced motion).
+    for reduced in [false, true] {
+        let st = make_state();
+        let mut motion = Motion::default();
+        motion.reduced = reduced;
+        let ctx = Ctx { w: 800.0, h: 600.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
+        let r = rect(0.0, 0.0, 776.0, 510.0);
+        let keys = What::Settings(SettingsPage::Keys);
+        let cx = Cx { gfx, st: &st, motion, ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        let mut desk = Surface::new(&cx, &style, (ctx.w, ctx.h), &keys, r, (0.5, 0.5), 0.0)?;
+        desk.glass.show()?;
+        st.settings_view.toggle(SettingsPage::Keys, "keys");
+        st.settings_view.reveal_fold.set(Some((SettingsPage::Keys, "keys")));
+        let cx = Cx { gfx, st: &st, motion, ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        desk.update(&cx, &style, &keys, r, views::topic::VIEW, cx.motion.follow())?;
+        let body = desk.page.body.as_ref().unwrap();
+        let &(_, hy, ey) = desk.page.out.folds.iter().find(|&&(k, _, _)| k == "keys").unwrap();
+        assert!(ey + settings::LIST_BOTTOM - hy > body.area.h, "Keys fold must be taller than 800x600 view");
+        assert_eq!(body.split.is_some(), !reduced);
+        assert!((body.scroll - (hy - 8.0)).abs() < 0.5, "scroll={} vs hy-8={}", body.scroll, hy - 8.0);
+    }
+
+    // 3. Already visible: large window, fold fits completely without scrolling.
+    {
+        let st = make_state();
+        let ctx = Ctx { w: 1280.0, h: 900.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
+        let r = rect(0.0, 0.0, settings::W, settings::H);
+        let motion_page = What::Settings(SettingsPage::Motion);
+        let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        let mut desk = Surface::new(&cx, &style, (ctx.w, ctx.h), &motion_page, r, (0.5, 0.5), 0.0)?;
+        desk.glass.show()?;
+        st.settings_view.toggle(SettingsPage::Motion, "more");
+        st.settings_view.reveal_fold.set(Some((SettingsPage::Motion, "more")));
+        let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        desk.update(&cx, &style, &motion_page, r, views::topic::VIEW, cx.motion.follow())?;
+        let body = desk.page.body.as_ref().unwrap();
+        assert!(body.total <= body.area.h, "Motion open total={} should fit in area.h={}", body.total, body.area.h);
+        assert_eq!(body.scroll, 0.0);
+    }
+
+    // 4. Closing when scrolled down inside the fold keeps clamping only (no own scroll when it still fits).
+    {
+        let st = make_state();
+        let ctx = Ctx { w: 800.0, h: 600.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
+        let r = rect(0.0, 0.0, 776.0, 510.0);
+        let search = What::Settings(SettingsPage::Search);
+        st.settings_view.toggle(SettingsPage::Search, "start");
+        let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        let mut desk = Surface::new(&cx, &style, (ctx.w, ctx.h), &search, r, (0.5, 0.5), 0.0)?;
+        desk.glass.show()?;
+        desk.page.scroll_to(&cx, &search, desk.page.body.as_ref().unwrap().limit())?;
+        assert!(desk.page.scrolled() > 0.0);
+        st.settings_view.toggle(SettingsPage::Search, "start");
+        st.settings_view.reveal_fold.set(None);
+        let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        desk.update(&cx, &style, &search, r, views::topic::VIEW, cx.motion.follow())?;
+        let body = desk.page.body.as_ref().unwrap();
+        assert_eq!(body.scroll, body.limit());
+    }
+
+    // 5. Search target takes precedence over reveal_fold.
+    {
+        let st = make_state();
+        let mut motion = Motion::default();
+        motion.reduced = true;
+        let query = smooth_core::i18n::tr("Middle-click to close an app");
+        let hits = views::settings::matches(&st, query);
+        let hit = hits.iter().find(|e| e.page == SettingsPage::Icons && e.title == query).unwrap();
+        st.find.target.set(Some((SettingsPage::Icons, hit.row)));
+        st.settings_view.reveal_fold.set(Some((SettingsPage::Icons, "more")));
+        let ctx = Ctx { w: 800.0, h: 600.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
+        let r = rect(0.0, 0.0, 776.0, 510.0);
+        let cx = Cx { gfx, st: &st, motion, ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        let desk = Surface::new(&cx, &style, (ctx.w, ctx.h), &What::Settings(SettingsPage::Icons), r, (0.5, 0.5), 0.0)?;
+        assert!(st.find.target.get().is_none());
+        let area = desk.page.out.body.unwrap().0;
+        let place = desk.page.order().into_iter().find(|&p| desk.page.spot(p).unwrap().label == query).unwrap();
+        let row = desk.page.place(place).unwrap();
+        assert!(row.y >= area.y && row.bottom() <= area.bottom());
+    }
+
+    Ok(())
 }
 
 #[test]
@@ -1028,7 +1225,7 @@ impl Body {
                 band.layer.visual.SetBrush(band.layer.brush())?;
             }
         }
-        self.split = Some(ListSplit { start, was, seam, scale: k, fold, card: split_card, outgoing, incoming, lower });
+        self.split = Some(ListSplit { start, was, seam, scale: k, fold, old_thumb: (old_height, old_limit), card: split_card, outgoing, incoming, lower });
         let at = self.scroll.min(self.limit());
         if at != self.scroll {
             self.scroll = at;
@@ -1783,6 +1980,22 @@ impl Body {
         self.paint(cx, w, false)?;
         glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
         self.mark(cx.scale, spring)
+    }
+    /// Scroll during a split while keeping the scroll mark's size and opacity tied to the moving edge.
+    fn go_with_split(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>, glass: &Glass) -> Result<()> {
+        let to = to.clamp(0.0, self.limit());
+        if to == self.scroll {
+            return Ok(());
+        }
+        self.go(cx, w, to, spring)?;
+        if let Some(s) = &self.split {
+            let height = self.thumb.visual.Size()?.Y;
+            let (was, seam) = (s.was, s.seam);
+            glass.along(&self.thumb.visual, h!("Size.Y"), (was, seam), (s.old_thumb.0, height))?;
+            glass.along(&self.thumb.visual, h!("Opacity"), (was, seam),
+                ((s.old_thumb.1 > 0.0) as u8 as f32, (self.limit() > 0.0) as u8 as f32))?;
+        }
+        Ok(())
     }
     /// Begin where the page before this one had got to.
     fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
@@ -2983,6 +3196,21 @@ impl Page {
                 }
             }
         }
+        let reveal_fold = matches!(w, What::Settings(_))
+            .then(|| cx.st.settings_view.reveal_fold.take())
+            .flatten();
+        let fold_span = match (reveal_fold, w) {
+            (Some((page, key)), What::Settings(now))
+                if page == *now
+                    && !swap
+                    && out.found.is_none()
+                    && !cx.st.settings_view.restore_cards.get()
+                    && cx.st.draft(Field::FindSetting).is_empty() =>
+            {
+                out.folds.iter().copied().find(|&(k, _, _)| k == key).map(|(_, hy, ey)| (hy, ey))
+            }
+            _ => None,
+        };
         if let (Some(b), Some((area, total))) = (&mut self.body, out.body) {
             if !swap && b.area == area && b.total != total && matches!(w, What::Settings(_)) {
                 let fold_rim = out.skin.as_ref().is_none_or(|s| s.rows != crate::skin::Rows::Tiles);
@@ -3124,6 +3352,20 @@ impl Page {
                     if let Some((r, _)) = b.out.ring {
                         let before = b.scroll;
                         b.show(cx, w, r)?;
+                        finish_carry |= b.scroll != before;
+                    }
+                }
+                if let Some((header_y, end_y)) = fold_span {
+                    cx.st.settings_view.fold_revealed.set(true);
+                    let target = fold_target_scroll(header_y, end_y, b.area.h, b.scroll, b.limit());
+                    if target != b.scroll {
+                        let before = b.scroll;
+                        let spring = if b.split.is_some() {
+                            cx.motion.follow().map(|s| Spring::new(s.omega, 1.0))
+                        } else {
+                            grows.and_then(|_| cx.motion.follow()).filter(|_| cx.st.gentle).map(|s| Spring::new(s.omega, 1.0))
+                        };
+                        b.go_with_split(cx, w, target, spring, glass)?;
                         finish_carry |= b.scroll != before;
                     }
                 }
@@ -4127,6 +4369,9 @@ impl Page {
 
     /// The frame that shows where the keyboard is.
     pub fn focus(&mut self, cx: &Cx, w: &What, p: Option<Place>) -> Result<()> {
+        self.focus_mode(cx, w, p, true)
+    }
+    pub fn focus_mode(&mut self, cx: &Cx, w: &What, p: Option<Place>, scroll: bool) -> Result<()> {
         if let Some(f) = &self.focus {
             f.hide(Duration::ZERO)?;
         }
@@ -4165,9 +4410,13 @@ impl Page {
                         b.focus = Some(f);
                     }
                     b.focus.as_ref().unwrap().go(px(r, k), q, None, Duration::ZERO)?;
-                    let before = b.scroll;
-                    b.show(cx, w, r)?;
-                    b.scroll != before
+                    if scroll {
+                        let before = b.scroll;
+                        b.show(cx, w, r)?;
+                        b.scroll != before
+                    } else {
+                        false
+                    }
                 };
                 if scrolled {
                     self.finish_hover_carry()?;
@@ -4386,7 +4635,7 @@ impl Surface {
             glass.over()?;
         }
         let pal = cx.st.pal_for(cx.ctx.monitor, what);
-        glass.style(style, &pal, Duration::ZERO)?;
+        Self::style(&glass, style, what, &pal, Duration::ZERO)?;
         if matches!(what, What::Tip(_)) {
             glass.quiet_rim(0.4)?;
         }
@@ -4403,6 +4652,13 @@ impl Surface {
         s.page.paint(&inner, &s.glass, what, r, false)?;
         Ok(s)
     }
+    fn style(glass: &Glass, style: &GlassStyle, what: &What, pal: &Palette, time: Duration) -> Result<()> {
+        if what.is_settings_tip() {
+            glass.solid_style(style, pal)
+        } else {
+            glass.style(style, pal, time)
+        }
+    }
     pub fn release_pin(&mut self, app: &str, motion: Motion) -> Result<()> {
         let r = self.glass.target().rect;
         let root = &self.glass.root;
@@ -4411,7 +4667,7 @@ impl Surface {
         Ok(())
     }
     pub fn show_popup(&self, motion: Motion, fallback: (f32, f32)) -> Result<()> {
-        if let (What::Tip(_), Some(origin)) = (&self.what, self.popup_origin) {
+        if let Some(origin) = self.popup_origin.filter(|_| self.what.is_tip()) {
             // A few words need no leap out of a point.
             return self.glass.pop_in(origin, motion.popover());
         }
@@ -4426,7 +4682,7 @@ impl Surface {
             b.finish_landing()?;
         }
         match self.popup_origin {
-            Some(origin) if !matches!(self.what, What::Tip(_)) => self.glass.shrink_to(origin, motion.feedback(), motion.popover()),
+            Some(origin) if !self.what.is_tip() => self.glass.shrink_to(origin, motion.feedback(), motion.popover()),
             _ => self.glass.pop_out(motion.popover().mul_f32(0.8)),
         }
     }
@@ -4524,7 +4780,7 @@ impl Surface {
             self.pal = pal;
             inner.changing_theme = true;
             let time = if self.glass.visible() { inner.color_time() } else { Duration::ZERO };
-            self.glass.style(style, &pal, time)?;
+            Self::style(&self.glass, style, what, &pal, time)?;
             if change == views::Change::InPlace {
                 self.page.recolor(&inner, what)?;
             }
@@ -4607,7 +4863,7 @@ impl Surface {
         let pal = cx.st.pal_for(cx.ctx.monitor, &self.what);
         self.pal = pal;
         let soft = cx.st.gentle && self.glass.visible();
-        self.glass.style(style, &pal, if soft { cx.color_time() } else { Duration::ZERO })?;
+        Self::style(&self.glass, style, &self.what, &pal, if soft { cx.color_time() } else { Duration::ZERO })?;
         if let Some(n) = &mut self.page.nav {
             let nav_pal = cx.st.skin_for(cx.ctx.monitor).sidebar;
             n.pal = nav_pal;

@@ -518,6 +518,9 @@ impl Overlay {
             strip.set(&self.m, self.edge, height, st.cfg.general.replace_taskbar);
         }
     }
+    pub fn strip_hwnd(&self) -> Option<isize> {
+        self.strip.as_ref().map(Strip::hwnd)
+    }
     pub fn requery_strip(&self, h: isize) {
         if let Some(strip) = self.strip.as_ref().filter(|s| h == 0 || s.hwnd() == h) {
             strip.requery();
@@ -803,7 +806,7 @@ impl Overlay {
                 _ if host.is_some() && panel.as_ref().is_some_and(|q| q.what == p.what) => host.unwrap().1,
                 // Magnified apps reach above the bar.
                 What::Tip(_) if picker.as_ref() == Some(p) => layout::above(st, cx.ctx, p.from, s, 9.0),
-                What::Tip(_) | What::AppVolume => {
+                What::Tip(_) | What::SettingsTip(..) | What::AppVolume => {
                     let gap = if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 9.0 + 10.0 * cx.ctx.zoom } else { 9.0 };
                     layout::by_button(st, cx.ctx, p.from, s, gap)
                 }
@@ -849,7 +852,8 @@ impl Overlay {
             if let (Some(old), Some(next)) = (slot.as_ref(), want.as_ref()) {
                 let menu = matches!(next.what, What::Menu(_));
                 let hint = matches!(next.what, What::Tip(_)) && old.popup_origin.is_some();
-                if (menu || hint) && old.what != next.what && (menu || old.popup_origin != popup_origin(next)) {
+                let changes_tip_style = old.what.is_settings_tip() != next.what.is_settings_tip();
+                if changes_tip_style || (menu || hint) && old.what != next.what && (menu || old.popup_origin != popup_origin(next)) {
                     old.hide_popup(motion)?;
                     self.leaving.push((slot.take().unwrap(), None));
                 }
@@ -861,7 +865,7 @@ impl Overlay {
                         s.popup_origin = popup_origin(&p);
                     }
                     // With an island on it, its neighbours move along.
-                    let on = if s.hosts().is_some() { one } else { motion.follow().filter(|_| s.what == p.what).or(motion.panel()) };
+                    let on = if s.hosts().is_some() { one } else { motion.follow().filter(|_| s.what == p.what || p.what.is_settings_tip()).or(motion.panel()) };
                     s.update(&cx, &self.style, &p.what, r, dirty, on)?;
                 }
                 (None, Some(p)) => {
