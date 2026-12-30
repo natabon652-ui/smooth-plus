@@ -1,4 +1,5 @@
-//! Audio toggles and Development UIA tree probes. Never invoke `rtc-disconnect`.
+//! Audio toggles and UIA tree probes for the Rust client (Phoenix), development or official build.
+//! Never invoke `rtc-disconnect`.
 use super::signs::Sign;
 use smooth_platform::tray::DiscordKind;
 use smooth_platform::{util, wins};
@@ -253,7 +254,8 @@ fn read_dev_window(uia: &IUIAutomation, h: HWND) -> Result<TreeState> {
     }
 }
 
-/// Probe a Discord Development process without holding any locks. Any UIA error yields `Unknown`.
+/// Probe a `DiscordKind::Development` (the Rust client (Phoenix), development or official build)
+/// process without holding any locks. Any UIA error yields `Unknown`.
 pub fn read_dev_tree(uia: &IUIAutomation, pid: u32) -> TreeState {
     let wins = windows(pid, DiscordKind::Development);
     if wins.is_empty() {

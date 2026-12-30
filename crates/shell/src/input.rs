@@ -280,12 +280,12 @@ impl App {
                         let Some((Act::Window(win), r)) = self.screens[n].spot(Slot::Pop, place).map(|(s, r)| (s.act.clone(), r)) else { return };
                         let home = self.screens[n].nest(&self.st).unwrap_or_default();
                         self.feel(n, Slot::Pop, place, None);
+                        self.shown.cargo = Some(Cargo { win, app: false, at: self.last, grip: (px - r.x, py - r.y), home, to: None });
                         self.close(false);
                         self.point(n, None);
                         // An earlier press does not count.
                         util::pressed(VK_ESCAPE);
                         self.grab = Grab::Window;
-                        self.shown.cargo = Some(Cargo { win, app: false, at: self.last, grip: (px - r.x, py - r.y), home, to: None });
                         self.haul();
                     }
                     _ => {}
@@ -361,6 +361,7 @@ impl App {
         }
     }
     fn drop_window(&mut self) {
+        self.mouse_watch.stop();
         self.dirty |= topic::VIEW;
         let Some((win, to)) = self.shown.cargo.take().and_then(|c| Some((c.win, c.to?))) else { return };
         if wins::move_to(win, &to) {
@@ -377,12 +378,6 @@ impl App {
     pub fn point(&mut self, n: usize, at: Option<(f32, f32)>) {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
-        let over_nav = at.filter(|_| matches!(hit, Some((_, Slot::Desk, _))))
-            .zip(self.screens[n].surface(Slot::Desk))
-            .is_some_and(|((x, _), desk)| x - desk.rect.x < desk.page.nav_right() * desk.zoom);
-        if self.screens[n].surface(Slot::Desk).is_some_and(|s| s.page.nav_pointer_changed(over_nav)) {
-            let _ = self.screens[n].with(&self.st, self.motion, Slot::Desk, |cx, desk| desk.page.nav_pointer(cx, over_nav));
-        }
         let grown = self.shown.panel.as_ref().and_then(|p| p.grows).map(Slot::Bar);
         for slot in [Slot::Sheet, Slot::Pop, Slot::Desk].into_iter().chain(grown) {
             let Some(s) = self.screens[n].surface(slot) else { continue };
@@ -632,7 +627,7 @@ impl App {
                 self.set_field(self.home_field());
             }
             let desk = self.screens[n].surface(slot).filter(|_| slot == Slot::Desk && button == Button::Left).filter(|s| x >= s.rect.x + s.page.nav_right() * s.zoom).map(|s| (s.rect, s.zoom));
-            if let Some((r, _)) = desk.filter(|(r, zoom)| y - r.y < crate::views::settings::HEAD * zoom) {
+            if let Some((r, _)) = desk.filter(|(r, zoom)| y - r.y < crate::views::settings::head_height(r.w / zoom, r.h / zoom) * zoom) {
                 win::capture(Some(h));
                 let k = self.screens[n].scale;
                 self.grab = Grab::Desk((x - r.x) * k, (y - r.y) * k);
@@ -823,6 +818,7 @@ impl App {
             }
             Grab::Window => {
                 self.shown.cargo = None;
+                self.mouse_watch.stop();
                 self.dirty |= topic::VIEW;
             }
             Grab::Chip(_, h, ..) => self.drop_chip(h),
@@ -2055,8 +2051,9 @@ impl App {
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
             Key::SwitchDone => {
                 let to = self.st.switch.get(self.st.selected).copied();
-                self.end_switch();
+                self.end_switch(to.is_none());
                 if let Some(h) = to {
+                    self.mouse_watch.stop();
                     wins::activate(h);
                 }
             }
@@ -2084,11 +2081,18 @@ impl App {
             self.open(What::Switcher, Some(self.working()), None);
         }
     }
-    pub fn end_switch(&mut self) {
+    pub fn clear_switch(&mut self) {
         self.cancel(Tick::Switcher);
         keys::end_switch(self.switch_generation);
         self.st.switch.clear();
         self.switch_all.clear();
+    }
+    fn end_switch(&mut self, cancel: bool) {
+        if self.switch_focused && self.panel() == Some(&What::Switcher) {
+            // close also ends the hook session for a mouse pick while Alt is down.
+            return self.close(cancel);
+        }
+        self.clear_switch();
         if self.panel() == Some(&What::Switcher) {
             self.close(false);
         }
@@ -2096,7 +2100,7 @@ impl App {
     fn switch_key(&mut self, k: VIRTUAL_KEY) {
         let filter = !self.st.draft(Field::Filter).is_empty();
         match k {
-            VK_ESCAPE => return self.end_switch(),
+            VK_ESCAPE => return self.end_switch(true),
             VK_LEFT => return self.choose(-1),
             VK_RIGHT => return self.choose(1),
             VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),

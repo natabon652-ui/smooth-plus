@@ -1,5 +1,6 @@
 //! Classic Discord uses tray icons as the sole source of truth and UIA only for clicks.
-//! Discord Development adds a lightweight background UIA poller when its process is present.
+//! `DiscordKind::Development` (the Rust client (Phoenix), development or official build)
+//! adds a lightweight background UIA poller when its process is present.
 mod controls;
 mod signs;
 
@@ -7,8 +8,8 @@ pub use controls::{windows, Button, TreeState};
 pub use signs::Sign;
 use crate::jobs::{Link, Msg};
 use signs::Samples;
-use smooth_platform::{image::Pixels, tray::{DiscordKind, Icon}, util, wins};
-use std::collections::{HashMap, VecDeque};
+use smooth_platform::{image::Pixels, tray::{discord_kind, DiscordKind, Icon}, util, wins};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -54,6 +55,8 @@ pub struct Discord {
     poller: Option<DevPoller>,
     calls: Vec<Call>,
     dev: HashMap<u32, DevTrack>,
+    /// Classic-path Discord processes already observed with a visible `Zed::Window`.
+    zed: HashSet<u32>,
     // Discard late replies from before tray::stop.
     stopped: Option<Instant>,
 }
@@ -172,10 +175,15 @@ impl Drop for Call {
 }
 
 pub fn is_dev_exe(path: &str) -> bool {
-    Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("discorddevelopment.exe"))
+    discord_kind(path) == Some(DiscordKind::Development)
+}
+
+fn is_dev_win(w: &wins::Win) -> bool {
+    is_dev_exe(&w.exe) || (w.class == "Zed::Window" && discord_kind(&w.exe).is_some())
+}
+
+fn kind_for(zed: &HashSet<u32>, pid: u32, kind: DiscordKind) -> DiscordKind {
+    if zed.contains(&pid) { DiscordKind::Development } else { kind }
 }
 
 /// Pure rule for which active call the island shows: the one noticed most recently.
@@ -194,7 +202,8 @@ fn next_misses(prev: u8, was_in_call: bool, tree: TreeState) -> u8 {
     }
 }
 
-/// Pure rule for Discord Development call & mic/audio state from tray sign, UIA tree, and minimised status.
+/// Pure rule for `DiscordKind::Development` (the Rust client (Phoenix), development or official build)
+/// call & mic/audio state from tray sign, UIA tree, and minimised status.
 /// - Recognised call tray sign (`Connected`/`Speaking`/`Muted`/`Deafened`) takes priority over the tree.
 /// - `Idle`/`Unread` from fallback tray recognition never ends a call while a visible tree shows `rtc-disconnect`
 ///   nor while the window is minimised.
@@ -348,19 +357,29 @@ impl Discord {
         self.calls[0].exe = PREVIEW.into();
     }
 
+    fn effective_kind(&self, pid: u32, kind: DiscordKind) -> DiscordKind {
+        kind_for(&self.zed, pid, kind)
+    }
+
+    pub fn is_zed(&self, pid: u32) -> bool {
+        self.zed.contains(&pid)
+    }
+
     pub fn stop(&mut self) {
         self.stopped = Some(Instant::now());
         self.poller = None;
         self.calls.clear();
         self.dev.clear();
+        self.zed.clear();
     }
 
     // One ordered worker, created only when the first Discord icon arrives.
     // Repaints, balloons, tooltips and other programs' icons do not count as acknowledgments.
     pub fn icons(&mut self, link: &Link, old: &[Icon], new: &[Icon]) {
         let now = Instant::now();
+        let zed = &self.zed;
         for c in &mut self.calls {
-            let in_tray = new.iter().any(|i| i.discord.is_some_and(|d| d.0 == c.pid && d.2 == c.kind));
+            let in_tray = new.iter().any(|i| i.discord.is_some_and(|d| d.0 == c.pid && kind_for(zed, d.0, d.2) == c.kind));
             if c.kind == DiscordKind::Classic && !in_tray {
                 c.missing.get_or_insert(now + GRACE);
                 c.live.store(false, Ordering::Release);
@@ -375,7 +394,8 @@ impl Discord {
             }
         }
         for i in new {
-            let Some((pid, at, kind)) = i.discord else { continue };
+            let Some((pid, at, raw_kind)) = i.discord else { continue };
+            let kind = self.effective_kind(pid, raw_kind);
             if kind == DiscordKind::Development {
                 self.dev.entry(pid).or_default().had_tray = true;
             }
@@ -410,7 +430,8 @@ impl Discord {
         }
     }
 
-    /// Keep the Development background poller and process presence in sync with tray, windows, display and games.
+    /// Keep the `DiscordKind::Development` (Phoenix) background poller and process presence
+    /// in sync with tray, windows, display and games.
     pub fn sync_dev(
         &mut self,
         link: &Link,
@@ -421,27 +442,42 @@ impl Discord {
         wins: &[wins::Win],
     ) {
         let now = Instant::now();
+        for w in wins {
+            if w.pid != 0 && w.class == "Zed::Window" && discord_kind(&w.exe).is_some() && self.zed.insert(w.pid) {
+                // Never keep a Classic and a Development call for one pid.
+                self.calls.retain(|c| !(c.pid == w.pid && c.kind == DiscordKind::Classic));
+            }
+        }
+        self.zed.retain(|pid| {
+            tray.iter().any(|i| i.discord.is_some_and(|d| d.0 == *pid))
+                || wins.iter().any(|w| w.pid == *pid)
+                || self.calls.iter().any(|c| c.pid == *pid)
+        });
+
         let mut dev_pids: Vec<u32> = Vec::new();
         for i in tray {
-            if let Some((pid, _, DiscordKind::Development)) = i.discord {
-                self.dev.entry(pid).or_default().had_tray = true;
-                dev_pids.push(pid);
+            if let Some((pid, _, kind)) = i.discord {
+                if self.effective_kind(pid, kind) == DiscordKind::Development {
+                    self.dev.entry(pid).or_default().had_tray = true;
+                    dev_pids.push(pid);
+                }
             }
         }
         for w in wins {
-            if w.pid != 0 && is_dev_exe(&w.exe) {
+            if w.pid != 0 && is_dev_win(w) {
                 dev_pids.push(w.pid);
             }
         }
         dev_pids.sort_unstable();
         dev_pids.dedup();
 
+        let zed = &self.zed;
         for c in &mut self.calls {
             if c.kind != DiscordKind::Development {
                 continue;
             }
-            let in_tray = tray.iter().any(|i| i.discord.is_some_and(|d| d.0 == c.pid && d.2 == DiscordKind::Development));
-            let in_wins = wins.iter().any(|w| w.pid == c.pid && is_dev_exe(&w.exe));
+            let in_tray = tray.iter().any(|i| i.discord.is_some_and(|d| d.0 == c.pid && kind_for(zed, d.0, d.2) == DiscordKind::Development));
+            let in_wins = wins.iter().any(|w| w.pid == c.pid && is_dev_win(w));
             let had_tray = self.dev.get(&c.pid).is_some_and(|d| d.had_tray);
             let present = if had_tray { in_tray } else { in_tray || in_wins };
             if !present {
@@ -491,7 +527,7 @@ impl Discord {
     }
 
     fn observe_classic(&mut self, pid: u32, at: Instant, sign: Option<Sign>) -> bool {
-        if self.stopped.is_some_and(|s| at <= s) {
+        if self.stopped.is_some_and(|s| at <= s) || self.zed.contains(&pid) {
             return false;
         }
         if matches!(sign, Some(Sign::Idle | Sign::Unread)) {
@@ -542,6 +578,7 @@ impl Discord {
             }
             changed
         } else {
+            self.calls.retain(|c| !(c.pid == pid && c.kind == DiscordKind::Classic));
             self.calls.push(Call::new(pid, DiscordKind::Development, at, sign));
             true
         }
@@ -620,19 +657,20 @@ impl Discord {
     pub fn event(&mut self, e: Event, tray: &[Icon], wins: &[wins::Win]) -> Outcome {
         match e {
             Event::Icon(pid, kind, at, sign) => {
-                let present = tray.iter().any(|i| i.discord.is_some_and(|d| d.0 == pid && d.2 == kind));
+                let effective = self.effective_kind(pid, kind);
+                let present = tray.iter().any(|i| i.discord.is_some_and(|d| d.0 == pid && self.effective_kind(d.0, d.2) == effective));
                 if !present {
                     return Outcome::default();
                 }
-                let changed = match kind {
+                let changed = match effective {
                     DiscordKind::Classic => self.observe_classic(pid, at, sign),
                     DiscordKind::Development => self.observe_dev_icon(pid, at, sign),
                 };
                 Outcome { changed, ..Default::default() }
             }
             Event::Tree(pid, at, tree) => {
-                let present = tray.iter().any(|i| i.discord.is_some_and(|d| d.0 == pid && d.2 == DiscordKind::Development))
-                    || wins.iter().any(|w| w.pid == pid && is_dev_exe(&w.exe));
+                let present = tray.iter().any(|i| i.discord.is_some_and(|d| d.0 == pid && self.effective_kind(d.0, d.2) == DiscordKind::Development))
+                    || wins.iter().any(|w| w.pid == pid && is_dev_win(w));
                 if !present {
                     return Outcome::default();
                 }
@@ -646,6 +684,7 @@ impl Discord {
                 let before = self.calls.len();
                 self.calls.retain(|c| !(c.pid == pid && c.kind == DiscordKind::Development));
                 self.dev.remove(&pid);
+                self.zed.remove(&pid);
                 Outcome { changed: before != self.calls.len(), ..Default::default() }
             }
             Event::Pressed(live, sent, post_tree) => {
@@ -1027,5 +1066,69 @@ mod tests {
         // Second visible miss ends the call.
         d.observe_dev_tree(7, t + Duration::from_secs(6), TreeState::Visible { in_call: false, sign: None });
         assert!(!d.active());
+    }
+
+    #[test]
+    fn phoenix_exe_and_late_zed_window_promotion() {
+        assert!(is_dev_exe(r"C:\Users\u\AppData\Local\Discord\phoenix-2.0.102170\Discord.exe"));
+        assert!(is_dev_exe(r"C:\DiscordPhoenix\DiscordDevelopment.exe"));
+        assert!(!is_dev_exe(r"C:\Users\u\AppData\Local\Discord\app-1.0.9275\Discord.exe"));
+
+        let t = Instant::now();
+        let (link, _) = Link::new(0);
+        let mut d = Discord::default();
+        let pid = 77;
+        // Icon arrived first with Classic (no window existed yet).
+        let mut icon = Icon::default();
+        icon.discord = Some((pid, t, DiscordKind::Classic));
+        let tray = vec![icon];
+        assert!(d.event(Event::Icon(pid, DiscordKind::Classic, t, Some(Connected)), &tray, &[]).changed);
+        assert_eq!(d.target(), Some((pid, DiscordKind::Classic)));
+
+        // Non-Discord Zed::Window must NOT promote anything.
+        let zed_editor = wins::Win {
+            hwnd: 1,
+            title: "Zed".into(),
+            aumid: String::new(),
+            exe: r"C:\Program Files\Zed\Zed.exe".into(),
+            pid: 88,
+            class: "Zed::Window".into(),
+            minimized: false,
+            monitor: 1,
+        };
+        d.sync_dev(&link, false, true, false, &tray, &[zed_editor]);
+        assert!(!d.is_zed(88));
+        assert_eq!(d.target(), Some((pid, DiscordKind::Classic)));
+
+        // Now Discord's Zed::Window appears under a Classic path: pid promotes to Development
+        // and its Classic call is cleared so one pid never has both Classic and Development calls.
+        let discord_win = wins::Win {
+            hwnd: 2,
+            title: "Discord".into(),
+            aumid: String::new(),
+            exe: r"C:\Discord\custom\Discord.exe".into(),
+            pid,
+            class: "Zed::Window".into(),
+            minimized: false,
+            monitor: 1,
+        };
+        d.sync_dev(&link, false, true, false, &tray, &[discord_win.clone()]);
+        assert!(d.is_zed(pid));
+        assert!(d.dev.get(&pid).is_some_and(|track| track.had_tray));
+        assert!(!d.calls.iter().any(|c| c.pid == pid && c.kind == DiscordKind::Classic));
+
+        // Tree event and subsequent Classic-tagged tray icon both route to the single Development call.
+        assert!(d.event(Event::Tree(pid, t + Duration::from_secs(1), TreeState::Visible { in_call: true, sign: Some(Muted) }), &tray, &[discord_win]).changed);
+        assert_eq!(d.target(), Some((pid, DiscordKind::Development)));
+        assert_eq!(d.calls.iter().filter(|c| c.pid == pid).count(), 1);
+        assert!(d.event(Event::Icon(pid, DiscordKind::Classic, t + Duration::from_secs(2), Some(Deafened)), &tray, &[]).changed);
+        assert_eq!(d.calls.iter().filter(|c| c.pid == pid).count(), 1);
+        assert_eq!(d.target(), Some((pid, DiscordKind::Development)));
+        assert_eq!(d.view().map(|v| v.1), Some(Some(Deafened)));
+
+        // Closing the window to tray keeps the pid promoted while the tray icon remains.
+        d.sync_dev(&link, false, true, false, &tray, &[]);
+        assert!(d.is_zed(pid));
+        assert_eq!(d.target(), Some((pid, DiscordKind::Development)));
     }
 }

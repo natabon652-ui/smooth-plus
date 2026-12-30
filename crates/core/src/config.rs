@@ -458,10 +458,122 @@ pub struct General {
     pub updates: bool,
 }
 
+/// Visual look of the settings window (`[look] settings_skin`).
+/// Unknown or malformed values default to `Frosted` so older builds stay readable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSkin {
+    #[default]
+    Frosted,
+    Sky,
+    Sea,
+    Dots,
+    Round,
+    Windows,
+    Green,
+    Console,
+    Plain,
+}
+
+impl SettingsSkin {
+    pub const ALL: [Self; 9] = [
+        Self::Frosted,
+        Self::Sky,
+        Self::Sea,
+        Self::Dots,
+        Self::Round,
+        Self::Windows,
+        Self::Green,
+        Self::Console,
+        Self::Plain,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Frosted => "frosted",
+            Self::Sky => "sky",
+            Self::Sea => "sea",
+            Self::Dots => "dots",
+            Self::Round => "round",
+            Self::Windows => "windows",
+            Self::Green => "green",
+            Self::Console => "console",
+            Self::Plain => "plain",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Frosted => "Frosted",
+            Self::Sky => "Sky",
+            Self::Sea => "Sea",
+            Self::Dots => "Dots",
+            Self::Round => "Round",
+            Self::Windows => "Windows",
+            Self::Green => "Green",
+            Self::Console => "Console",
+            Self::Plain => "Plain",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "frosted" => Some(Self::Frosted),
+            "sky" => Some(Self::Sky),
+            "sea" => Some(Self::Sea),
+            "dots" => Some(Self::Dots),
+            "round" => Some(Self::Round),
+            "windows" => Some(Self::Windows),
+            "green" => Some(Self::Green),
+            "console" => Some(Self::Console),
+            "plain" => Some(Self::Plain),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SettingsSkin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SkinVisitor;
+        impl<'de> serde::de::Visitor<'de> for SkinVisitor {
+            type Value = SettingsSkin;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a settings skin name")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(SettingsSkin::parse(v).unwrap_or_default())
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(SettingsSkin::parse(&v).unwrap_or_default())
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(SettingsSkin::Frosted)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(SettingsSkin::Frosted)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(SettingsSkin::Frosted)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(SettingsSkin::Frosted)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SettingsSkin::Frosted)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SettingsSkin::Frosted)
+            }
+        }
+        deserializer.deserialize_any(SkinVisitor)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Look {
     pub design: Design,
+    pub settings_skin: SettingsSkin,
     pub theme: Theme,
     pub glass: Glass,
     /// 0.3 (clear) – 0.95 (nearly solid).
@@ -845,6 +957,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             design: Design::Standard,
+            settings_skin: SettingsSkin::Frosted,
             theme: Theme::Auto,
             glass: Glass::Live,
             tint: 0.62,
@@ -1275,6 +1388,33 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_skin_defaults_recovers_unknown_and_round_trips() {
+        // Missing key defaults to Frosted without touching SavedTheme.
+        let old = Config::parse("[look]\ntheme = \"light\"\n");
+        assert_eq!(old.look.theme, Theme::Light);
+        assert_eq!(old.look.settings_skin, SettingsSkin::Frosted);
+
+        // Unknown value falls back to Frosted without losing other keys in [look] or elsewhere.
+        let unknown = Config::parse(
+            "[look]\nsettings_skin = \"future_skin_v99\"\ntheme = \"light\"\ntint = 0.77\n[general]\nsize = \"large\"\n",
+        );
+        assert_eq!(unknown.look.settings_skin, SettingsSkin::Frosted);
+        assert_eq!(unknown.look.theme, Theme::Light);
+        assert!((unknown.look.tint - 0.77).abs() < 1e-4);
+        assert_eq!(unknown.general.size, Size::Large);
+
+        // Round-trip every SettingsSkin variant cleanly.
+        for skin in SettingsSkin::ALL {
+            let mut cfg = Config::default();
+            cfg.look.settings_skin = skin;
+            let raw = toml::to_string(&cfg).unwrap();
+            assert!(raw.contains(&format!("settings_skin = \"{}\"", skin.as_str())));
+            let parsed = Config::parse(&raw);
+            assert_eq!(parsed.look.settings_skin, skin);
+        }
+    }
     #[test]
     fn screenshot_ocr_respects_old_clipboard_preferences_and_round_trips() {
         let mut cfg = Config::parse("[feeds]\ngithub = 'sample'\nclipboard = false\ncalendars = ['local']");

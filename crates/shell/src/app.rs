@@ -533,6 +533,10 @@ pub struct App {
     choosing: bool,
     tray_menu: Option<TrayMenu>,
     clicks: crate::clicks::Clicks,
+    pub mouse_watch: crate::pointer::Watch,
+    /// Full-screen window or game behind our input window, even if it minimises on focus loss.
+    mouse_source: isize,
+    pub switch_focused: bool,
     passing: Option<Passing>,
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
@@ -721,6 +725,9 @@ impl App {
             choosing: false,
             tray_menu: None,
             clicks: Default::default(),
+            mouse_watch: Default::default(),
+            mouse_source: 0,
+            switch_focused: false,
             covered: vec![],
             reached: vec![],
             revealed: None,
@@ -1507,7 +1514,10 @@ impl App {
                 self.reserve();
                 self.look_around();
             }
-            Tick::Display => self.rebuild(),
+            Tick::Display => {
+                self.rebuild();
+                self.watch_pointer();
+            }
             Tick::Trim => {
                 if self.shown.panel.is_none() && self.shown.desk.is_none() {
                     self.thin_out();
@@ -1524,6 +1534,11 @@ impl App {
 
     fn event(&mut self, e: Ev) {
         match e {
+            Ev::BackSettings(h) => {
+                if self.shown.desk.as_ref().and_then(|p| self.screen(p.monitor)).is_some_and(|s| s.settings_hwnd == h) {
+                    self.back_to_cards();
+                }
+            }
             Ev::CloseSettings(h) => {
                 if self.shown.desk.as_ref().and_then(|p| self.screen(p.monitor)).is_some_and(|s| s.settings_hwnd == h) {
                     self.leave_desk();
@@ -1539,6 +1554,7 @@ impl App {
                 }
                 self.active = on;
                 if self.tray_menu.is_some() {
+                    self.watch_pointer();
                     self.tray_foreground(false);
                     return;
                 }
@@ -1558,6 +1574,7 @@ impl App {
                     self.desk_left = !on;
                     self.aside();
                 }
+                self.watch_pointer();
             }
             Ev::Shell(code, h) => self.shell(code, h),
             Ev::Clipboard => {
@@ -1580,7 +1597,10 @@ impl App {
                 }
                 self.after(Tick::Display, 400);
             }
-            Ev::Display => self.after(Tick::Display, 400),
+            Ev::Display => {
+                self.mouse_watch.stop();
+                self.after(Tick::Display, 400);
+            }
             Ev::ClockChanged => {
                 self.after(Tick::Minute, 0);
                 self.later(Tick::EventReminder, 0);
@@ -1598,10 +1618,15 @@ impl App {
             }
             Ev::Visible(on) => {
                 if !on {
+                    self.mouse_watch.stop();
                     self.stop_peek();
                 }
                 self.screen_time();
                 self.visible = on;
+                if on && !win::session_locked() {
+                    self.mouse_watch.resume();
+                    self.watch_pointer();
+                }
                 self.sync_discord();
                 if on && self.st.discord.active() { self.dirty |= topic::DISCORD_TIME; }
                 self.sync_records();
@@ -1634,6 +1659,7 @@ impl App {
                 self.after(Tick::Cover, 1500);
             }
             Ev::Ending => {
+                self.mouse_watch.stop();
                 self.leave_note();
                 self.stop_peek();
                 self.ending = true;
@@ -1824,8 +1850,20 @@ impl App {
     }
     /// Listen for clicks elsewhere only as long as there is something to close.
     fn listen_for_clicks(&mut self) {
+        self.watch_pointer();
         let on = !self.run.hands_off && self.visible && (self.closes_outside() || self.shown.menu.is_some());
         self.clicks.listen(on, &self.link);
+    }
+
+    fn watch_pointer(&mut self) {
+        if self.run.hands_off || !self.visible || self.ending || self.quit || win::session_locked() || self.waiting(Tick::Display)
+            || !crate::pointer::needed(&self.shown, self.desk_left) {
+            return self.mouse_watch.stop();
+        }
+        let front = wins::foreground();
+        self.remember_game(front);
+        let on = front != 0 && self.mouse_source != 0 && wins::exists(self.mouse_source);
+        self.mouse_watch.listen(on, &self.st.monitors);
     }
     /// A click somewhere: usually the loss of the keyboard has closed everything already, but not when it was never here.
     fn clicked_somewhere(&mut self, c: crate::clicks::Click) {
@@ -2011,6 +2049,7 @@ impl App {
             }
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
+                self.watch_pointer();
                 if !self.place_runs.is_empty() {
                     let front = wins::foreground();
                     let ours = self.ours(front);
@@ -2512,6 +2551,7 @@ impl App {
     }
 
     pub fn start_over(&mut self) {
+        self.mouse_watch.stop();
         if self.panel() == Some(&What::Notes) {
             self.leave_note();
             self.set_field(None);
@@ -3144,6 +3184,18 @@ impl App {
         }
     }
 
+    fn known_game(&self, h: isize) -> bool {
+        let exe = self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.to_lowercase()).unwrap_or_default();
+        exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe)
+    }
+
+    // A covered screen elsewhere must not turn a normal foreground app into a game.
+    fn remember_game(&mut self, front: isize) {
+        self.mouse_source = crate::pointer::source(self.mouse_source, front, self.ours(front), || {
+            wins::fullscreen(front).is_some() || self.known_game(front)
+        });
+    }
+
     /// Step aside on screens where something covers everything; let go of the keys during games.
     pub fn look_around(&mut self) {
         let front = wins::foreground();
@@ -3161,9 +3213,7 @@ impl App {
             }
         }
         let game = self.st.cfg.games.step_aside && !covered.is_empty() && {
-            let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
-            wins::fullscreen(front).is_some() && known || wins::game_running()
+            wins::fullscreen(front).is_some() && self.known_game(front) || wins::game_running()
         };
         if game != self.game {
             self.game = game;
@@ -3198,6 +3248,7 @@ impl App {
         self.scan_shots();
         self.drift();
         self.aside();
+        self.watch_pointer();
         self.sync_records();
         self.sync_marks();
         self.sync_discord();
@@ -3488,6 +3539,12 @@ impl App {
         self.screens.iter().find(|s| s.m.id == id)
     }
 
+    fn back_to_cards(&mut self) {
+        if self.shown.menu.is_none() && matches!(self.settings_page(), Some(Page::Island(_))) {
+            self.open(What::Settings(Page::Islands), None, None);
+        }
+    }
+
     /// The settings open in the middle of the screen and stay there until they are closed.
     fn open_desk(&mut self, what: What, monitor: Option<isize>) {
         let at = |p: &Option<Panel>| p.as_ref().map(|p| p.monitor);
@@ -3501,7 +3558,20 @@ impl App {
         if self.shown.desk.is_none() {
             (self.st.kept, self.st.saved) = (Some(self.st.cfg.clone()), false);
             self.st.undo.clear();
+            self.st.settings_view = Default::default();
         }
+        let previous = self.settings_page();
+        if previous.is_some_and(|p| what != What::Settings(p)) {
+            self.st.gentle = true;
+        }
+        if matches!(what, What::Settings(Page::Island(_))) {
+            // A link from Services has no card position to go back to.
+            self.st.settings_view.cards_scroll = if previous == Some(Page::Islands) && self.st.draft(Field::FindSetting).is_empty() {
+                self.shown.desk.as_ref().and_then(|p| self.screen(p.monitor))
+                    .and_then(|s| s.surface(Slot::Desk)).map_or(0.0, |s| s.page.scrolled())
+            } else { 0.0 };
+        }
+        self.st.settings_view.restore_cards.set(matches!(previous, Some(Page::Island(_))) && what == What::Settings(Page::Islands));
         self.st.drafts.insert(Field::FindSetting, TextBox::default());
         self.st.find.target.set(None);
         self.st.find.reveal.set(false);
@@ -3629,6 +3699,13 @@ impl App {
             && self.shown.desk.as_ref().is_some_and(|p| p.monitor == monitor);
         let h = if settings { screen.settings_hwnd } else { screen.input };
         let front = wins::foreground();
+        self.remember_game(front);
+        if self.panel() == Some(&What::Switcher) {
+            // Only the delayed switcher gets here. Its list is already frozen,
+            // and Start's input window is a tool window excluded from that list.
+            if front == 0 || self.mouse_source != front { return; }
+            self.switch_focused = true;
+        }
         if settings {
             win::reveal_settings(h);
         }
@@ -3641,6 +3718,7 @@ impl App {
     }
     /// Return it.
     pub fn hand_back(&mut self) {
+        self.mouse_watch.stop();
         if self.before != 0 && self.ours(wins::foreground()) && wins::exists(self.before) {
             wins::activate(self.before);
         }
@@ -3706,9 +3784,8 @@ impl App {
             self.mark_notes_seen();
         }
         self.dirty |= topic::VIEW;
-        if what != What::Switcher {
-            self.take_keyboard(monitor);
-        }
+        self.switch_focused = false;
+        self.take_keyboard(monitor);
     }
     fn put_up(&mut self, what: What, monitor: isize, from: Rect) {
         if what != What::Home || self.st.island_replying() {
@@ -3831,6 +3908,12 @@ impl App {
         self.close_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
+        if self.shown.cargo.is_none() {
+            self.mouse_watch.stop();
+        }
+        if p.what == What::Switcher && std::mem::take(&mut self.switch_focused) {
+            self.clear_switch();
+        }
         if p.what == What::Notes { self.leave_note(); }
         if p.what == What::Clips { self.st.qr_item = None; }
         if self.st.home_replying() {
@@ -3883,6 +3966,9 @@ impl App {
     }
     pub fn close_menu(&mut self) {
         if self.shown.menu.take().is_some() {
+            if !crate::pointer::needed(&self.shown, self.desk_left) {
+                self.mouse_watch.stop();
+            }
             self.focus = None;
             self.dirty |= topic::VIEW;
         }
@@ -3905,8 +3991,10 @@ impl App {
         self.dirty |= topic::VIEW;
         if !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
-                if wins::foreground() != h {
-                    self.before = wins::foreground();
+                let front = wins::foreground();
+                if front != h {
+                    self.before = front;
+                    self.remember_game(front);
                     win::focus(h);
                 }
             }
@@ -4599,15 +4687,19 @@ impl App {
                 || self.screens.iter().any(|s| was.look_for(&s.m.key).glass != now.look_for(&s.m.key).glass);
             let any_theme = was.look.design != now.look.design
                 || was.look.theme != now.look.theme
+                || was.look.settings_skin != now.look.settings_skin
                 || self.screens.iter().any(|s| {
                     let (a, b) = (was.look_for(&s.m.key), now.look_for(&s.m.key));
-                    a.design != b.design || a.theme != b.theme
+                    a.design != b.design || a.theme != b.theme || a.settings_skin != b.settings_skin
                 });
             let visual_changed = lang_changed || !same_visual(&was.look, &now.look) || !changed_screens.is_empty();
             self.look();
             let time = if self.clicked() { self.motion.bloom() } else { Duration::ZERO };
             for s in &mut self.screens {
                 let (a, b) = (was.look_for(&s.m.key), now.look_for(&s.m.key));
+                if a.settings_skin != b.settings_skin {
+                    s.changing_theme = true;
+                }
                 if a.shadow_soft != b.shadow_soft {
                     s.soften(&self.st, time);
                 }
@@ -4922,6 +5014,7 @@ impl App {
     }
 
     pub fn quit(&mut self) {
+        self.mouse_watch.stop();
         self.leave_note();
         self.stop_peek();
         self.quit = true;
@@ -4960,6 +5053,7 @@ impl App {
         self.start_helper();
     }
     fn leave(&mut self) {
+        self.mouse_watch.stop();
         self.leave_note();
         self.controller.stop();
         self.stop_peek();
@@ -5436,6 +5530,9 @@ mod tests {
             choosing: false,
             tray_menu: None,
             clicks: Default::default(),
+            mouse_watch: Default::default(),
+            mouse_source: 0,
+            switch_focused: false,
             covered: vec![],
             reached: vec![],
             revealed: None,
@@ -6477,6 +6574,106 @@ mod tests {
     }
 
     #[test]
+    fn island_back_restores_cards_and_folds_belong_to_one_window() {
+        use crate::surface::{Cx, Surface};
+        use crate::ui::{Ctx, Role};
+        use smooth_compose::{glass::Shade, parts::Lens, Backdrop, GlassStyle};
+        let (mut app, _, _queue) = test_app();
+        app.run.trial = true;
+        app.st.first_launch = true;
+        app.motion.reduced = true;
+        let cards = What::Settings(Page::Islands);
+        app.open(cards.clone(), Some(1), None);
+        let at = || crate::acts::At { monitor: 1, slot: Slot::Desk, from: Rect::default(), x: 0.0, y: 0.0 };
+        app.act(Act::FoldSetting(Page::Islands, "more"), at());
+        assert!(!app.st.settings_view.expanded(Page::Icons, "more"));
+        let lens = Lens::new(&app.gfx).unwrap();
+        let ctx = Ctx { w: 800.0, h: 600.0, monitor: 1, apps: 0, zoom: 1.0 };
+        let style = GlassStyle::new(&app.gfx, Backdrop::Solid, 1.0, Shade { on: false, strength: 1.0, soft: 0.5 }).unwrap();
+        let r = rect(0.0, 0.0, 776.0, 510.0);
+        let cx = Cx { gfx: &app.gfx, st: &app.st, motion: app.motion, ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        let mut desk = Surface::new(&cx, &style, (800.0, 600.0), &cards, r, (0.0, 0.0), 0.0).unwrap();
+        let island = What::Settings(Page::Island(Island::Pill));
+        let order = desk.page.order();
+        let n = order.iter().position(|&p| matches!(&desk.page.spot(p).unwrap().act, Act::Open(w) if *w == island)).unwrap();
+        let (card, switch) = (order[n], order[n + 1]);
+        let q = desk.page.spot(card).unwrap().r;
+        desk.page.scroll_to(&cx, &cards, q.y - 10.0).unwrap();
+        let scroll = desk.page.scrolled();
+        assert!(scroll > 0.0);
+        for place in [card, switch] {
+            let a = desk.page.place(place).unwrap();
+            assert_eq!(desk.page.hit(a.cx(), a.cy()), Some(place));
+            let spot = desk.page.spot(place).unwrap();
+            assert!(!spot.label.is_empty() && !spot.detail.is_empty());
+        }
+        let knob = desk.page.spot(switch).unwrap();
+        assert!(matches!(knob.role, Role::Toggle(_)));
+        assert_eq!((knob.r.w, knob.r.h, q.h), (42.0, 23.0, 98.0));
+        let Act::Set(change) = &knob.act else { panic!("switch must only toggle") };
+        let mut cfg = app.st.cfg.clone();
+        change(&mut cfg);
+        assert_ne!(cfg.bar.shows(Island::Pill), app.st.cfg.bar.shows(Island::Pill));
+        let before = app.st.cfg.clone();
+        let open = desk.page.spot(card).unwrap().act.clone();
+        desk.update(&cx, &style, &island, r, topic::VIEW, None).unwrap();
+        app.act(open, at());
+        assert_eq!(app.settings_page(), Some(Page::Island(Island::Pill)));
+        assert_eq!(before, app.st.cfg);
+        // test_app has no HWND-backed overlays. Supply the offset from our offscreen surface.
+        app.st.settings_view.cards_scroll = scroll;
+        app.back_to_cards();
+        assert_eq!(app.settings_page(), Some(Page::Islands));
+        assert!(app.st.settings_view.expanded(Page::Islands, "more"));
+        let cx = Cx { gfx: &app.gfx, st: &app.st, motion: app.motion, ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        desk.update(&cx, &style, &cards, r, topic::VIEW, None).unwrap();
+        assert_eq!(desk.page.scrolled(), scroll);
+        app.act(Act::FoldSetting(Page::Islands, "more"), at());
+        assert!(!app.st.settings_view.expanded(Page::Islands, "more"));
+        app.act(Act::FoldSetting(Page::Islands, "more"), at());
+        app.open(What::Settings(Page::Ai), None, None);
+        app.open(What::Settings(Page::Island(Island::Ai)), None, None);
+        app.back_to_cards();
+        assert_eq!(app.settings_page(), Some(Page::Islands));
+        assert_eq!(app.st.settings_view.cards_scroll, 0.0);
+        app.leave_desk();
+        app.open(cards, None, None);
+        assert!(!app.st.settings_view.expanded(Page::Islands, "more"));
+    }
+
+    #[test]
+    fn finding_a_setting_opens_the_fold_and_scrolls_to_the_control() {
+        use crate::surface::{Cx, Surface};
+        use crate::ui::Ctx;
+        use smooth_compose::{glass::Shade, parts::Lens, Backdrop, GlassStyle};
+        let (mut app, _, _queue) = test_app();
+        app.run.trial = true;
+        app.st.first_launch = true;
+        app.motion.reduced = true;
+        app.open(What::Settings(Page::General), Some(1), None);
+        let query = tr("Middle-click to close an app");
+        app.st.drafts.insert(Field::FindSetting, TextBox::new(query));
+        let results = crate::views::settings::matches(&app.st, query);
+        let hit = results.iter().find(|e| e.page == Page::Icons && e.title == query).unwrap();
+        assert!(!app.st.settings_view.expanded(Page::Icons, "more"));
+        app.act(hit.act(), crate::acts::At { monitor: 1, slot: Slot::Desk, from: Rect::default(), x: 0.0, y: 0.0 });
+        assert_eq!(app.settings_page(), Some(Page::Icons));
+        assert!(app.st.draft(Field::FindSetting).is_empty());
+        let lens = Lens::new(&app.gfx).unwrap();
+        let ctx = Ctx { w: 800.0, h: 600.0, monitor: 1, apps: 0, zoom: 1.0 };
+        let style = GlassStyle::new(&app.gfx, Backdrop::Solid, 1.0, Shade { on: false, strength: 1.0, soft: 0.5 }).unwrap();
+        let cx = Cx { gfx: &app.gfx, st: &app.st, motion: app.motion, ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        let desk = Surface::new(&cx, &style, (800.0, 600.0), &What::Settings(Page::Icons), rect(0.0, 0.0, 776.0, 510.0), (0.5, 0.5), 0.0).unwrap();
+        assert!(app.st.settings_view.expanded(Page::Icons, "more"));
+        assert!(app.st.find.target.get().is_none());
+        assert!(desk.page.scrolled() > 0.0);
+        let area = desk.page.out.body.unwrap().0;
+        let place = desk.page.order().into_iter().find(|&p| desk.page.spot(p).unwrap().label == query).unwrap();
+        let row = desk.page.place(place).unwrap();
+        assert!(row.y >= area.y && row.bottom() <= area.bottom());
+    }
+
+    #[test]
     fn closing_the_settings_asks_only_about_unsaved_changes() {
         let (mut app, _, _queue) = test_app();
         // Nothing may be written to the real settings.
@@ -6526,12 +6723,12 @@ mod tests {
         // Prevent keep_changes() / save() from touching %LOCALAPPDATA%\Smooth\config.toml.
         app.run.trial = true;
         app.st.first_launch = true;
-        app.open(What::Settings(Page::Look), Some(1), None);
+        app.open(What::Settings(Page::Colors), Some(1), None);
         assert!(!app.st.undo.can_undo() && !app.st.undo.can_redo());
 
-        // Step 1 on Look: change tint and save a custom theme.
+        // Step 1 on Colors: change tint and save a custom theme.
         app.try_out(|c| c.look.tint = 0.8);
-        app.open(What::Settings(Page::Themes), Some(1), None);
+        app.open(What::Settings(Page::Look), Some(1), None);
         app.try_out(|c| { c.save_theme("Evening"); });
         assert!(app.st.cfg.themes.contains_key("Evening"));
 
@@ -6553,11 +6750,11 @@ mod tests {
         assert_eq!(app.st.undo.undo_len(), 3);
         assert!(app.st.pins().contains(&"Notes".to_string()));
 
-        // Switch to another page and undo: jumps back to Page::Themes, restores theme, keeps bar pin.
+        // Switch to another page and undo: jumps back to Page::Look, restores theme, keeps bar pin.
         app.open(What::Settings(Page::General), Some(1), None);
         app.st.gentle = false;
         app.step_settings(false);
-        assert_eq!(app.settings_page(), Some(Page::Themes));
+        assert_eq!(app.settings_page(), Some(Page::Look));
         assert!(app.st.cfg.themes.contains_key("Evening"));
         assert!(app.st.pins().contains(&"Notes".to_string()));
         assert!(app.st.gentle);
@@ -6568,15 +6765,15 @@ mod tests {
         assert!(!app.st.cfg.themes.contains_key("Evening"));
         assert!(app.st.unsaved());
 
-        // Undo once more: jumps to Page::Look and restores tint.
+        // Undo once more: jumps to Page::Colors and restores tint.
         app.step_settings(false);
-        assert_eq!(app.settings_page(), Some(Page::Look));
+        assert_eq!(app.settings_page(), Some(Page::Colors));
         assert!((app.st.cfg.look.tint - Config::default().look.tint).abs() < 1e-4);
         assert!(!app.st.undo.can_undo() && app.st.undo.can_redo());
 
         // Redo jumps forward and restores tint.
         app.step_settings(true);
-        assert_eq!(app.settings_page(), Some(Page::Look));
+        assert_eq!(app.settings_page(), Some(Page::Colors));
         assert!((app.st.cfg.look.tint - 0.8).abs() < 1e-4);
 
         // Loading a backup file via replace_settings is undoable too.

@@ -29,6 +29,7 @@ pub struct Win {
     pub aumid: String,
     pub exe: String,
     pub pid: u32,
+    pub class: String,
     pub minimized: bool,
     pub monitor: isize,
 }
@@ -38,6 +39,7 @@ struct Owner {
     aumid: String,
     exe: String,
     pid: u32,
+    class: String,
 }
 
 /// Remembers who owns which window, so listing them is cheap.
@@ -116,14 +118,42 @@ fn owner_of(h: HWND) -> Owner {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
+        let cls = class(h);
         // Store apps live inside a frame that belongs to someone else.
-        if class(h) == "ApplicationFrameWindow" {
+        if cls == "ApplicationFrameWindow" {
             if let Ok(c) = FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) {
                 GetWindowThreadProcessId(c, Some(&mut pid));
             }
         }
-        Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
+        Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid, class: cls }
     }
+}
+
+/// Whether `pid` currently owns a visible top-level window of class `wanted`.
+pub fn has_visible_class(pid: u32, wanted: &str) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    struct Search<'a> {
+        pid: u32,
+        wanted: &'a str,
+        found: bool,
+    }
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(data.0 as *mut Search<'_>) };
+        unsafe {
+            if IsWindowVisible(h).as_bool() && self::pid(h) == s.pid && class(h) == s.wanted {
+                s.found = true;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut s = Search { pid, wanted, found: false };
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut s as *mut _ as isize));
+    }
+    s.found
 }
 
 impl Lister {
@@ -148,7 +178,7 @@ impl Lister {
                 }
                 let o = owners.entry(id(h)).or_insert_with(|| owner_of(h)).clone();
                 let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize };
-                Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: unsafe { IsIconic(h).as_bool() }, monitor })
+                Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, class: o.class, minimized: unsafe { IsIconic(h).as_bool() }, monitor })
             })
             .collect();
         let live: std::collections::HashSet<isize> = out.iter().map(|w| w.hwnd).collect();

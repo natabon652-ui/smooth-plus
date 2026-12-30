@@ -150,6 +150,7 @@ pub struct Glass {
     /// Where the lower part of what is on it begins while it moves on its own, in pixels from the top, and where that goes.
     seam: RefCell<Animated>,
     seam_to: Cell<f32>,
+    seam_within: Cell<Option<(f32, f32)>>,
     visible: Cell<bool>,
     pressed: Cell<bool>,
     lifted: Cell<(f32, f32)>,
@@ -345,6 +346,7 @@ impl Glass {
             values: RefCell::new([Animated::new(0.0); 5]),
             seam: RefCell::new(Animated::new(0.0)),
             seam_to: Cell::new(0.0),
+            seam_within: Cell::new(None),
             visible: Cell::new(false),
             pressed: Cell::new(false),
             lifted: Cell::new((0.0, 0.0)),
@@ -602,6 +604,18 @@ impl Glass {
         }
         fade(&v, None, 1.0, time, Duration::ZERO)
     }
+    /// Bind painted scenery to the same moving mask as the tint. Layer::turn
+    /// preserves the mask but resets visual size, so rebind size after painting.
+    pub fn scenery(&self, layer: &Layer) -> Result<()> {
+        let v = &layer.visual;
+        if v.Parent().is_err() {
+            v.SetBrush(&Outline::within(&v.Brush()?, &self.outline.inside)?)?;
+            v.SetBorderMode(CompositionBorderMode::Soft)?;
+            self.base.Children()?.InsertAbove(v, &self.tint)?;
+        }
+        layer.stretch()?;
+        self.lay(v, 0.0)
+    }
     /// Keep a shadow under the glass.
     fn lay(&self, v: &SpriteVisual, r: f32) -> Result<()> {
         v.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
@@ -692,18 +706,40 @@ impl Glass {
             s.set(old + left);
         }
         self.seam_to.set(new);
+        self.seam_within.set(None);
+    }
+    /// The edge does not swing past these two: beyond them there is nothing to uncover, only a gap.
+    pub fn within(&self, a: f32, b: f32) {
+        self.seam_within.set(Some((a.min(b), a.max(b))));
+    }
+    /// Where the edge is. It goes by whole pixels: on a fraction both sides are half there and a dark hairline shows.
+    fn seam_at(&self) -> String {
+        match self.seam_within.get() {
+            Some((a, b)) => format!("Round(Clamp(g.s, {a}, {b}))"),
+            None => "Round(g.s)".into(),
+        }
     }
     /// Hold something with the lower part: it is at `y` when that is at `seam`.
     pub fn hang(&self, v: &impl Interface, y: f32, seam: f32) -> Result<()> {
-        self.follow(v, h!("Offset.Y"), &format!("{y} + g.s - {seam}"))
+        self.follow(v, h!("Offset.Y"), &format!("{y} + {} - {seam}", self.seam_at()))
     }
     /// The lower part itself, whose picture is `over` pixels longer than the page, ends with the page.
     pub fn end(&self, c: &InsetClip, over: f32, seam: f32, full: f32) -> Result<()> {
-        self.follow(c, h!("BottomInset"), &format!("Max(0, {over} + (g.s - {seam}) - (g.h - {full}))"))
+        self.follow(c, h!("BottomInset"), &format!("Max(0, {over} + ({} - {seam}) - (g.h - {full}))", self.seam_at()))
     }
     /// Content that would end at `y` ends where the lower part begins.
     pub fn cut(&self, c: &InsetClip, y: f32) -> Result<()> {
-        self.follow(c, h!("BottomInset"), &format!("Max(0, {y} - g.s)"))
+        self.follow(c, h!("BottomInset"), &format!("Max(0, {y} - {})", self.seam_at()))
+    }
+    /// Map the moving edge to a second property, without starting another animation.
+    pub fn along(&self, v: &impl Interface, name: &HSTRING, edge: (f32, f32), range: (f32, f32)) -> Result<()> {
+        let (a, b) = edge;
+        let (from, to) = range;
+        self.follow(v, name, &format!("{from} + ({}) * Clamp((g.s - {a}) / ({}), 0, 1)", to - from, b - a))
+    }
+    /// Bind a composition property to an expression over the moving seam parameter `g.s`.
+    pub fn follow_seam(&self, o: &impl Interface, name: &HSTRING, what: &str) -> Result<()> {
+        self.follow(o, name, what)
     }
     fn follow(&self, o: &impl Interface, name: &HSTRING, what: &str) -> Result<()> {
         let x = self.gfx.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(what))?;

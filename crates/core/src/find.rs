@@ -65,6 +65,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn include(&mut self, detail: &str) {
+        self.detail.push(' ');
+        self.detail.push_str(&labels(detail));
+    }
+
     pub fn new(title: &str, sub: &str, options: &[&str], path: &[&str]) -> Self {
         let join = |parts: &[&str]| parts.iter().map(|s| labels(s)).collect::<Vec<_>>().join(" ");
         Self { title: labels(title), detail: format!("{} {}", labels(sub), join(options)), path: join(path) }

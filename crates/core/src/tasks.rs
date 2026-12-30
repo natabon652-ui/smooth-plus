@@ -273,8 +273,11 @@ mod tests {
         let dev = r"C:\DiscordPhoenix\DiscordDevelopment.exe";
         // Another program of the same name.
         assert_eq!(sender("com.discord.libdiscord", "Discord", dev, &apps), dev);
-        // Its own one, and one that starts it from its folder.
+        // Its own one, and one that starts it from its folder (classic or Phoenix).
         assert_eq!(sender("com.discord.libdiscord", "Discord", r"C:\Users\a\Discord\app-1.0\Discord.exe", &apps), apps[1].0);
+        assert_eq!(sender("com.discord.libdiscord", "Discord", r"C:\Users\a\Discord\phoenix-2.0.102170\Discord.exe", &apps), apps[1].0);
+        let via_update = [("com.squirrel.Discord.Discord", "Discord", r"C:\Users\a\Discord\Update.exe")];
+        assert_eq!(sender("com.discord.libdiscord", "Discord", r"C:\Users\a\Discord\phoenix-2.0.102170\Discord.exe", &via_update), via_update[0].0);
         assert_eq!(sender("x", "Discord", r"C:\Users\a\Discord\notify\helper.exe", &apps), apps[1].0);
         // The name it goes by comes first, then who it belongs to, and without a program the name decides.
         assert_eq!(sender("com.squirrel.Discord.Discord", "Discord", dev, &apps), apps[1].0);
@@ -371,8 +374,11 @@ mod tests {
         assert_eq!(match_app("brave", r"C:\other.exe", &apps), Some(0));
         assert_eq!(match_app("", r"c:\edge\MSEDGE.exe", &apps), Some(2));
         assert_eq!(match_app("", r"C:\L\Discord\app-1.0\Discord.exe", &apps), Some(1));
+        assert_eq!(match_app("", r"C:\L\Discord\phoenix-2.0.102170\Discord.exe", &apps), Some(1));
         let apps = [("Discord.Discord", r"C:\L\Discord\Discord.exe")];
         assert_eq!(match_app("", r"C:\L\discord\app-1.0\Discord.exe", &apps), Some(0));
+        assert_eq!(match_app("", r"C:\L\discord\phoenix-2.0.102170\Discord.exe", &apps), Some(0));
+        assert_eq!(mend(&[r"C:\L\Discord\phoenix-2.0.102170\Discord.exe".into()], &[], &apps), s(&["Discord.Discord"]));
         assert_eq!(match_app("", r"C:\L\Discord\app-1.0\Tool.exe", &apps), None);
         assert_eq!(match_app("Unknown", r"C:\L\tool.exe", &apps), None);
         assert_eq!(match_app("", "", &[("a", "")]), None);
@@ -387,6 +393,9 @@ mod tests {
             place: String::new(),
         };
         assert!(discord.matches(r"C:\Users\a\Discord\app-1.0\Discord.exe"));
+        assert!(discord.matches(r"C:\Users\a\Discord\phoenix-2.0.102170\Discord.exe"));
+        let discord_exe = AudioApp { target: r"C:\Users\a\Discord\Discord.exe".into(), ..discord.clone() };
+        assert!(discord_exe.matches(r"C:\Users\a\Discord\phoenix-2.0.102170\Discord.exe"));
         assert!(!discord.matches(r"C:\DiscordPhoenix\DiscordDevelopment.exe"));
         assert!(!discord.matches(""));
 

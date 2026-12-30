@@ -54,6 +54,11 @@ impl App {
                 self.st.gentle = true;
                 self.dirty |= topic::VIEW;
             }
+            Act::FoldSetting(page, key) => {
+                self.st.settings_view.toggle(page, key);
+                self.st.gentle = true;
+                self.dirty |= topic::VIEW;
+            }
             Act::SettingsNav(from) => {
                 self.st.settings_from = Some(from);
                 self.st.gentle = true;
@@ -283,7 +288,7 @@ impl App {
                         } else {
                             wins::activate(*h);
                         }
-                    } else if let Some(i) = self.st.tray.iter().position(|i| i.discord.is_some_and(|d| d.0 == pid && d.2 == kind)) {
+                    } else if let Some(i) = self.st.tray.iter().position(|i| i.discord.is_some_and(|d| d.0 == pid && (d.2 == kind || self.st.discord.is_zed(pid)))) {
                         self.tray_icon(i, at, tray::Click::Left);
                     }
                 }

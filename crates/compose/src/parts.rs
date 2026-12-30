@@ -636,6 +636,20 @@ pub fn moving_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, tile_y: f32, vi
 pub fn viewport_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, carrier: &Visual, child_y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
     strip_edges(gfx, strip, scroller, child_y, view, total, soft, EdgeMode::Viewport(carrier))
 }
+/// Soft scroll edges for a sprite whose moving `carrier` shifts it inside `scroller`.
+pub fn carried_edges(gfx: &Gfx, target: &SpriteVisual, source: &CompositionSurfaceBrush, scroller: &Visual, carrier: &Visual, y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
+    let b = gfx.compositor.CreateMaskBrush()?;
+    b.SetSource(source)?;
+    b.SetMask(&edges_of(gfx, scroller, y, view, total, soft, EdgeMode::Moving(carrier))?)?;
+    target.SetBrush(&b)
+}
+/// Soft scroll edges for any brush (such as a nine-grid brush) on a visual at `y` inside `scroller`.
+pub fn mask_edges(gfx: &Gfx, target: &SpriteVisual, source: &CompositionBrush, scroller: &Visual, y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
+    let b = gfx.compositor.CreateMaskBrush()?;
+    b.SetSource(source)?;
+    b.SetMask(&edges_of(gfx, scroller, y, view, total, soft, EdgeMode::Scrolled)?)?;
+    target.SetBrush(&b)
+}
 fn strip_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32, total: f32, soft: f32, mode: EdgeMode<'_>) -> Result<()> {
     let b = gfx.compositor.CreateMaskBrush()?;
     b.SetSource(strip.brush())?;

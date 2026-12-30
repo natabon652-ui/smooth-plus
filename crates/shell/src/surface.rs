@@ -1,17 +1,17 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
 use crate::moving::{Apart, Edges, Moving, Next};
-use crate::state::{Act, Field, Pill, State, What};
-use crate::ui::{draw_sprite, mark_badge_rect, mark_bar_rect, mark_progress_color, mark_track_color, Ctx, Drawn, IconMark, Out, Spot, Sprite, Ui};
+use crate::state::{Act, Field, Page as SettingsPage, Pill, State, What};
+use crate::ui::{badge_end, badge_is_dot, draw_sprite_in, mark_badge_rect, mark_bar_rect, mark_progress_color, mark_track_color, Ctx, Drawn, IconMark, Out, Spot, Sprite, Ui};
 use crate::views::{self, settings};
 use smooth_compose::glass::{fade, go, put, scale, span, zoom};
-use smooth_compose::parts::{glide, moving_edges, nearby, soft_edges, viewport_edges, BarMode, Caret, CountdownRing, Frame, Lens, Mark, Marquee, ProgressBar, Record, RingWant, SpinWant, Wave};
+use smooth_compose::parts::{carried_edges, glide, mask_edges, moving_edges, nearby, soft_edges, viewport_edges, BarMode, Caret, CountdownRing, Frame, Lens, Mark, Marquee, ProgressBar, Record, RingWant, SpinWant, Wave};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Edge, Island, Press};
 use smooth_core::{rect, Rect};
-use smooth_motion::{Motion, Spring};
+use smooth_motion::{Animated, Motion, Spring};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -344,11 +344,540 @@ struct PinFlight {
     until: Instant,
 }
 
+/// A split inside the scroller uses the same glass edge as a split in the
+/// chrome. Only the changing band needs its old pixels until the spring rests.
+struct ListSplit {
+    start: f32,
+    was: f32,
+    seam: f32,
+    scale: f32,
+    fold: bool,
+    card: Option<SplitCard>,
+    outgoing: ContainerVisual,
+    incoming: ContainerVisual,
+    lower: ContainerVisual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardSplit {
+    x: f32,
+    y: f32,
+    w: f32,
+    old_end: f32,
+    new_end: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CardBottom {
+    /// Further rows follow in the same card below the split: bottom rides `Round(g.s) + tail`.
+    Follow { tail_old: f32, tail_new: f32 },
+    /// Card ends at or before the split edge, clamped between `[lo, hi]` in physical pixels.
+    Clamp { lo: f32, hi: f32 },
+    /// Both sides of the split have content (`Bar` Never <-> Covered, `Clocks` results):
+    /// card bottom interpolates between `old_end` and `new_end` along `(was, seam)`.
+    Cross { old_end: f32, new_end: f32 },
+}
+
+impl CardBottom {
+    fn expr(self, was_px: f32, seam_px: f32) -> String {
+        let seam = format!("Round(Clamp(g.s, {}, {}))", was_px.min(seam_px), was_px.max(seam_px));
+        match self {
+            CardBottom::Follow { tail_old, tail_new } if (tail_old - tail_new).abs() < 0.5 => {
+                format!("{seam} + {tail_new}")
+            }
+            CardBottom::Follow { tail_old, tail_new } => {
+                let t = format!("Clamp((g.s - {was_px}) / ({}), 0, 1)", seam_px - was_px);
+                format!("{seam} + Round({tail_old} + ({}) * {t})", tail_new - tail_old)
+            }
+            CardBottom::Clamp { lo, hi } => format!("Clamp({seam}, {lo}, {hi})"),
+            CardBottom::Cross { old_end, new_end } => {
+                let t = format!("Clamp((g.s - {was_px}) / ({}), 0, 1)", seam_px - was_px);
+                format!("Round({old_end} + ({}) * {t})", new_end - old_end)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn eval(self, s: f32, was_px: f32, seam_px: f32) -> f32 {
+        let seam = s.clamp(was_px.min(seam_px), was_px.max(seam_px)).round();
+        let t = ((s - was_px) / (seam_px - was_px)).clamp(0.0, 1.0);
+        match self {
+            CardBottom::Follow { tail_old, tail_new } if (tail_old - tail_new).abs() < 0.5 => seam + tail_new,
+            CardBottom::Follow { tail_old, tail_new } => seam + (tail_old + (tail_new - tail_old) * t).round(),
+            CardBottom::Clamp { lo, hi } => seam.clamp(lo, hi),
+            CardBottom::Cross { old_end, new_end } => (old_end + (new_end - old_end) * t).round(),
+        }
+    }
+}
+
+fn card_change(old_cards: &[Rect], new_cards: &[Rect], change: (f32, f32, f32, bool)) -> Option<CardSplit> {
+    let (start, _, _, fold) = change;
+    if fold {
+        return None;
+    }
+    for o in old_cards {
+        if o.y > start + 0.25 || o.bottom() < start - 0.25 {
+            continue;
+        }
+        if let Some(n) = new_cards.iter().find(|n| {
+            (n.x - o.x).abs() < 0.25
+                && (n.y - o.y).abs() < 0.25
+                && (n.w - o.w).abs() < 0.25
+                && n.bottom() >= start - 0.25
+                && (n.h - o.h).abs() >= 0.5
+        }) {
+            return Some(CardSplit { x: n.x, y: n.y, w: n.w, old_end: o.bottom(), new_end: n.bottom() });
+        }
+    }
+    None
+}
+
+fn card_bottom_mode(card: CardSplit, start_px: f32, was_px: f32, seam_px: f32, k: f32) -> CardBottom {
+    let old_end = (card.old_end * k).round();
+    let new_end = (card.new_end * k).round();
+    if old_end > was_px + k && new_end > seam_px + k {
+        CardBottom::Follow { tail_old: old_end - was_px, tail_new: new_end - seam_px }
+    } else if was_px.min(seam_px) > start_px + k {
+        CardBottom::Cross { old_end, new_end }
+    } else {
+        CardBottom::Clamp { lo: old_end.min(new_end), hi: old_end.max(new_end) }
+    }
+}
+
+/// One rounded card spanning `boundary(1)..boundary(2)`, stretched via nine-grid on `g.s`
+/// so its rounded lower corners travel seamlessly with the moving edge without double fills.
+struct SplitCard {
+    card: CardSplit,
+    top_px: f32,
+    dy_dip: f32,
+    dy_ceil: f32,
+    visual: SpriteVisual,
+    layer: Layer,
+    nine: CompositionNineGridBrush,
+    soft: bool,
+}
+
+impl SplitCard {
+    fn new(cx: &Cx, glass: &Glass, card: CardSplit, start_px: f32, was_px: f32, seam_px: f32) -> Result<Self> {
+        let k = cx.scale;
+        let c = &cx.gfx.compositor;
+        let top_px = (card.y * k).floor();
+        let dy_dip = card.y - top_px / k;
+        let dy_ceil = (card.y * k - top_px).ceil();
+        let mode = card_bottom_mode(card, start_px, was_px, seam_px, k);
+        let visual = c.CreateSpriteVisual()?;
+        let layer = cx.gfx.layer()?;
+        let nine = c.CreateNineGridBrush()?;
+        let mut sc = Self { card, top_px, dy_dip, dy_ceil, visual, layer, nine, soft: false };
+        sc.paint(cx)?;
+        sc.nine.SetSource(sc.layer.brush())?;
+        let x_px = (card.x * k).round();
+        let w_px = sc.layer.visual.Size()?.X;
+        sc.visual.SetOffset(Vector3 { X: x_px, Y: top_px, Z: 0.0 })?;
+        sc.visual.SetBorderMode(CompositionBorderMode::Soft)?;
+        sc.visual.SetBrush(&sc.nine)?;
+        let bottom_expr = mode.expr(was_px, seam_px);
+        glass.follow_seam(&sc.visual, h!("Size"), &format!("Vector2({w_px}, Max(2, ({bottom_expr}) - {top_px}))"))?;
+        Ok(sc)
+    }
+
+    fn paint(&mut self, cx: &Cx) -> Result<()> {
+        let k = cx.scale;
+        let skin = cx.st.skin_for(cx.ctx.monitor);
+        let card_rad = skin.rad(skin.card_radius);
+        let min_end_dip = self.card.old_end.min(self.card.new_end);
+        let min_h_dip = (min_end_dip - self.card.y).max(2.0 / k);
+        let min_h_px = ((min_end_dip * k).round() - self.top_px).max(2.0);
+        let q = cx.gfx.shared.corner(self.card.w, min_h_dip, card_rad);
+        let cap_px = ((q + 1.5) * k).ceil().min(((min_h_px - self.dy_ceil) * 0.5).floor()).max(1.0);
+        let top_inset = cap_px + self.dy_ceil;
+        let bottom_inset = cap_px;
+        let src_h_dip = (top_inset + 4.0 + bottom_inset - 0.001) / k;
+        let dy = self.dy_dip;
+        let w = self.card.w;
+        let r = card_rad.min(min_h_dip * 0.5);
+        self.layer.paint(w, src_h_dip, k, |p| {
+            p.fill(rect(0.0, dy, w, src_h_dip - dy), r, skin.card_fill);
+            if let Some(stroke) = skin.card_stroke {
+                p.stroke(rect(0.0, dy, w, src_h_dip - dy), r, 1.0, stroke);
+            }
+        })?;
+        self.layer.stretch()?;
+        self.nine.SetInsetsWithValues(0.0, top_inset, 0.0, bottom_inset)
+    }
+
+    fn soften(&mut self, cx: &Cx, scroller: &Visual, view: f32, total: f32, soft: f32) -> Result<()> {
+        mask_edges(cx.gfx, &self.visual, &self.nine.cast()?, scroller, self.top_px, view, total, soft)?;
+        self.soft = true;
+        Ok(())
+    }
+
+    fn unsoften(&mut self) -> Result<()> {
+        if self.soft {
+            self.visual.SetBrush(&self.nine)?;
+            self.soft = false;
+        }
+        Ok(())
+    }
+}
+
+/// Off-tree rendering of `[y1 .. y2)` without its enclosing card, ready if the child row closes.
+struct BareBand {
+    y1: f32,
+    y2: f32,
+    card_y: f32,
+    w: f32,
+    scale: f32,
+    y0_px: f32,
+    layer: Layer,
+}
+
+impl BareBand {
+    fn matches(&self, y1: f32, y2: f32, w: f32, scale: f32, card_y: f32) -> bool {
+        (self.y1 - y1).abs() < 0.25
+            && (self.y2 - y2).abs() < 0.25
+            && (self.w - w).abs() < 0.25
+            && (self.scale - scale).abs() < 1e-4
+            && (self.card_y - card_y).abs() < 0.25
+            && !self.layer.stale()
+    }
+}
+
+fn open_card_band(out: &Out) -> Option<(f32, f32, f32)> {
+    let y1 = out.sections.iter().find(|&&(id, _)| id == 1).map(|&(_, y)| y)?;
+    let y2 = out.sections.iter().find(|&&(id, _)| id == 2).map(|&(_, y)| y)?;
+    if y2 - y1 < 0.5 {
+        return None;
+    }
+    let card = out.cards.iter().find(|c| c.y <= y1 + 0.25 && c.bottom() > y1 + 0.25)?;
+    Some((y1, y2, card.y))
+}
+
+fn list_change(old: &[(u8, f32)], new: &[(u8, f32)], fold_rim: bool) -> Option<(f32, f32, f32, bool)> {
+    let (was, seam) = views::seam(old, new)?;
+    let at = new.iter().position(|&(id, y)| id % 2 == 0 && y == seam)?;
+    let (id, start) = *new.get(at.checked_sub(1)?)?;
+    if old.get(at - 1) != Some(&(id, start)) { return None; }
+    // Carry the bottom rim with the fold so the sides stay straight almost to the cut (radius 15, note ends at 52 of 62).
+    let rim = if id == 3 && fold_rim { 10.0 } else { 0.0 };
+    Some((start - rim, was - rim, seam - rim, id == 3))
+}
+
+/// Opacities `(outgoing, incoming)` for the middle bands of a list split.
+/// When one band is empty (at most a pixel past `start`), use the taller band
+/// as a curtain revealed or covered by the moving edge so a translucent plate
+/// never overlaps or fades against itself. Keep cross-fade when both bands have content.
+fn band_opacities(start: f32, was: f32, seam: f32) -> ((f32, f32), (f32, f32)) {
+    if was.min(seam) > start + 1.0 {
+        ((1.0, 0.0), (0.0, 1.0))
+    } else if seam > was {
+        ((0.0, 0.0), (1.0, 1.0))
+    } else {
+        ((1.0, 1.0), (0.0, 0.0))
+    }
+}
+
+#[test]
+fn band_opacities_use_curtain_for_open_close_and_crossfade_for_replacement() {
+    // Open: incoming is the opaque curtain, outgoing is hidden.
+    assert_eq!(band_opacities(184.0, 184.0, 320.0), ((0.0, 0.0), (1.0, 1.0)));
+    assert_eq!(band_opacities(184.0, 185.0, 320.0), ((0.0, 0.0), (1.0, 1.0)));
+    // Close: outgoing is the opaque curtain, incoming is hidden.
+    assert_eq!(band_opacities(184.0, 320.0, 184.0), ((1.0, 1.0), (0.0, 0.0)));
+    assert_eq!(band_opacities(184.0, 320.0, 185.0), ((1.0, 1.0), (0.0, 0.0)));
+    // Replaced content (shorter band more than a pixel past start): keep cross-fade.
+    assert_eq!(band_opacities(184.0, 240.0, 320.0), ((1.0, 0.0), (0.0, 1.0)));
+    assert_eq!(band_opacities(184.0, 320.0, 240.0), ((1.0, 0.0), (0.0, 1.0)));
+}
+
+#[test]
+fn nested_rows_and_folds_have_independent_reversible_edges() {
+    let closed = [(1, 120.0), (2, 120.0), (3, 194.0), (4, 194.0)];
+    let open = [(1, 120.0), (2, 120.0), (3, 194.0), (4, 330.0)];
+    let both = [(1, 120.0), (2, 175.0), (3, 249.0), (4, 385.0)];
+    for (a, b, expected) in [(closed, open, (184.0, 184.0, 320.0, true)), (open, both, (120.0, 120.0, 175.0, false))] {
+        assert_eq!(list_change(&a, &b, true), Some(expected));
+        let (start, from, to, fold) = expected;
+        assert_eq!(list_change(&b, &a, true), Some((start, to, from, fold)));
+        assert_eq!(list_change(&a, &a, true), None);
+    }
+    // The fold header already has its complete rim. Both cuts fall in the
+    // tile margins, so reversing the fold carries only the rows beneath it.
+    assert_eq!(list_change(&closed, &open, false), Some((194.0, 194.0, 330.0, true)));
+    assert_eq!(list_change(&open, &closed, false), Some((194.0, 330.0, 194.0, true)));
+}
+
+#[test]
+fn settings_reverse_in_place_and_skip_motion_when_reduced() -> Result<()> {
+    use windows::Win32::System::WinRT::*;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })?
+    };
+    let gfx = &Gfx::new()?;
+    let look = smooth_platform::util::SystemLook {
+        dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None,
+    };
+    let mut st = State::new(Default::default(), look);
+    st.gentle = true;
+    let lens = Lens::new(gfx)?;
+    let style = GlassStyle::new(gfx, smooth_compose::Backdrop::Solid, 1.0,
+        smooth_compose::glass::Shade { on: false, strength: 1.0, soft: 0.5 })?;
+    let ctx = Ctx { w: 800.0, h: 600.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
+    let r = rect(0.0, 0.0, 776.0, 510.0);
+    let cards = What::Settings(SettingsPage::Islands);
+    let music = What::Settings(SettingsPage::Island(Island::Pill));
+    let colors = What::Settings(SettingsPage::Colors);
+    for reduced in [false, true] {
+        let mut cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        cx.motion.reduced = reduced;
+        let mut desk = Surface::new(&cx, &style, (ctx.w, ctx.h), &cards, r, (0.5, 0.5), 0.0)?;
+        desk.glass.show()?;
+        let update = |desk: &mut Surface, w| desk.update(&cx, &style, w, r, views::topic::VIEW, cx.motion.follow());
+        update(&mut desk, &music)?;
+        let progress = desk.page.passage.as_ref().map(|t| t.props.clone());
+        assert_eq!(progress.is_some(), !reduced);
+        update(&mut desk, &cards)?;
+        assert_eq!(desk.page.passage.as_ref().map(|t| t.props.clone()), progress);
+        desk.tick(Instant::now() + Duration::from_secs(5));
+        assert!(desk.page.passage.is_none());
+        update(&mut desk, &colors)?;
+        let height = desk.page.body.as_ref().unwrap().total;
+        for open in [true, false] {
+            st.settings_view.toggle(SettingsPage::Colors, "more");
+            update(&mut desk, &colors)?;
+            let body = desk.page.body.as_ref().unwrap();
+            assert_eq!(body.total > height, open);
+            assert_eq!(body.split.is_some(), !reduced);
+            assert_eq!(body.out.fold_arrow.unwrap().1, open);
+        }
+        desk.tick(Instant::now() + Duration::from_secs(5));
+        let body = desk.page.body.as_ref().unwrap();
+        assert!(body.split.is_none());
+        assert_eq!(body.total, height);
+
+        if !reduced {
+            st.cfg.look.shadow = true;
+            let big = rect(0.0, 0.0, settings::W, settings::H);
+            let ctx = Ctx { w: 1280.0, h: 800.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
+            let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+            let mut wide = Surface::new(&cx, &style, (ctx.w, ctx.h), &colors, big, (0.5, 0.5), 0.0)?;
+            wide.glass.show()?;
+            let closed_h = wide.page.body.as_ref().unwrap().total;
+            st.settings_view.toggle(SettingsPage::Colors, "more");
+            let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+            wide.update(&cx, &style, &colors, big, views::topic::VIEW, cx.motion.follow())?;
+            let body = wide.page.body.as_ref().unwrap();
+            assert!(closed_h <= body.area.h && body.total > body.area.h, "{closed_h} -> {} vs {}", body.total, body.area.h);
+            let split = body.split.as_ref().expect("split active when fold opens");
+            let inc_children = split.incoming.Children()?;
+            let low_children = split.lower.Children()?;
+            assert!(low_children.Count()? >= 1);
+            assert_eq!(inc_children.Count()?, low_children.Count()?);
+            let inc_mask = inc_children.into_iter().next().unwrap().cast::<SpriteVisual>()?.Brush()?.cast::<CompositionMaskBrush>()?.Mask()?;
+            let low_mask = low_children.into_iter().next().unwrap().cast::<SpriteVisual>()?.Brush()?.cast::<CompositionMaskBrush>()?.Mask()?;
+            assert_ne!(inc_mask.as_raw(), low_mask.as_raw());
+            st.settings_view.toggle(SettingsPage::Colors, "more");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn card_split_geometry_covers_ending_continuing_crossfade_and_reversal() {
+    // 1. Card ends at child row (Colors: Shadow off <-> on, Monitors, Clocks).
+    let closed_c = [rect(0.0, 0.0, 620.0, 275.0)];
+    let open_c = [rect(0.0, 0.0, 620.0, 330.0)];
+    let open_change = (275.0, 275.0, 330.0, false);
+    let close_change = (275.0, 330.0, 275.0, false);
+    let cs = card_change(&closed_c, &open_c, open_change).unwrap();
+    assert_eq!(cs, CardSplit { x: 0.0, y: 0.0, w: 620.0, old_end: 275.0, new_end: 330.0 });
+    for k in [1.0_f32, 1.25, 1.5, 2.25] {
+        let mode = card_bottom_mode(cs, (275.0 * k).round(), (275.0 * k).round(), (330.0 * k).round(), k);
+        assert!(matches!(mode, CardBottom::Clamp { .. }));
+        let (was_px, seam_px) = ((275.0 * k).round(), (330.0 * k).round());
+        assert_eq!(mode.eval(was_px, was_px, seam_px), was_px);
+        assert_eq!(mode.eval(seam_px, was_px, seam_px), seam_px);
+        let mid = ((was_px + seam_px) * 0.5).round();
+        assert_eq!(mode.eval(mid, was_px, seam_px), mid);
+        // Overshoot never extends past the card ends.
+        assert_eq!(mode.eval(seam_px + 20.0, was_px, seam_px), seam_px);
+        assert_eq!(mode.eval(was_px - 20.0, was_px, seam_px), was_px);
+
+        // Reversing halfway evaluates the exact same midpoint from the opposite direction.
+        let rev_cs = card_change(&open_c, &closed_c, close_change).unwrap();
+        let rev_mode = card_bottom_mode(rev_cs, (275.0 * k).round(), seam_px, was_px, k);
+        assert_eq!(rev_mode.eval(mid, seam_px, was_px), mid);
+        assert_eq!(rev_mode.eval(was_px, seam_px, was_px), was_px);
+    }
+
+    // 2. Further rows follow in the same card (Games: Hold edge adds row inside card).
+    let g_closed = [rect(0.0, 0.0, 620.0, 183.0)];
+    let g_open = [rect(0.0, 0.0, 620.0, 238.0)];
+    let g_cs = card_change(&g_closed, &g_open, (128.0, 128.0, 183.0, false)).unwrap();
+    let g_mode = card_bottom_mode(g_cs, 128.0, 128.0, 183.0, 1.0);
+    assert!(matches!(g_mode, CardBottom::Follow { .. }));
+    assert_eq!(g_mode.eval(128.0, 128.0, 183.0), 183.0);
+    assert_eq!(g_mode.eval(155.0, 128.0, 183.0), 210.0);
+    assert_eq!(g_mode.eval(183.0, 128.0, 183.0), 238.0);
+
+    // 3. Bar Hide: Covered <-> Always leaves card height unchanged (no CardSplit);
+    //    Never -> Covered shrinks card from 126 to 62 while note height ends at 105.
+    let bar_card = [rect(0.0, 40.0, 620.0, 62.0)];
+    assert_eq!(card_change(&bar_card, &bar_card, (102.0, 138.0, 120.0, false)), None);
+    let bar_never = [rect(0.0, 40.0, 620.0, 117.0)];
+    let b_cs = card_change(&bar_never, &bar_card, (102.0, 157.0, 138.0, false)).unwrap();
+    let b_mode = card_bottom_mode(b_cs, 102.0, 157.0, 138.0, 1.0);
+    assert_eq!(b_mode, CardBottom::Cross { old_end: 157.0, new_end: 102.0 });
+    assert_eq!(b_mode.eval(157.0, 157.0, 138.0), 157.0);
+    assert_eq!(b_mode.eval(138.0, 157.0, 138.0), 102.0);
+
+    // 4. Clocks with "Nothing was found" note below field inside boundary(1..2).
+    let cl_closed = [rect(0.0, 0.0, 620.0, 110.0)];
+    let cl_note = [rect(0.0, 0.0, 620.0, 165.0)];
+    let cl_cs = card_change(&cl_note, &cl_closed, (110.0, 200.0, 110.0, false)).unwrap();
+    let cl_mode = card_bottom_mode(cl_cs, 110.0, 200.0, 110.0, 1.0);
+    assert_eq!(cl_mode, CardBottom::Clamp { lo: 110.0, hi: 165.0 });
+    assert_eq!(cl_mode.eval(200.0, 200.0, 110.0), 165.0);
+    assert_eq!(cl_mode.eval(140.0, 200.0, 110.0), 140.0);
+    assert_eq!(cl_mode.eval(110.0, 200.0, 110.0), 110.0);
+
+    // 5. Folds (3/4) never trigger a CardSplit.
+    assert_eq!(card_change(&closed_c, &open_c, (275.0, 275.0, 330.0, true)), None);
+}
+
+#[test]
+fn card_split_animates_colors_and_games_with_skins_scrolling_and_reversals() -> Result<()> {
+    use smooth_core::config::{FullscreenBar, SettingsSkin};
+    use windows::Win32::System::WinRT::*;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })?
+    };
+    let gfx = &Gfx::new()?;
+    let look = smooth_platform::util::SystemLook {
+        dark: false, transparency: true, animations: true, h24: true, russian: false, accent: None,
+    };
+    let mut st = State::new(Default::default(), look);
+    st.gentle = true;
+    st.cfg.look.settings_skin = SettingsSkin::Frosted;
+    let lens = Lens::new(gfx)?;
+    let style = GlassStyle::new(gfx, smooth_compose::Backdrop::Solid, 1.0,
+        smooth_compose::glass::Shade { on: false, strength: 1.0, soft: 0.5 })?;
+
+    // Colors: Shadow off -> on -> off (with rapid half-way reversal and scrolled tall viewport).
+    let colors = What::Settings(SettingsPage::Colors);
+    let small = rect(0.0, 0.0, 776.0, 340.0);
+    let ctx = Ctx { w: 800.0, h: 380.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
+    let mut desk = Surface::new(&Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.5, base: 1.5, lens: &lens, changing_theme: false, pal: None },
+        &style, (ctx.w * 1.5, ctx.h * 1.5), &colors, small, (0.5, 0.5), 0.0)?;
+    desk.glass.show()?;
+    let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.5, base: 1.5, lens: &lens, changing_theme: false, pal: None };
+    desk.page.scroll_to(&cx, &colors, 48.0)?;
+    assert!(desk.page.scrolled() > 0.0);
+
+    let update = |desk: &mut Surface, st: &State, w: &What| {
+        let cx = Cx { gfx, st, motion: Default::default(), ctx, scale: 1.5, base: 1.5, lens: &lens, changing_theme: false, pal: None };
+        desk.update(&cx, &style, w, small, views::topic::VIEW, cx.motion.follow())
+    };
+    // Open Shadow (child row inside card).
+    st.cfg.look.shadow = true;
+    update(&mut desk, &st, &colors)?;
+    {
+        let body = desk.page.body.as_ref().unwrap();
+        let split = body.split.as_ref().expect("card split active on open");
+        assert!(!split.fold);
+        assert!(split.card.is_some());
+        assert!(body.bare_band.is_some());
+        assert!(!body.rest_strips.is_empty());
+        assert!(body.limit() > 0.0 && split.card.as_ref().unwrap().soft);
+    }
+    // Reverse halfway before settling: closes cleanly using bare_band.
+    st.cfg.look.shadow = false;
+    update(&mut desk, &st, &colors)?;
+    {
+        let body = desk.page.body.as_ref().unwrap();
+        let split = body.split.as_ref().expect("card split active on half-way close");
+        assert!(split.card.is_some());
+        assert!(split.outgoing.Children()?.Count()? >= 1);
+    }
+    // Quick repeated click back to open before settling, with changed corner roundness and skin.
+    st.cfg.look.round = 0.25;
+    st.cfg.look.settings_skin = SettingsSkin::Round;
+    st.cfg.look.shadow = true;
+    update(&mut desk, &st, &colors)?;
+    assert!(desk.page.body.as_ref().unwrap().split.as_ref().unwrap().card.is_some());
+
+    // Settle completely: SplitCard is removed and resting strips are restored.
+    desk.tick(Instant::now() + Duration::from_secs(5));
+    let body = desk.page.body.as_ref().unwrap();
+    assert!(body.split.is_none());
+    assert!(body.rest_strips.is_empty());
+    assert!(body.bare_band.is_some());
+
+    // Games: child row inside a card that continues below boundary(2).
+    let games = What::Settings(SettingsPage::Games);
+    update(&mut desk, &st, &games)?;
+    st.cfg.games.fullscreen = FullscreenBar::HoldEdge;
+    update(&mut desk, &st, &games)?;
+    assert!(desk.page.body.as_ref().unwrap().split.as_ref().unwrap().card.is_some());
+    desk.tick(Instant::now() + Duration::from_secs(5));
+    st.cfg.games.fullscreen = FullscreenBar::AsNow;
+    update(&mut desk, &st, &games)?;
+    let body = desk.page.body.as_ref().unwrap();
+    let split = body.split.as_ref().unwrap();
+    assert!(split.card.is_some());
+    assert!(split.outgoing.Children()?.Count()? >= 1);
+    desk.tick(Instant::now() + Duration::from_secs(5));
+    assert!(desk.page.body.as_ref().unwrap().split.is_none());
+
+    st.cfg.look.settings_skin = SettingsSkin::Windows;
+    update(&mut desk, &st, &games)?;
+    for mode in [FullscreenBar::HoldEdge, FullscreenBar::AsNow, FullscreenBar::HoldEdge] {
+        st.cfg.games.fullscreen = mode;
+        update(&mut desk, &st, &games)?;
+        let body = desk.page.body.as_ref().unwrap();
+        let split = body.split.as_ref().expect("tile strip follows the moving seam");
+        assert!(split.card.is_none() && body.bare_band.is_none());
+        assert!(split.lower.Children()?.Count()? > 0);
+        if mode == FullscreenBar::AsNow {
+            assert!(split.outgoing.Children()?.Count()? > 0);
+        }
+    }
+    desk.tick(Instant::now() + Duration::from_secs(5));
+    assert!(desk.page.body.as_ref().unwrap().split.is_none());
+
+    update(&mut desk, &st, &colors)?;
+    for open in [true, false, true] {
+        st.settings_view.toggle(SettingsPage::Colors, "more");
+        update(&mut desk, &st, &colors)?;
+        let body = desk.page.body.as_ref().unwrap();
+        let split = body.split.as_ref().expect("tile fold uses the existing moving seam");
+        assert!(split.fold && split.card.is_none() && body.bare_band.is_none());
+        assert_eq!(body.out.fold_arrow.unwrap().1, open);
+    }
+    desk.tick(Instant::now() + Duration::from_secs(5));
+    assert!(desk.page.body.as_ref().unwrap().split.is_none());
+    Ok(())
+}
+
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
 struct Body {
     clip: ContainerVisual,
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
+    rest_strips: BTreeMap<i32, Layer>,
+    bare_band: Option<BareBand>,
+    split: Option<ListSplit>,
+    arrow: Option<Layer>,
     hover: Frame,
     ring: Option<Frame>,
     focus: Option<Frame>,
@@ -374,6 +903,7 @@ struct Body {
     raised: Option<String>,
     /// The scroll mark is wider while the pointer is there.
     wide: bool,
+    skin: Option<crate::skin::Skin>,
     /// On their way out.
     gone: Vec<(ContainerVisual, Visual, Instant)>,
 }
@@ -413,7 +943,163 @@ impl Body {
         thumb.visual.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb.visual)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, ring_scroll: 0.0, scroll: 0.0, out: Out::default(), chips: HashMap::new(), landing: None, leaving_pin: None, pal: cx.pal(), moving: Moving::default(), turned: false, held: None, raised: None, wide: false, gone: vec![] })
+        Ok(Body { clip, scroller, strips: BTreeMap::new(), rest_strips: BTreeMap::new(), bare_band: None, split: None, arrow: None, hover, ring: None, focus: None, caret: None, thumb, area, total, ring_scroll: 0.0, scroll: 0.0, out: Out::default(), chips: HashMap::new(), landing: None, leaving_pin: None, pal: cx.pal(), skin: None, moving: Moving::default(), turned: false, held: None, raised: None, wide: false, gone: vec![] })
+    }
+
+    fn part(&mut self, cx: &Cx, glass: &Glass, change: (f32, f32, f32, bool), card: Option<CardSplit>, total: f32) -> Result<()> {
+        self.join()?;
+        let k = cx.scale;
+        let (start_dip, was_dip, seam_dip, fold) = change;
+        let [start, was, seam] = [start_dip, was_dip, seam_dip].map(|v| (v * k).round());
+        if was == seam { return Ok(()); }
+        let c = &cx.gfx.compositor;
+        let kids = self.scroller.Children()?;
+        glass.part(was, seam);
+        glass.within(was, seam);
+        let band = |end: f32, alpha: (f32, f32)| -> Result<ContainerVisual> {
+            let v = c.CreateContainerVisual()?;
+            v.SetSize(Vector2 { X: (self.area.w * k).ceil(), Y: end })?;
+            let clip = c.CreateInsetClip()?;
+            clip.SetTopInset(start)?;
+            glass.cut(&clip, end)?;
+            v.SetClip(&clip)?;
+            if alpha.0 == alpha.1 {
+                v.SetOpacity(alpha.0)?;
+            } else {
+                glass.along(&v, h!("Opacity"), (was, seam), alpha)?;
+            }
+            kids.InsertAtBottom(&v)?;
+            Ok(v)
+        };
+        let (out_alpha, in_alpha) = band_opacities(start, was, seam);
+        let outgoing = band(was, out_alpha)?;
+        let incoming = band(seam, in_alpha)?;
+        let lower = c.CreateContainerVisual()?;
+        lower.SetSize(Vector2 { X: (self.area.w * k).ceil(), Y: (total * k).ceil() })?;
+        let cut = c.CreateInsetClip()?;
+        cut.SetTopInset(seam)?;
+        lower.SetClip(&cut)?;
+        glass.hang(&lower, 0.0, seam)?;
+        kids.InsertAtBottom(&lower)?;
+        let mut split_card = match card {
+            Some(cs) => {
+                let sc = SplitCard::new(cx, glass, cs, start, was, seam)?;
+                kids.InsertAtBottom(&sc.visual)?;
+                Some(sc)
+            }
+            None => None,
+        };
+        let bare = self.bare_band.take();
+        let old_strips = std::mem::take(&mut self.strips);
+        for (_, strip) in &old_strips {
+            kids.Remove(&strip.visual)?;
+        }
+        let mut bare_used = None;
+        if let Some(cs) = card {
+            if out_alpha != (0.0, 0.0) {
+                if let Some(band) = bare.filter(|b| b.matches(start_dip, was_dip, self.area.w, k, cs.y)) {
+                    band.layer.visual.SetOffset(Vector3 { X: 0.0, Y: band.y0_px, Z: 0.0 })?;
+                    outgoing.Children()?.InsertAtBottom(&band.layer.visual)?;
+                    bare_used = Some(band);
+                } else if cs.old_end <= start_dip + 0.25 {
+                    for (_, strip) in old_strips {
+                        outgoing.Children()?.InsertAtBottom(&strip.visual)?;
+                    }
+                }
+            }
+        } else {
+            for (_, strip) in old_strips {
+                outgoing.Children()?.InsertAtBottom(&strip.visual)?;
+            }
+        }
+        self.moving.lift(k, &self.scroller, &outgoing, start, was)?;
+        let old_limit = self.limit();
+        let old_height = self.thumb.visual.Size()?.Y;
+        self.total = total;
+        if let Some(sc) = split_card.as_mut() {
+            if self.limit() > 0.0 {
+                sc.soften(cx, &self.scroller.cast()?, self.area.h * k, self.total * k, 26.0 * k)?;
+            }
+        }
+        if let Some(band) = bare_used {
+            if self.limit() > 0.0 {
+                soft_edges(cx.gfx, &band.layer, &self.scroller.cast()?, band.y0_px, self.area.h * k, self.total * k, 26.0 * k)?;
+            } else {
+                band.layer.visual.SetBrush(band.layer.brush())?;
+            }
+        }
+        self.split = Some(ListSplit { start, was, seam, scale: k, fold, card: split_card, outgoing, incoming, lower });
+        let at = self.scroll.min(self.limit());
+        if at != self.scroll {
+            self.scroll = at;
+            glide(&self.scroller, 0.0, -(at * k).round(), cx.motion.follow())?;
+        }
+        self.mark(k, cx.motion.follow())?;
+        let height = self.thumb.visual.Size()?.Y;
+        glass.along(&self.thumb.visual, h!("Size.Y"), (was, seam), (old_height, height))?;
+        glass.along(&self.thumb.visual, h!("Opacity"), (was, seam),
+            ((old_limit > 0.0) as u8 as f32, (self.limit() > 0.0) as u8 as f32))
+    }
+
+    fn join(&mut self) -> Result<()> {
+        let Some(s) = self.split.take() else { return Ok(()) };
+        let kids = self.scroller.Children()?;
+        for v in [s.outgoing, s.incoming, s.lower] {
+            kids.Remove(&v)?;
+        }
+        if let Some(c) = s.card {
+            kids.Remove(&c.visual)?;
+        }
+        let rest = std::mem::take(&mut self.rest_strips);
+        if rest.is_empty() {
+            for strip in self.strips.values() { strip.visual.SetClip(None)?; }
+        } else {
+            for strip in self.strips.values() {
+                kids.Remove(&strip.visual)?;
+            }
+            for strip in rest.values() {
+                kids.InsertAtBottom(&strip.visual)?;
+            }
+            self.strips = rest;
+        }
+        if let (Some(a), Some((r, open))) = (&self.arrow, self.out.fold_arrow) {
+            put(&a.visual, h!("RotationAngleInDegrees"), if open { 180.0 } else { 0.0 })?;
+            put(&a.visual, h!("Offset.Y"), px(r, s.scale).y)?;
+        }
+        self.thumb.visual.StopAnimation(h!("Size.Y"))?;
+        self.thumb.visual.StopAnimation(h!("Opacity"))?;
+        self.mark(s.scale, None)?;
+        self.moving.land(s.scale)
+    }
+
+    fn paint_arrow(&mut self, cx: &Cx, glass: &Glass) -> Result<()> {
+        let Some((r, open)) = self.out.fold_arrow else { return Ok(()) };
+        if self.arrow.is_none() {
+            let arrow = cx.gfx.layer()?;
+            self.scroller.Children()?.InsertBelow(&arrow.visual, &self.hover.visual)?;
+            self.arrow = Some(arrow);
+        }
+        let arrow = self.arrow.as_ref().unwrap();
+        let k = cx.scale;
+        arrow.paint(r.w, r.h, k, |p| p.icon(crate::ui::g::DOWN, p.area(), 14.0, cx.pal().dim))?;
+        let q = px(r, k);
+        let v = &arrow.visual;
+        v.SetBrush(arrow.brush())?;
+        if self.limit() > 0.0 {
+            soft_edges(cx.gfx, arrow, &self.scroller.cast()?, q.y, self.area.h * k, self.total * k, 26.0 * k)?;
+        }
+        v.SetCenterPoint(Vector3 { X: q.w / 2.0, Y: q.h / 2.0, Z: 0.0 })?;
+        let angle = if open { 180.0 } else { 0.0 };
+        put(v, h!("Offset.X"), q.x)?;
+        if let Some(s) = self.split.as_ref().filter(|s| q.y >= s.seam) {
+            glass.hang(v, q.y, s.seam)?;
+        } else {
+            put(v, h!("Offset.Y"), q.y)?;
+        }
+        match self.split.as_ref().filter(|s| s.fold) {
+            Some(s) => glass.along(v, h!("RotationAngleInDegrees"), (s.was, s.seam), (180.0 - angle, angle)),
+            None => put(v, h!("RotationAngleInDegrees"), angle),
+        }
     }
     fn finish_landing(&self) -> Result<()> {
         if let Some((key, fly)) = &self.landing {
@@ -426,7 +1112,7 @@ impl Body {
         Ok(())
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
-        self.paint_with(cx, w, again, None).map(|_| ())
+        self.paint_with(cx, w, again, None, None).map(|_| ())
     }
     fn paint_with(
         &mut self,
@@ -434,6 +1120,7 @@ impl Body {
         w: &What,
         again: bool,
         pin_out: Option<&views::start::PinOut>,
+        glass: Option<&Glass>,
     ) -> Result<Option<(Rect, views::start::PinFlightPlan, Duration)>> {
         let k = cx.scale;
         if *w == What::Notes { cx.st.pad.scroll.set(self.scroll); }
@@ -446,12 +1133,29 @@ impl Body {
             cx.color_time()
         } else { Duration::ZERO };
         self.strips.retain(|i, l| {
-            let keep = (from - !again as i32..=to + !again as i32).contains(i);
+            let keep = self.split.is_some() || (from - !again as i32..=to + !again as i32).contains(i);
             if !keep {
                 let _ = kids.Remove(&l.visual);
             }
             keep
         });
+        if self.split.is_none() {
+            self.rest_strips.clear();
+        }
+        let card_y = self.split.as_ref().and_then(|s| s.card.as_ref()).map(|c| c.card.y);
+        if again {
+            let limited = self.limit() > 0.0;
+            let (area_h, total) = (self.area.h * k, self.total * k);
+            let scroller: Visual = self.scroller.cast()?;
+            if let Some(sc) = self.split.as_mut().and_then(|s| s.card.as_mut()) {
+                sc.paint(cx)?;
+                if limited {
+                    sc.soften(cx, &scroller, area_h, total, 26.0 * k)?;
+                } else {
+                    sc.unsoften()?;
+                }
+            }
+        }
         for i in from..=to {
             if self.strips.contains_key(&i) && !again {
                 continue;
@@ -467,17 +1171,84 @@ impl Body {
             l.turn(self.area.w, h, k, time, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::with_pal(p, cx.st, cx.ctx, cx.pal());
-                    views::body(&mut ui, w);
+                    cx.st.settings_view.without_card(card_y, || views::body(&mut ui, w));
                     *out = ui.out;
                 })
             })?;
+            let top = (y * k).round();
+            if card_y.is_some() {
+                let rest_fresh = !self.rest_strips.contains_key(&i);
+                if rest_fresh {
+                    self.rest_strips.insert(i, cx.gfx.layer()?);
+                }
+                let rl = &self.rest_strips[&i];
+                rl.paint(self.area.w, h, k, |p| {
+                    p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
+                        let mut ui = Ui::with_pal(p, cx.st, cx.ctx, cx.pal());
+                        cx.st.settings_view.without_card(None, || views::body(&mut ui, w));
+                    })
+                })?;
+                if rest_fresh {
+                    rl.visual.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
+                }
+                if self.limit() > 0.0 {
+                    soft_edges(cx.gfx, rl, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
+                } else if !rest_fresh {
+                    rl.visual.SetBrush(rl.brush())?;
+                }
+            }
             if fresh {
-                let top = (y * k).round();
                 l.visual.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
                 if self.limit() > 0.0 {
                     soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
                 }
-                kids.InsertAtBottom(&l.visual)?;
+                if let Some(sc) = self.split.as_ref().and_then(|s| s.card.as_ref()) {
+                    kids.InsertAbove(&l.visual, &sc.visual)?;
+                } else {
+                    kids.InsertAtBottom(&l.visual)?;
+                }
+                if let Some(s) = &self.split {
+                    // Three views of one texture. Keep the top where it is, uncover
+                    // the middle and carry the rest on the edge, including across tiles.
+                    let clip = cx.gfx.compositor.CreateInsetClip()?;
+                    clip.SetBottomInset((top + l.visual.Size()?.Y - s.start).max(0.0))?;
+                    l.visual.SetClip(&clip)?;
+                    for (host, moving) in [(&s.incoming, false), (&s.lower, true)] {
+                        let pic = cx.gfx.compositor.CreateSpriteVisual()?;
+                        pic.SetSize(l.visual.Size()?)?;
+                        pic.SetOffset(l.visual.Offset()?)?;
+                        if moving && self.limit() > 0.0 {
+                            carried_edges(cx.gfx, &pic, l.brush(), &self.scroller.cast()?, &s.lower.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
+                        } else {
+                            pic.SetBrush(&l.visual.Brush()?)?;
+                        }
+                        host.Children()?.InsertAtBottom(&pic)?;
+                    }
+                }
+            }
+        }
+        if matches!(w, What::Settings(_)) {
+            if let Some((y1, y2, cy)) = open_card_band(&self.out) {
+                let need = again || self.bare_band.as_ref().is_none_or(|b| !b.matches(y1, y2, self.area.w, k, cy));
+                if need {
+                    let y0_px = (y1 * k).floor();
+                    let h_px = ((y2 * k).ceil() - y0_px).max(1.0);
+                    let y0_dip = y0_px / k;
+                    let h_dip = (h_px - 0.001) / k;
+                    let layer = match self.bare_band.take() {
+                        Some(b) => b.layer,
+                        None => cx.gfx.layer()?,
+                    };
+                    layer.paint(self.area.w, h_dip, k, |p| {
+                        p.inner(rect(0.0, -y0_dip, self.area.w, self.total), |p| {
+                            let mut ui = Ui::with_pal(p, cx.st, cx.ctx, cx.pal());
+                            cx.st.settings_view.without_card(Some(cy), || views::body(&mut ui, w));
+                        })
+                    })?;
+                    self.bare_band = Some(BareBand { y1, y2, card_y: cy, w: self.area.w, scale: k, y0_px, layer });
+                }
+            } else {
+                self.bare_band = None;
             }
         }
         match self.out.ring {
@@ -526,8 +1297,10 @@ impl Body {
                 }
             }
         }
+        if let Some(g) = glass { self.paint_arrow(cx, g)?; }
         let edges = Edges { scroller: &self.scroller, view: self.area.h * k, total: self.total * k, soft: 26.0 * k };
-        self.moving.sync(cx, &self.scroller, Next::Below(&self.hover.visual.cast()?), &self.out.parts, Some(edges), None, &mut self.gone)?;
+        let apart = glass.zip(self.split.as_ref()).map(|(glass, s)| Apart { glass, was: s.was, seam: s.seam });
+        self.moving.sync(cx, &self.scroller, Next::Below(&self.hover.visual.cast()?), &self.out.parts, Some(edges), apart, &mut self.gone)?;
         let appearing = if again && *w == What::Start { cx.st.pin_appear.take() } else { None };
         let folders = if again && *w == What::Start { cx.st.ungrouping.take() } else { vec![] };
         let land = if again && *w == What::Start { cx.st.pin_land.take() } else { None };
@@ -753,21 +1526,22 @@ impl Body {
                         && self.hover.at() == Some(px(s.r.inset(4.0, 3.0), k)) {
                         self.hover.hide(Duration::ZERO)?;
                     }
+                    let skin = self.out.skin.as_deref().cloned();
                     let stale = c.plain.stale() || (is_chip && c.lit.stale());
-                    if fresh || self.pal != pal || c.sprite.draw != s.draw || size_changed || stale {
+                    if fresh || self.pal != pal || (is_chip && self.skin != skin) || c.sprite.draw != s.draw || size_changed || stale {
                         match &s.draw {
                             Drawn::Chip(glyph, name, _) => {
                                 for (l, held) in [(&c.plain, false), (&c.lit, true)] {
                                     l.paint(s.r.w, s.r.h, k, |p| {
                                         let a = p.area();
-                                        draw_sprite(p, &pal, &Drawn::Chip(*glyph, name.clone(), held), a)
+                                        draw_sprite_in(p, &pal, skin.as_ref(), &Drawn::Chip(*glyph, name.clone(), held), a)
                                     })?;
                                 }
                             }
                             _ => {
                                 c.plain.paint(s.r.w, s.r.h, k, |p| {
                                     let a = p.area();
-                                    draw_sprite(p, &pal, &s.draw, a)
+                                    draw_sprite_in(p, &pal, skin.as_ref(), &s.draw, a)
                                 })?;
                             }
                         }
@@ -836,7 +1610,7 @@ impl Body {
                             if l.slot == 0 {
                                 crate::ui::folder_plate(p, &pal, a, Some(&l.folder));
                             } else {
-                                draw_sprite(p, &pal, &before, a);
+                                draw_sprite_in(p, &pal, None, &before, a);
                             }
                         })?;
                         if self.limit() > 0.0 {
@@ -899,6 +1673,7 @@ impl Body {
             self.chips.insert(s.key.clone(), c);
         }
         self.pal = cx.pal();
+        self.skin = self.out.skin.as_deref().cloned();
         let out = cx.motion.popover();
         // One tile taken off Start shrinks into its own place while the others close up.
         let alone = old.len() == 1;
@@ -1037,7 +1812,7 @@ struct Pic {
     mark: Option<IconMark>,
     progress: Option<ProgressBar>,
     badge: Option<Layer>,
-    badge_layout: Option<(Edge, f32, f32, bool)>,
+    badge_layout: Option<(Edge, f32, f32, bool, bool)>,
 }
 
 /// A sprite on screen. A picture has two parts: the outer one glides to its place and grows under
@@ -1052,26 +1827,27 @@ struct Live {
 
 /// Interpolate the two safe placements on the compositor, using the lens itself as
 /// the clock. Invert the parent transforms so a hop or drag cannot push the rim out.
-fn attach_badge(pic: &Pic, edge: Edge, icon: Rect, length: f32, k: f32) -> Result<()> {
+fn attach_badge(pic: &Pic, edge: Edge, icon: Rect, length: f32, k: f32, dot: bool) -> Result<()> {
     let v = &pic.badge.as_ref().unwrap().visual;
     let c = v.Compositor()?;
     // Measure relative to a slot away from either cap. Clamp to the actual ends live.
     let slot = views::bar::SLOT;
     let r = rect(slot, slot, icon.w, icon.h);
-    let at = |z| mark_badge_rect(r, k, z, Some((edge, slot * 3.0)));
+    let at = |z| mark_badge_rect(r, k, z, dot, Some((edge, slot * 3.0)));
     let (a, b) = (at(1.0), at(GROWTH));
     let radius = a.w * k * 0.5;
     v.SetCenterPoint(Vector3 { X: radius, Y: radius, Z: 0.0 })?;
     let t = format!("Clamp((holder.Scale.X - 1) / {}, 0, 1)", GROWTH - 1.0);
     let mix = |x: f32, y: f32| format!("({x} + ({}) * {t})", y - x);
-    let end = crate::ui::BADGE_END * k;
+    let end = badge_end(dot) * k;
+    let vis_half = if dot { 0.25 } else { 0.5 };
     let axis = |axis: &str, x: f32, y: f32, along: bool| {
         let start = format!("holder.Offset.{axis} + holder.CenterPoint.{axis}");
         let target = if along {
             let d = mix((x - slot) * k, (y - slot) * k);
             format!("Clamp(holder.Offset.{axis} + {d}, {end}, {})", (length - end).max(end))
         } else {
-            let q = mix(a.w * k * 0.5, b.w * k * 0.5);
+            let q = mix(a.w * k * vis_half, b.w * k * vis_half);
             let pos = mix(x * k, y * k);
             let (lo, hi) = if edge == Edge::Right { (7.0, 38.0) } else { (2.0, 33.0) };
             format!("Clamp({pos} + inner.Offset.{axis} * holder.Scale.X, {q} + {}, {} - {q})", lo * k, hi * k)
@@ -1159,13 +1935,14 @@ fn sync_pic_mark(
         Some(bmp) => {
             let edge = cx.edge();
             let length = edge.along(island.w, island.h);
-            let layout = (edge, length, k, pal.dark);
+            let dot = badge_is_dot(bmp);
+            let layout = (edge, length, k, pal.dark, dot);
             let same = prev_badge.is_some_and(|p| Rc::ptr_eq(p, bmp));
             let changed = size_changed || pic.badge_layout != Some(layout);
-            let side = mark_badge_rect(local, k, 1.0, None).w;
+            let side = mark_badge_rect(local, k, 1.0, dot, None).w;
             // Fill a whole number of texels before stretching to the exact visual size.
             let resolution = (side * k * 2.0).ceil() / side;
-            let paint = |p: &mut smooth_compose::Painter| crate::ui::draw_badge(p, pal.dark, bmp, p.area());
+            let paint = |p: &mut smooth_compose::Painter| crate::ui::draw_badge(p, bmp, p.area());
             let fresh = pic.badge.is_none();
             if let Some(l) = &pic.badge {
                 if !same || changed || l.stale() {
@@ -1186,7 +1963,7 @@ fn sync_pic_mark(
                 pic.badge = Some(l);
             }
             if fresh || changed {
-                attach_badge(pic, edge, icon_dip, length, k)?;
+                attach_badge(pic, edge, icon_dip, length, k, dot)?;
                 pic.badge_layout = Some(layout);
             }
         }
@@ -1222,15 +1999,55 @@ pub const STEP: f32 = 6.0;
 /// By how much of its size an icon grows when it is clicked.
 const SWELL: f32 = 0.24;
 
-/// One glass, with fixed icons and a separate label layer tied to its actual width.
+#[test]
+fn settings_scroll_and_slider_reuse_the_masked_scene() -> Result<()> {
+    use crate::skin::SceneKey;
+    use smooth_core::config::SettingsSkin;
+    use windows::Win32::System::WinRT::*;
+    let _queue = unsafe {
+        RoInitialize(RO_INIT_SINGLETHREADED)?;
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA,
+        })?
+    };
+    let gfx = &Gfx::new()?;
+    let look = smooth_platform::util::SystemLook {
+        dark: false, transparency: true, animations: true, h24: true, russian: false, accent: None,
+    };
+    let mut st = State::new(Default::default(), look);
+    let lens = Lens::new(gfx)?;
+    let style = GlassStyle::new(gfx, smooth_compose::Backdrop::Solid, 1.0,
+        smooth_compose::glass::Shade { on: false, strength: 1.0, soft: 0.5 })?;
+    let what = What::Settings(SettingsPage::Bar);
+    let r = rect(0.0, 0.0, 776.0, 510.0);
+    let ctx = Ctx { w: 800.0, h: 600.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
+    for kind in [SettingsSkin::Sky, SettingsSkin::Sea, SettingsSkin::Green, SettingsSkin::Console] {
+        st.cfg.look.settings_skin = kind;
+        let before = SceneKey::renders();
+        let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        let mut desk = Surface::new(&cx, &style, (ctx.w, ctx.h), &what, r, (0.5, 0.5), 0.0)?;
+        desk.glass.show()?;
+        assert_eq!(SceneKey::renders(), before + 1);
+        desk.page.scroll_to(&cx, &what, 48.0)?;
+        assert!(desk.page.scrolled() > 0.0);
+        st.cfg.bar.gap += 1.0;
+        let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+        desk.update(&cx, &style, &what, r, views::topic::VIEW, None)?;
+        assert_eq!(SceneKey::renders(), before + 1);
+    }
+    Ok(())
+}
+
+/// The logo, labels and icons share a fixed-width pane.
 struct Navigation {
+    scenery: Option<(Option<crate::skin::SceneKey>, [Layer; 2])>,
     pane: CompositionRoundedRectangleGeometry,
     glass: Glass,
-    wash: Layer,
+    pal: Palette,
     plate: Layer,
     selected: Option<Rect>,
     ink: Layer,
-    labels: Layer,
     hover: Frame,
     focus: Frame,
     count: usize,
@@ -1243,44 +2060,62 @@ struct Navigation {
 impl Navigation {
     fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), parent: &ContainerVisual) -> Result<Self> {
         let glass = Glass::new(cx.gfx, overlay)?;
-        // Grow left from the rail. The two panes never share a backdrop.
-        glass.set_anchor(1.0, 0.0)?;
-        glass.style(style, &cx.pal(), Duration::ZERO)?;
+        let pal = cx.st.skin_for(cx.ctx.monitor).sidebar;
+        glass.style(style, &pal, Duration::ZERO)?;
         glass.show()?;
         parent.Children()?.InsertAtTop(&glass.root)?;
-        let wash = cx.gfx.layer()?;
         let plate = cx.gfx.layer()?;
         let ink = cx.gfx.layer()?;
-        let labels = cx.gfx.layer()?;
-        let mut hover = Frame::new(cx.gfx, overlay, 0.0, cx.pal().glow)?;
-        let mut focus = Frame::new(cx.gfx, overlay, (2.0 * cx.scale).round(), cx.pal().text)?;
+        let mut hover = Frame::new(cx.gfx, overlay, 0.0, pal.glow)?;
+        let mut focus = Frame::new(cx.gfx, overlay, (2.0 * cx.scale).round(), pal.text)?;
         let clip = glass.content.Parent()?.Clip()?.cast::<CompositionGeometricClip>()?;
         let pane = clip.Geometry()?.cast::<CompositionRoundedRectangleGeometry>()?;
         hover.fit_width(&pane)?;
         focus.fit_width(&pane)?;
-        // Use the moving clip itself, so reversing mid-spring never exposes half a label.
-        let opacity = cx.gfx.compositor.CreateExpressionAnimationWithExpression(
-            h!("Clamp(1 - (this.Target.Size.X - pane.Size.X) / Max(1, this.Target.Size.X * margin), 0, 1)")
-        )?;
-        opacity.SetReferenceParameter(h!("pane"), &pane)?;
-        opacity.SetScalarParameter(h!("margin"), (settings::LABEL_MARGIN - 3.0) / settings::EXPANDED)?;
-        labels.visual.StartAnimation(h!("Opacity"), &opacity)?;
         let kids = glass.content.Children()?;
-        kids.InsertAtTop(&wash.visual)?;
         kids.InsertAtTop(&plate.visual)?;
         kids.InsertAtTop(&ink.visual)?;
-        kids.InsertAtTop(&labels.visual)?;
         kids.InsertAtTop(&hover.visual)?;
         kids.InsertAtTop(&focus.visual)?;
-        Ok(Self { pane, glass, wash, plate, selected: None, ink, labels, hover, focus, count: 0, compact: 0.0, scale: cx.scale, pointer: false, keyboard: false, retreat_until: Cell::new(None) })
+        Ok(Self { scenery: None, pane, glass, pal, plate, selected: None, ink, hover, focus, count: 0, compact: 0.0, scale: cx.scale, pointer: false, keyboard: false, retreat_until: Cell::new(None) })
+    }
+    /// Two stationary, masked slices. Their lifetime is the window's, independent
+    /// of the sheet, the scroll position and all the moving controls.
+    fn scenery(&mut self, cx: &Cx, main: &Glass, w: f32, h: f32, time: Duration) -> Result<()> {
+        let key = cx.st.skin_for(cx.ctx.monitor).scene(w, h, cx.scale);
+        if self.scenery.is_none() {
+            if key.is_none() { return Ok(()); }
+            self.scenery = Some((None, [cx.gfx.layer()?, cx.gfx.layer()?]));
+        }
+        let (old, layers) = self.scenery.as_mut().unwrap();
+        if *old == key && !layers.iter().any(Layer::stale) { return Ok(()); }
+        let image = key.map(|k| k.image(cx.gfx)).transpose()?;
+        let start = settings::inset(w, h);
+        for (layer, (glass, x, width)) in layers.iter().zip([
+            (&self.glass, 0.0, settings::nav_width(w, h)), (main, start, w - start),
+        ]) {
+            let fresh = layer.stale();
+            layer.turn(width, h, cx.scale, time, |p| {
+                if let Some(b) = image.as_ref().filter(|_| x > 0.0 || key.is_some_and(|k| k.in_sidebar())) {
+                    p.image_pane(b, rect(-x, 0.0, w, h), p.area(), 0.0);
+                }
+            })?;
+            glass.scenery(layer)?;
+            if fresh && !time.is_zero() {
+                fade(&layer.visual, Some(0.0), 1.0, time, Duration::ZERO)?;
+            }
+        }
+        *old = key;
+        Ok(())
     }
     fn width(&self) -> f32 {
-        if self.pointer || self.keyboard { settings::EXPANDED } else { self.compact }
+        self.compact
     }
+    #[allow(dead_code)] // no longer used since 1.3.0
     fn reveal(&self, cx: &Cx) -> Result<()> {
         let mut to = self.glass.target();
         to.rect.w = (self.width() * cx.scale).round();
-        to.rect.x = (settings::EXPANDED * cx.scale).round() - to.rect.w;
+        to.rect.x = 0.0;
         // A non-overshooting spring keeps the outer rim and content aligned.
         let spring = cx.motion.retreat();
         self.glass.move_to(to, spring)?;
@@ -1294,41 +2129,39 @@ impl Navigation {
         let old_scale = self.scale;
         self.scale = cx.scale;
         let old_width = self.compact;
-        self.compact = settings::nav_width(w);
+        self.compact = settings::nav_width(w, h);
         let target = Shape {
-            rect: px(rect(settings::EXPANDED - self.width(), 0.0, self.width(), h), cx.scale),
+            rect: px(rect(0.0, 0.0, self.width(), h), cx.scale),
             radius: settings::nav_radius(cx.st, cx.ctx.monitor) * cx.scale,
         };
         let was = self.glass.target();
         if old_width != self.compact || old_scale != cx.scale || was.rect.h != target.rect.h || was.radius != target.radius {
-            let x = (self.compact * cx.scale).round() - (settings::EXPANDED * cx.scale).round();
-            self.glass.root.SetOffset(Vector3 { X: x, Y: 0.0, Z: 0.0 })?;
             self.glass.move_to(target, None)?;
             self.retreat_until.set(None);
         }
-        self.wash.turn(settings::EXPANDED, h, cx.scale, time, |brush| {
-            settings::nav_wash(&Ui::new(brush, cx.st, cx.ctx), 0.0);
-        })?;
+        let skin = std::rc::Rc::new(cx.st.skin_for(cx.ctx.monitor));
         let mut spots = vec![];
         let mut selected = None;
-        self.ink.turn(settings::EXPANDED, h, cx.scale, time, |brush| {
-            let mut ui = Ui::new(brush, cx.st, cx.ctx);
+        self.ink.turn(self.width(), h, cx.scale, time, |brush| {
+            let mut ui = Ui::with_pal(brush, cx.st, cx.ctx, skin.sidebar.clone());
+            ui.use_skin(skin.clone());
             settings::sidebar(&mut ui, w, p, false);
             spots = ui.out.spots;
             selected = ui.out.ring.map(|v| v.0);
         })?;
-        self.labels.turn(settings::EXPANDED, h, cx.scale, time, |brush| {
-            settings::nav_labels(&Ui::new(brush, cx.st, cx.ctx), w, &spots, 1.0);
-        })?;
         let next = selected.map(|r| px(r, cx.scale));
+        let pad = 3.0;
+        let pad_px = (pad * cx.scale).round();
         if let (Some(r), Some(to)) = (selected, next) {
-            self.plate.turn(r.w, r.h, cx.scale, time, |brush| {
-                let area = brush.area();
-                settings::nav_plate(&Ui::new(brush, cx.st, cx.ctx), area);
+            self.plate.turn(r.w + pad * 2.0, r.h + pad * 2.0, cx.scale, time, |brush| {
+                let area = brush.area().inset(pad, pad);
+                let mut ui = Ui::with_pal(brush, cx.st, cx.ctx, skin.sidebar.clone());
+                ui.use_skin(skin.clone());
+                settings::nav_plate(&ui, area);
             })?;
             if self.selected != next {
                 let spring = self.selected.and(cx.motion.follow());
-                glide(&self.plate.visual, to.x, to.y, spring)?;
+                glide(&self.plate.visual, to.x - pad_px, to.y - pad_px, spring)?;
             }
         }
         if self.selected.is_some() != next.is_some() {
@@ -1703,12 +2536,45 @@ fn hover_carry_handles_interruptions_cleanly() {
     assert!(d_fast < d_norm && d_fast >= fast.content_in());
 }
 
+/// The title, tabs and scrolling list move together, independently of the toolbar.
+struct Sheet {
+    page: SettingsPage,
+    root: ContainerVisual,
+    title: Layer,
+    tabs: Moving,
+}
+
+struct Passage {
+    from: SettingsPage,
+    old: ContainerVisual,
+    props: CompositionPropertySet,
+    progress: Animated,
+}
+
+impl Passage {
+    fn bind(&self, root: &ContainerVisual, island: bool, k: f32) -> Result<()> {
+        let alpha = if island { "t.progress" } else { "1 - t.progress" };
+        let offset = if island { "1 - t.progress" } else { "-t.progress" };
+        for (name, expr) in [
+            (h!("Opacity"), format!("Clamp({alpha}, 0, 1)")),
+            (h!("Offset.X"), format!("{} * ({offset})", 26.0 * k)),
+        ] {
+            let a = root.Compositor()?.CreateExpressionAnimationWithExpression(&HSTRING::from(expr))?;
+            a.SetReferenceParameter(h!("t"), &self.props)?;
+            root.StartAnimation(name, &a)?;
+        }
+        Ok(())
+    }
+}
+
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
 pub struct Page {
     root: ContainerVisual,
     above: ContainerVisual,
     chrome: Layer,
+    sheet: Option<Sheet>,
+    passage: Option<Passage>,
     nav: Option<Navigation>,
     search_query: String,
     size: Rect,
@@ -1730,6 +2596,7 @@ pub struct Page {
     busy_animated: Cell<bool>,
     /// In what colours they are, and how large.
     pal: Palette,
+    skin: Option<crate::skin::Skin>,
     /// It is the page of an island: all that is round on it goes with the corners of the glass.
     island: bool,
     /// And that lies on a panel now, whose edge is where that of the island was.
@@ -1743,11 +2610,46 @@ pub struct Page {
     /// The height, in pixels, that the glass is about to take on a spring.
     pub grows: Option<f32>,
     apart: Option<Split>,
+    /// How far its content was from its place when it last changed its length, in pixels, since when and on what spring.
+    slid: Option<(f32, Instant, Spring)>,
     /// Follows the pointer, so it is not told where to be.
     pub held: Option<String>,
     /// Active fly-out icon animation above Start's scrolled body.
     pin_flight: Option<PinFlight>,
     pub out: Out,
+}
+
+/// How far an icon at `at` is from the place where the others meet without it. `all`: where those that
+/// stay were and will be. `leaves`: `at` is where it was, otherwise where it will be.
+fn gap(all: &[(f32, f32)], at: f32, leaves: bool) -> Option<f32> {
+    let side = |(was, will): &(f32, f32)| if leaves { (*was, *will) } else { (*will, *was) };
+    let near = |far: bool| {
+        let beside = all.iter().map(side).filter(|(here, _)| (*here > at) == far);
+        beside.min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()))
+    };
+    let half = |(here, there): (f32, f32)| there + (at - here) * 0.5;
+    match (near(false), near(true)) {
+        (Some(a), Some(b)) => Some((a.1 + b.1) * 0.5 - at),
+        (Some(a), None) | (None, Some(a)) => Some(half(a) - at),
+        (None, None) => None,
+    }
+}
+/// Fade as slowly as something moves on that spring.
+fn dissolve(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>) -> Result<()> {
+    go(v, windows::core::h!("Opacity"), from, to, on, Duration::ZERO)
+}
+
+#[test]
+fn an_icon_comes_from_and_goes_to_the_place_where_the_others_meet() {
+    // Three stay, the one at 100 leaves, and the row closes up around its middle.
+    let all = [(0.0, 25.0), (50.0, 75.0), (150.0, 125.0)];
+    assert_eq!(gap(&all, 100.0, true), Some(0.0));
+    let back = all.map(|(a, b)| (b, a));
+    assert_eq!(gap(&back, 100.0, false), Some(0.0));
+    // The last one goes towards its neighbour.
+    assert_eq!(gap(&all[..2], 100.0, true), Some(0.0));
+    assert_eq!(gap(&[(0.0, 0.0), (50.0, 50.0)], 100.0, true), Some(-25.0));
+    assert_eq!(gap(&[], 100.0, true), None);
 }
 
 impl Page {
@@ -1762,6 +2664,8 @@ impl Page {
             root,
             above,
             chrome,
+            sheet: None,
+            passage: None,
             nav: None,
             search_query: String::new(),
             size: Rect::default(),
@@ -1778,8 +2682,10 @@ impl Page {
             countdown: None,
             marquee: None,
             sprites: HashMap::new(),
+            slid: None,
             busy_animated: Cell::new(!cx.motion.reduced),
             pal: cx.pal(),
+            skin: None,
             island: false,
             lies: Cell::new(false),
             moving: Moving::default(),
@@ -1874,9 +2780,85 @@ impl Page {
     /// The list that was there fades out under the new one, then goes.
     fn retire(&mut self, cx: &Cx, old: Body) -> Result<()> {
         let out = cx.motion.content_out();
+        if self.sheet.is_some() {
+            old.hover.hide(Duration::ZERO)?;
+        }
         fade(&old.clip, None, 0.0, out, Duration::ZERO)?;
-        self.gone.push((self.root.clone(), old.clip.cast()?, Instant::now() + out));
+        self.gone.push((old.clip.Parent()?, old.clip.cast()?, Instant::now() + out));
         Ok(())
+    }
+
+    fn finish_passage(&mut self) -> Result<()> {
+        if let Some(t) = self.passage.take() {
+            self.drop_part(&t.old);
+            if let Some(sheet) = &self.sheet {
+                put(&sheet.root, h!("Opacity"), 1.0)?;
+                put(&sheet.root, h!("Offset.X"), 0.0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn heading(&mut self, cx: &Cx, page: SettingsPage, swap: bool, time: Duration, out: &mut Out) -> Result<()> {
+        let island = matches!(page, SettingsPage::Island(_));
+        let old_page = self.sheet.as_ref().map(|s| s.page);
+        let slide = cx.motion.retreat().filter(|_| swap && old_page.is_some_and(|p| {
+            matches!(p, SettingsPage::Island(_)) != island
+        }));
+        let c = &cx.gfx.compositor;
+        if swap || cx.motion.reduced {
+            if let Some(b) = &mut self.body { b.join()?; }
+            if slide.is_none() { self.finish_passage()?; }
+        }
+        if let Some(spring) = slide {
+            let old = self.sheet.take().unwrap();
+            if let Some(b) = self.body.take() {
+                b.hover.hide(Duration::ZERO)?;
+                if let Some(f) = b.focus { f.hide(Duration::ZERO)?; }
+            }
+            // A second click reuses both position and velocity. Repaint the
+            // returning page with today's values and its saved scroll position.
+            let reverse = self.passage.take().and_then(|t| {
+                self.drop_part(&t.old);
+                (t.from == page).then_some((t.props, t.progress))
+            });
+            let to = island as u8 as f32;
+            let (props, mut progress) = match reverse {
+                Some(pair) => pair,
+                None => {
+                    let props = c.CreatePropertySet()?;
+                    props.InsertScalar(h!("progress"), 1.0 - to)?;
+                    (props, Animated::new(1.0 - to))
+                }
+            };
+            smooth_compose::glass::drive(c, &props, h!("progress"), &mut progress, to, Some(spring), Instant::now())?;
+            let t = Passage { from: old.page, old: old.root, props, progress };
+            t.bind(&t.old, !island, cx.scale)?;
+            self.passage = Some(t);
+        }
+        if self.sheet.is_none() {
+            let root = c.CreateContainerVisual()?;
+            let title = cx.gfx.layer()?;
+            root.Children()?.InsertAtTop(&title.visual)?;
+            self.root.Children()?.InsertAbove(&root, &self.chrome.visual)?;
+            if let Some(t) = &self.passage { t.bind(&root, island, cx.scale)?; }
+            self.sheet = Some(Sheet { page, root, title, tabs: Moving::default() });
+        }
+        let sheet = self.sheet.as_mut().unwrap();
+        sheet.page = page;
+        let mut parts = vec![];
+        if let Some(r) = out.heading {
+            sheet.title.visual.SetOpacity(1.0)?;
+            sheet.title.turn(r.right(), r.bottom(), cx.scale, time, |p| {
+                let mut ui = Ui::with_pal(p, cx.st, cx.ctx, cx.pal());
+                settings::heading(&mut ui, page, r);
+                out.spots.extend(ui.out.spots);
+                parts = ui.out.parts;
+            })?;
+        } else {
+            sheet.title.visual.SetOpacity(0.0)?;
+        }
+        sheet.tabs.sync(cx, &sheet.root, Next::Above(&sheet.title.visual.cast()?), &parts, None, None, &mut self.gone)
     }
 
     /// `at`: the glass' target in units of the interface. `swap`: another list under the same
@@ -1919,7 +2901,19 @@ impl Page {
             }
             if self.nav.is_some() {
                 // A centred anchor pins the full page half a rail to the left of the main glass.
-                glass.set_insets(-(settings::inset(own(at.w)) * k).round() * 0.5, 0.0);
+                glass.set_insets(-(settings::inset(own(at.w), own(at.h)) * k).round() * 0.5, 0.0);
+            }
+            if let Some(on) = cx.motion.apps().filter(|_| *w == What::Island(Island::Apps) && grows.is_some() && seam.is_none()) {
+                // Its middle is held by the glass, so the icons would jump by half of what it gains or loses.
+                let vert = cx.edge().vertical();
+                let (new, old) = if vert { (p.h, self.size.h) } else { (p.w, self.size.w) };
+                let left = self.slid.map_or(0.0, |(x, t, s)| s.sample(x, 0.0, 0.0, t.elapsed().as_secs_f32()).0);
+                let from = left + (new - old) * 0.5;
+                self.slid = Some((from, Instant::now(), on));
+                let name = if vert { windows::core::h!("AnchorPoint.Y") } else { windows::core::h!("AnchorPoint.X") };
+                for v in [&self.root, &self.above] {
+                    go(v, name, Some(-from / new), 0.0, Some(on), Duration::ZERO)?;
+                }
             }
             self.size = p;
             for v in [&self.root, &self.above] {
@@ -1945,7 +2939,11 @@ impl Page {
                 p.clip(r);
             }
             let mut ui = Ui::with_pal(p, cx.st, cx.ctx, cx.pal());
-            views::draw(&mut ui, w);
+            if let What::Settings(page) = w {
+                settings::fixed(&mut ui, *page);
+            } else {
+                views::draw(&mut ui, w);
+            }
             out = ui.out;
             if upper.is_some() {
                 p.unclip();
@@ -1968,7 +2966,11 @@ impl Page {
                 }
             }
         }
+        if let What::Settings(page) = w {
+            self.heading(cx, *page, swap, time, &mut out)?;
+        }
         if let (Some(nav), What::Settings(p)) = (&mut self.nav, w) {
+            nav.scenery(cx, glass, own(at.w), own(at.h), time)?;
             nav.paint(cx, *p, own(at.w), own(at.h), time, &mut out)?;
         }
         if *w == What::Start {
@@ -1978,6 +2980,18 @@ impl Page {
                 query.clone_into(&mut self.search_query);
                 if let Some(f) = self.ring.take() {
                     self.drop_part(&f.visual);
+                }
+            }
+        }
+        if let (Some(b), Some((area, total))) = (&mut self.body, out.body) {
+            if !swap && b.area == area && b.total != total && matches!(w, What::Settings(_)) {
+                let fold_rim = out.skin.as_ref().is_none_or(|s| s.rows != crate::skin::Rows::Tiles);
+                let change = list_change(&self.out.sections, &out.sections, fold_rim);
+                if let Some(change) = change.filter(|_| grows.is_some() && cx.st.gentle && !cx.motion.reduced && out.found.is_none()) {
+                    let card = card_change(&self.out.cards, &out.cards, change);
+                    b.part(cx, glass, change, card, total)?;
+                } else {
+                    b.join()?;
                 }
             }
         }
@@ -2009,7 +3023,8 @@ impl Page {
                     }
                     let was = self.body.take();
                     body_moved = !swap && was.as_ref().is_some_and(|old| old.area != area);
-                    let mut b = Body::new(cx, &self.root, area, total)?;
+                    let host = self.sheet.as_ref().map_or(&self.root, |s| &s.root);
+                    let mut b = Body::new(cx, host, area, total)?;
                     if let Some(a) = self.apart.as_ref().filter(|a| px(area, k).y >= a.seam) {
                         glass.hang(&b.clip, px(area, k).y, a.seam)?;
                     }
@@ -2033,7 +3048,9 @@ impl Page {
                                 cx.st.closing_folder.set(None);
                                 cx.st.opens.set(None);
                             }
-                            fade(&b.clip, Some(0.0), 1.0, into, Duration::ZERO)?;
+                            if self.passage.is_none() {
+                                fade(&b.clip, Some(0.0), 1.0, into, Duration::ZERO)?;
+                            }
                             if let Some(old) = was {
                                 self.retire(cx, old)?;
                             }
@@ -2044,14 +3061,21 @@ impl Page {
                         // Something was installed, pinned or opened: the old list turns into the new one.
                         b.turned = matches!(w, What::Start);
                         self.gone.append(&mut old.gone);
-                        self.drop_part(&old.clip);
+                        host.Children()?.Remove(&old.clip)?;
                         b.scroll = at.clamp(0.0, b.limit());
                         glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
                     } else if cx.st.gentle {
                         // What lay there goes at the same pace.
                         fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                     }
-                    if let Some(y) = if *w == What::Notes { Some(cx.st.pad.scroll.get()) } else { cx.st.jump.take() } {
+                    let resume = if *w == What::Notes {
+                        Some(cx.st.pad.scroll.get())
+                    } else if matches!(w, What::Settings(crate::state::Page::Islands)) && cx.st.settings_view.restore_cards.take() {
+                        Some(cx.st.settings_view.cards_scroll)
+                    } else {
+                        cx.st.jump.take()
+                    };
+                    if let Some(y) = resume {
                         b.scroll = y.min(b.limit()).max(0.0);
                         glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
                     }
@@ -2095,7 +3119,7 @@ impl Page {
                     glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
                     b.mark(k, None)?;
                 }
-                let flight_ready = b.paint_with(cx, w, true, pin_out.as_ref())?;
+                let flight_ready = b.paint_with(cx, w, true, pin_out.as_ref(), Some(glass))?;
                 if matches!(w, What::Settings(_)) && cx.st.find.reveal.take() {
                     if let Some((r, _)) = b.out.ring {
                         let before = b.scroll;
@@ -2110,9 +3134,17 @@ impl Page {
                         cancel_carry = true;
                     }
                 }
+                let found_rad = b.skin.as_ref().map_or(12.0, |s| s.card_radius);
                 let time = cx.motion.bloom() * 2;
+                if let Some(r) = found.filter(|_| time.is_zero()) {
+                    // Without effects the destination still needs a visible cue.
+                    let f = Frame::new(cx.gfx, (b.area.w * k, b.total * k), 0.0, cx.pal().accent.alpha(0.25))?;
+                    f.snap(px(r, k), cx.gfx.shared.corner(r.w, r.h, found_rad) * k)?;
+                    b.scroller.Children()?.InsertBelow(&f.visual, &b.hover.visual)?;
+                    b.ring = Some(f);
+                }
                 if let Some(r) = found.filter(|_| !time.is_zero()) {
-                    let radius = cx.gfx.shared.corner(r.w, r.h, 12.0) * k;
+                    let radius = cx.gfx.shared.corner(r.w, r.h, found_rad) * k;
                     let r = px(r, k);
                     let v = play::bloom(cx.gfx, r, radius, (r.cx(), r.cy()), cx.pal().accent.alpha(0.32), time)?;
                     b.scroller.Children()?.InsertAbove(&v, &b.hover.visual)?;
@@ -2252,9 +3284,7 @@ impl Page {
             if let Some(f) = &self.hover {
                 f.hide(cx.motion.content_out())?;
             }
-            if let Some(nav) = &self.nav {
-                nav.hover.leave_row(cx.motion.content_in())?;
-            }
+            // Sidebar rows keep their position and the same live hover.
             self.focus(cx, w, None)?;
         }
         Ok(())
@@ -2262,6 +3292,7 @@ impl Page {
 
     /// Everything has arrived: the two parts are one page again.
     fn join(&mut self, glass: &Glass) -> Result<()> {
+        if let Some(b) = &mut self.body { b.join()?; }
         let Some(a) = self.apart.take() else { return Ok(()) };
         self.chrome.adopt(&a.whole)?;
         self.chrome.visual.SetClip(None)?;
@@ -2467,6 +3498,17 @@ impl Page {
         let list = std::mem::take(&mut self.out.sprites);
         let first = self.sprites.is_empty();
         let mut old = std::mem::take(&mut self.sprites);
+        // When an app opens or closes, everything moves on one spring. An icon grows out of the gap and leaves into it.
+        let vert = cx.edge().vertical();
+        let parts = !first
+            && (list.iter().any(|s| s.magnify && !old.contains_key(&s.key)) || old.iter().any(|(k, l)| l.sprite.magnify && !list.iter().any(|s| s.key == *k)));
+        let on = if parts { cx.motion.apps() } else { cx.motion.follow() };
+        let stayed: Vec<(f32, f32)> = if parts {
+            let along = |r: Rect| if vert { r.cy() } else { r.cx() };
+            list.iter().filter(|s| !matches!(s.draw, Drawn::Dot(_))).filter_map(|s| Some((along(old.get(&s.key)?.sprite.r), along(s.r)))).collect()
+        } else {
+            vec![]
+        };
         for s in &list {
             let r = px(s.r, k);
             let was = old.remove(&s.key);
@@ -2491,12 +3533,13 @@ impl Page {
                             d.color(cx.gfx, *col)?;
                         }
                     }
-                    d.go(r, q, cx.motion.follow(), cx.motion.content_in())?;
+                    d.go(r, q, on, cx.motion.content_in())?;
                 }
                 _ => {
                     let pal = cx.pal();
+                    let skin = self.out.skin.clone();
                     let size_changed = live.sprite.r.w != s.r.w || live.sprite.r.h != s.r.h;
-                    let changed = live.sprite.draw != s.draw || size_changed || self.pal != pal;
+                    let changed = live.sprite.draw != s.draw || size_changed || self.pal != pal || self.skin.as_ref() != skin.as_deref();
                     if live.pic.is_none() {
                         let c = &cx.gfx.compositor;
                         let (holder, inner, layer) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?, cx.gfx.layer()?);
@@ -2512,7 +3555,7 @@ impl Page {
                         let time = if cx.st.gentle && !fresh { cx.color_time() } else { Duration::ZERO };
                         pic.layer.turn(s.r.w, s.r.h, k * more, time, |p| {
                             let a = p.area();
-                            draw_sprite(p, &pal, &s.draw, a)
+                            draw_sprite_in(p, &pal, skin.as_deref(), &s.draw, a)
                         })?;
                         pic.layer.stretch()?;
                         pic.layer.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
@@ -2534,9 +3577,17 @@ impl Page {
                     let busy_animated = self.busy_animated.get() && !cx.motion.reduced;
                     sync_pic_mark(cx, pic, s.r, self.size, next_mark, fresh, size_changed, &pal, busy_animated, busy_period(cx.motion), &mut self.gone)?;
                     if self.held.as_deref() != Some(&s.key) {
-                        glide(&pic.holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
+                        let from = if fresh && parts && s.magnify { gap(&stayed, if vert { r.cy() } else { r.cx() } / k, false) } else { None };
+                        if let Some(d) = from {
+                            let (dx, dy) = if vert { (0.0, d * k) } else { (d * k, 0.0) };
+                            glide(&pic.holder, r.x + dx, r.y + dy, None)?;
+                        }
+                        glide(&pic.holder, r.x, r.y, on.filter(|_| !fresh || from.is_some()))?;
                     }
-                    if fresh && !first {
+                    if fresh && parts && s.magnify {
+                        dissolve(&pic.holder, Some(0.0), 1.0, on)?;
+                        scale(&pic.inner, Some(0.5), 1.0, on, Duration::ZERO)?;
+                    } else if fresh && !first {
                         fade(&pic.holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                         scale(&pic.inner, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
                     }
@@ -2546,6 +3597,7 @@ impl Page {
             self.sprites.insert(s.key.clone(), live);
         }
         self.pal = cx.pal();
+        self.skin = self.out.skin.as_deref().cloned();
         let out = cx.motion.popover();
         for (_, l) in old {
             let v: Visual = match (&l.pic, &l.dot) {
@@ -2553,10 +3605,32 @@ impl Page {
                     if let Some(bar) = &pic.progress {
                         bar.freeze();
                     }
+                    if let Some(on) = on.filter(|_| parts && l.sprite.magnify) {
+                        let r = px(l.sprite.r, k);
+                        if let Some(d) = gap(&stayed, if vert { r.cy() } else { r.cx() } / k, true) {
+                            let (dx, dy) = if vert { (0.0, d * k) } else { (d * k, 0.0) };
+                            glide(&pic.holder, r.x + dx, r.y + dy, Some(on))?;
+                        }
+                        dissolve(&pic.holder, None, 0.0, Some(on))?;
+                        scale(&pic.inner, None, 0.5, Some(on), Duration::ZERO)?;
+                        self.gone.push((self.above.clone(), pic.holder.cast()?, Instant::now() + Duration::from_secs_f32(on.settle(0.005))));
+                        continue;
+                    }
                     zoom(&pic.inner, None, 0.4, out)?;
                     pic.holder.cast()?
                 }
-                (_, Some(d)) => d.visual.cast()?,
+                (_, Some(d)) => {
+                    if let Some(on) = on.filter(|_| parts) {
+                        let r = l.sprite.r;
+                        let by = gap(&stayed, if vert { r.cy() } else { r.cx() }, true).unwrap_or(0.0);
+                        let to = px(if vert { r.offset(0.0, by) } else { r.offset(by, 0.0) }, k);
+                        d.go(to, to.w.min(to.h) / 2.0, Some(on), Duration::ZERO)?;
+                        dissolve(&d.visual, None, 0.0, Some(on))?;
+                        self.gone.push((self.above.clone(), d.visual.cast()?, Instant::now() + Duration::from_secs_f32(on.settle(0.005))));
+                        continue;
+                    }
+                    d.visual.cast()?
+                }
                 _ => continue,
             };
             fade(&v, None, 0.0, out, Duration::ZERO)?;
@@ -2718,18 +3792,19 @@ impl Page {
     /// A place gives way under the finger and lights up from there; `None` when it is let go.
     pub fn press(&mut self, cx: &Cx, p: Place, at: Option<(f32, f32)>) -> Result<()> {
         let k = cx.scale;
-        // Sidebar spots belong to the separate left-opening glass. Never
+        // Sidebar spots belong to the separate glass. Never
         // press the last chrome hover or paint into the main settings page.
         if self.nav_spot(p) {
             let time = cx.motion.bloom();
             let Some(((x, y), spot)) = at.zip(self.spot(p)).filter(|_| !time.is_zero()) else { return Ok(()) };
             let Some(nav) = &self.nav else { return Ok(()) };
-            let row = settings::nav_light(spot.r, nav.compact, settings::EXPANDED);
+            let skin = cx.st.skin_for(cx.ctx.monitor);
+            let row = settings::nav_light(&skin, spot.r);
             let r = px(row, k);
-            let c = cx.pal().glow;
+            let c = skin.sidebar.glow;
             let light = c.alpha((c.a * 3.2).min(0.5));
-            let origin = (x * k + (settings::EXPANDED * k).round() - (nav.compact * k).round(), y * k);
-            let v = play::bloom(cx.gfx, r, self.corner(cx, row, 12.0), origin, light, time)?;
+            let origin = (x * k, y * k);
+            let v = play::bloom(cx.gfx, r, self.corner(cx, row, skin.nav_row_radius), origin, light, time)?;
             play::fit_bloom(&v, &nav.pane, r.x)?;
             let host = nav.glass.content.clone();
             host.Children()?.InsertAbove(&v, &nav.hover.visual)?;
@@ -2807,6 +3882,7 @@ impl Page {
     pub fn nav_width(&self) -> f32 {
         self.nav.as_ref().map_or(0.0, Navigation::width)
     }
+    #[allow(dead_code)] // no longer used since 1.3.0
     pub fn nav_retreat_until(&self) -> Option<Instant> {
         self.nav.as_ref()?.retreat_until.get()
     }
@@ -2816,12 +3892,14 @@ impl Page {
     pub fn nav_left(&self) -> f32 {
         self.nav_right() - self.nav_width()
     }
+    #[allow(dead_code)] // no longer used since 1.3.0
     pub fn nav_pointer_changed(&self, inside: bool) -> bool {
         self.nav.as_ref().is_some_and(|n| n.pointer != inside)
     }
     pub fn thumb_changed(&self, near: bool) -> bool {
         self.body.as_ref().is_some_and(|b| b.wide != near)
     }
+    #[allow(dead_code)] // no longer used since 1.3.0
     pub fn nav_pointer(&mut self, cx: &Cx, inside: bool) -> Result<()> {
         if let Some(nav) = &mut self.nav {
             if nav.pointer != inside {
@@ -2838,13 +3916,7 @@ impl Page {
     pub fn hit(&self, x: f32, y: f32) -> Option<Place> {
         let skip = if let Some(nav) = &self.nav {
             if x < nav.compact {
-                // Icon coordinates never move. Consult the current clip only
-                // for the newly revealed area, never over the form itself.
-                if x < self.nav_left() || (x < 0.0 && x < nav.compact - nav.glass.shape(Instant::now()).rect.w / nav.scale) {
-                    return None;
-                }
-                let local = x + settings::EXPANDED - nav.compact;
-                return self.out.spots[..nav.count].iter().rposition(|s| s.r.contains(local, y)).map(Place::Chrome);
+                return self.out.spots[..nav.count].iter().rposition(|s| s.r.contains(x, y)).map(Place::Chrome);
             }
             nav.count
         } else { 0 };
@@ -2922,12 +3994,13 @@ impl Page {
         }));
         let active = nav_place.is_some() || glow.is_some();
 
-        if let Some(nav) = &self.nav {
+        let nav_skin = self.nav.as_ref().map(|_| cx.st.skin_for(cx.ctx.monitor));
+        if let (Some(nav), Some(skin)) = (&self.nav, &nav_skin) {
             if let Some(r) = nav_place.and_then(|p| self.spot(p)).map(|s| s.r) {
-                let row = settings::nav_light(r, nav.compact, settings::EXPANDED);
-                nav.hover.follow_row(px(row, k), self.corner(cx, row, 12.0), spring, t_in)?;
+                let row = settings::nav_light(skin, r);
+                nav.hover.follow_row(px(row, k), self.corner(cx, row, skin.nav_row_radius), spring, t_in)?;
             } else if active {
-                nav.hover.hide(t_out)?;
+                nav.hover.hide(Duration::ZERO)?;
             } else {
                 nav.hover.leave_row(t_in)?;
             }
@@ -2949,7 +4022,11 @@ impl Page {
             carrying: self.hover_carry.map(|c| c.target),
             spring: spring.is_some(),
         };
-        let plan = route_hover(state, target);
+        let plan = if nav_place.is_some() {
+            HoverPlan { chrome: FrameCmd::HideNow, body: FrameCmd::HideNow, carry: CarryCmd::Clear }
+        } else {
+            route_hover(state, target)
+        };
 
         match plan.body {
             FrameCmd::Follow { rect: r, radius: q } => {
@@ -3057,13 +4134,12 @@ impl Page {
             f.hide(Duration::ZERO)?;
         }
         let nav_rect = p.filter(|p| self.nav_spot(*p)).and_then(|p| self.spot(p)).map(|s| s.r);
+        let nav_skin = nav_rect.map(|_| cx.st.skin_for(cx.ctx.monitor));
         if let Some(nav) = &mut self.nav {
-            if nav.keyboard != nav_rect.is_some() {
-                nav.keyboard = nav_rect.is_some();
-                nav.reveal(cx)?;
-            }
-            if let Some(r) = nav_rect {
-                return nav.focus.go(px(r, cx.scale), 11.0 * cx.scale, cx.motion.feedback(), cx.motion.content_in());
+            if let (Some(r), Some(skin)) = (nav_rect, &nav_skin) {
+                let row = settings::nav_light(skin, r);
+                let q = cx.scale * cx.gfx.shared.corner(row.w, row.h, skin.nav_row_radius);
+                return nav.focus.go(px(row, cx.scale), q, cx.motion.feedback(), cx.motion.content_in());
             }
             nav.focus.hide(Duration::ZERO)?;
         }
@@ -3246,8 +4322,21 @@ impl Page {
             .chain(self.pin_flight.as_ref().map(|f| f.until))
             .chain(self.hover_carry.as_ref().map(|c| c.until))
             .min();
+        if let Some(t) = &self.passage {
+            if t.progress.settled(now) {
+                let _ = self.finish_passage();
+            } else {
+                next = next.into_iter().chain(t.progress.ends()).min();
+            }
+        }
+        if let Some(s) = &self.sheet {
+            next = next.into_iter().chain(s.title.settle(now)).chain(s.tabs.settle(now)).min();
+        }
         if let Some(n) = &self.nav {
-            next = next.into_iter().chain(n.glass.tick(now).ok().flatten()).chain([&n.ink, &n.wash, &n.plate, &n.labels].into_iter().filter_map(|l| l.settle(now))).min();
+            if let Some((_, layers)) = &n.scenery {
+                next = next.into_iter().chain(layers.iter().filter_map(|l| l.settle(now))).min();
+            }
+            next = next.into_iter().chain(n.glass.tick(now).ok().flatten()).chain([&n.ink, &n.plate].into_iter().filter_map(|l| l.settle(now))).min();
         }
         let strips = self.body.iter().flat_map(|b| b.strips.values().map(|l| l.settle(now)).chain([b.moving.settle(now)]));
         let icons = self.sprites.values().filter_map(|s| s.pic.as_ref()).flat_map(|p| [p.layer.settle(now), p.badge.as_ref().and_then(|b| b.settle(now))]);
@@ -3384,11 +4473,9 @@ impl Surface {
     pub fn fade_page(&self, cx: &Cx) -> Result<()> {
         self.page.leave(cx.motion.content_out())
     }
-    /// Physical content bounds, with room for the drawer at either end of its spring.
+    /// Physical bounds include both panes and their gap.
     pub fn settings_bounds(&self, scale: f32) -> Rect {
-        let r = self.full(self.rect);
-        let reach = (settings::EXPANDED - self.page.nav_right()).max(0.0) * self.zoom;
-        px(rect(r.x - reach, r.y, r.w + reach, r.h), scale)
+        px(self.full(self.rect), scale)
     }
 
     /// All of the glass, with what is above or below the page.
@@ -3414,7 +4501,7 @@ impl Surface {
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
         let mut r = self.full(r);
         if self.page.nav.is_some() {
-            r.cut_left(settings::inset(r.w / self.zoom) * self.zoom);
+            r.cut_left(settings::inset(r.w / self.zoom, r.h / self.zoom) * self.zoom);
         }
         let radius = views::radius_on(cx.st, cx.ctx.monitor, &self.what, r.w.min(r.h), self.zoom) * cx.base;
         let (x, y) = self.neck;
@@ -3440,6 +4527,16 @@ impl Surface {
             self.glass.style(style, &pal, time)?;
             if change == views::Change::InPlace {
                 self.page.recolor(&inner, what)?;
+            }
+        }
+        if let Some(n) = &mut self.page.nav {
+            let nav_pal = cx.st.skin_for(cx.ctx.monitor).sidebar;
+            if n.pal != nav_pal {
+                n.pal = nav_pal;
+                let time = if self.glass.visible() { cx.color_time() } else { Duration::ZERO };
+                n.glass.style(style, &nav_pal, time)?;
+                n.hover.tint(nav_pal.glow, time)?;
+                n.focus.tint(nav_pal.text, time)?;
             }
         }
         let inner = &inner;
@@ -3511,11 +4608,13 @@ impl Surface {
         self.pal = pal;
         let soft = cx.st.gentle && self.glass.visible();
         self.glass.style(style, &pal, if soft { cx.color_time() } else { Duration::ZERO })?;
-        if let Some(n) = &self.page.nav {
+        if let Some(n) = &mut self.page.nav {
+            let nav_pal = cx.st.skin_for(cx.ctx.monitor).sidebar;
+            n.pal = nav_pal;
             let time = if soft { cx.color_time() } else { Duration::ZERO };
-            n.glass.style(style, &cx.pal(), time)?;
-            n.hover.tint(cx.pal().glow, time)?;
-            n.focus.tint(cx.pal().text, time)?;
+            n.glass.style(style, &nav_pal, time)?;
+            n.hover.tint(nav_pal.glow, time)?;
+            n.focus.tint(nav_pal.text, time)?;
         }
         // Preserve the magnification holders across palette changes. Rebuild them
         // when magnification itself changes so the lens can attach again.
@@ -3530,7 +4629,7 @@ impl Surface {
     /// A point of the overlay as a point of the page, if it is on this glass.
     pub fn local(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         let (u, v) = self.within(x, y);
-        if self.page.nav.is_some() && u < settings::inset(self.rect.w / self.zoom) {
+        if self.page.nav.is_some() && u < settings::inset(self.rect.w / self.zoom, self.rect.h / self.zoom) {
             return (u >= self.page.nav_left() && u < self.page.nav_right() && y >= self.rect.y && y < self.rect.bottom()).then_some((u, v));
         }
         self.full(self.rect).contains(x, y).then_some((u, v))
@@ -3545,7 +4644,7 @@ impl Surface {
         });
         let a = self.glass.tick(now).ok().flatten();
         let mut rest = None;
-        if self.page.apart.is_some() {
+        if self.page.apart.is_some() || self.page.body.as_ref().is_some_and(|b| b.split.is_some()) {
             rest = self.glass.ends().filter(|t| now < *t);
             if rest.is_none() {
                 let _ = self.page.join(&self.glass);

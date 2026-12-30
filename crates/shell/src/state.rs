@@ -115,75 +115,56 @@ pub enum Menu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     General,
-    Bar,
-    Islands,
-    Look,
-    Motion,
-    Home,
-    Search,
-    Windows,
-    Clipboard,
-    Alerts,
+    Games,
+    Clocks,
     Keys,
+    Islands,
+    Bar,
+    Icons,
+    QuickTiles,
+    Monitors,
+    Look,
+    Colors,
+    Motion,
+    Search,
+    Clipboard,
+    Windows,
+    Previous,
+    Alerts,
+    Home,
+    Timers,
+    Notes,
     Feeds,
     Ai,
-    Privacy,
-    About,
-    Monitors,
-    Icons,
-    Details,
-    QuickTiles,
-    Colors,
-    Themes,
-    Clocks,
-    Previous,
-    Confirm,
     Backup,
+    Confirm,
+    About,
+    Island(Island),
 }
+
 impl Page {
-    pub const MAIN: [Page; 15] = [
-        Page::General,
-        Page::Bar,
-        Page::Islands,
-        Page::Look,
-        Page::Motion,
-        Page::Home,
-        Page::Search,
-        Page::Windows,
-        Page::Clipboard,
-        Page::Alerts,
-        Page::Keys,
-        Page::Feeds,
-        Page::Ai,
-        Page::Privacy,
-        Page::About,
+    pub const MAIN: [Page; 7] = [
+        Page::General, Page::Islands, Page::Look, Page::Search, Page::Alerts, Page::Feeds, Page::Backup,
     ];
-    pub const ALL: [Page; 25] = [
-        Page::General,
-        Page::Bar,
-        Page::Islands,
-        Page::Look,
-        Page::Motion,
-        Page::Home,
-        Page::Search,
-        Page::Windows,
-        Page::Clipboard,
-        Page::Alerts,
-        Page::Keys,
-        Page::Feeds,
-        Page::Ai,
-        Page::Privacy,
-        Page::About,
-        Page::Monitors,
-        Page::Icons,
-        Page::Details,
-        Page::QuickTiles,
-        Page::Colors,
-        Page::Themes,
-        Page::Clocks,
-        Page::Previous,
-        Page::Confirm,
-        Page::Backup,
+
+    pub const ALL: [Page; 35] = [
+        Page::General, Page::Games, Page::Clocks, Page::Keys,
+        Page::Islands, Page::Bar, Page::Icons, Page::QuickTiles, Page::Monitors,
+        Page::Look, Page::Colors, Page::Motion,
+        Page::Search, Page::Clipboard, Page::Windows, Page::Previous,
+        Page::Alerts, Page::Home, Page::Timers, Page::Notes,
+        Page::Feeds, Page::Ai,
+        Page::Backup, Page::Confirm, Page::About,
+        Page::Island(Island::Status),
+        Page::Island(Island::Pill),
+        Page::Island(Island::Discord),
+        Page::Island(Island::Memory),
+        Page::Island(Island::Gpu),
+        Page::Island(Island::Disk),
+        Page::Island(Island::Folder),
+        Page::Island(Island::Ai),
+        Page::Island(Island::Github),
+        Page::Island(Island::Notes),
     ];
 }
 
@@ -331,7 +312,9 @@ pub enum Act {
     Memo(crate::notes::Action),
     None,
     MinimizeSettings,
+    #[allow(dead_code)] // no longer used since 1.3.0
     SettingsNav(usize),
+    FoldSetting(Page, &'static str),
     LanguageChoices,
     Open(What),
     Toggle(What),
@@ -741,6 +724,7 @@ pub struct State {
     pub saved: bool,
     /// First sidebar item on a short screen. None keeps the active section in sight.
     pub find: crate::views::settings::Find,
+    pub settings_view: crate::views::settings::SettingsView,
     pub settings_from: Option<usize>,
     pub language_choices: bool,
     /// What was said last about the file with all settings, and what they were before one was loaded.
@@ -1047,6 +1031,7 @@ impl State {
             before_file: None,
             saved: false,
             find: Default::default(),
+            settings_view: Default::default(),
             settings_from: None,
             language_choices: false,
             look,
@@ -1472,7 +1457,7 @@ impl State {
     pub fn pal_on(&self, id: isize) -> Palette {
         self.pals.get(&id).copied().unwrap_or(self.pal)
     }
-    fn accent_of(&self, look: &smooth_core::config::Look) -> Color {
+    pub(crate) fn accent_of(&self, look: &smooth_core::config::Look) -> Color {
         use smooth_core::config::Design;
         let accent = match look.accent.as_str() {
             "windows" => self.look.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
@@ -1501,8 +1486,31 @@ impl State {
         let cover = self.cover.as_ref()?;
         Some(cover.2.unwrap_or(smooth_core::color::rgb(0x808080)))
     }
-    /// Palette for a specific view on `monitor`. Only the resting music island takes the album colour.
+    /// Settings window skin on `monitor`, scaling radii by `look.round`.
+    pub fn skin_for(&self, monitor: isize) -> crate::skin::Skin {
+        let look = self.look_on(monitor);
+        let dark = self.palette_of(&look).dark;
+        let accent = self.accent_of(&look);
+        let translucent = self.look.transparency && look.glass != smooth_core::config::Glass::Solid;
+        crate::skin::of(
+            look.settings_skin,
+            dark,
+            accent,
+            self.wall,
+            look.tint,
+            translucent,
+            look.round,
+            // `look.shadow` is about the islands and panels; knobs and plates need theirs to be seen.
+            true,
+        )
+    }
+
+    /// Palette for a specific view on `monitor`. Settings windows use their skin palette;
+    /// the resting music island takes the album colour.
     pub fn pal_for(&self, monitor: isize, what: &What) -> Palette {
+        if matches!(what, What::Settings(_)) {
+            return self.skin_for(monitor).window;
+        }
         let base = self.pal_on(monitor);
         if matches!(what, What::Island(Island::Pill)) {
             let _scr = self.on_screen(monitor);
@@ -1672,6 +1680,9 @@ impl State {
             cache.retain(|_, (w, _)| w.strong_count() > 0);
         }
         let bmp = trimmed_badge(px);
+        if let Some(b) = &bmp {
+            let _ = crate::ui::badge_kind(b);
+        }
         cache.insert(key, (Arc::downgrade(px), bmp.clone()));
         bmp
     }
@@ -1756,7 +1767,7 @@ mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None });
         st.main = 1;
         for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
-            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
+            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, class: String::new(), minimized: false, monitor });
             st.owner.insert(hwnd, id.into());
         }
         let task = |id: &str, windows: &[isize], pinned| Task { id: id.into(), windows: windows.to_vec(), pinned };
@@ -1802,7 +1813,7 @@ mod tests {
             (3, r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.0\Spotify.exe"),
         ] {
             st.owner.insert(hwnd, "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into());
-            st.wins.push(os::wins::Win { hwnd, title: "Spotify".into(), aumid: String::new(), exe: exe.into(), pid: hwnd as u32, minimized: false, monitor: 1 });
+            st.wins.push(os::wins::Win { hwnd, title: "Spotify".into(), aumid: String::new(), exe: exe.into(), pid: hwnd as u32, class: String::new(), minimized: false, monitor: 1 });
         }
         let target = st.audio_app("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify");
         assert_eq!(target.open_exes, vec![r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.0\Spotify.exe"]);
@@ -1952,6 +1963,18 @@ mod tests {
         assert_eq!(st.pal_for(0, &What::Island(Island::Pill)), base);
         st.track = None;
         assert_eq!(st.pal_for(0, &What::Island(Island::Pill)), base);
+    }
+
+    #[test]
+    fn pal_for_settings_differs_from_bar_while_other_views_stay_unchanged() {
+        let cfg = Config::default();
+        let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let st = State::new(cfg, look);
+        let bar = st.pal_on(0);
+        assert_eq!(st.pal_for(0, &What::Home), bar);
+        assert_eq!(st.pal_for(0, &What::Island(Island::Status)), bar);
+        assert_ne!(st.pal_for(0, &What::Settings(Page::General)), bar);
+        assert_ne!(st.skin_for(0).sidebar, bar);
     }
 
     #[test]

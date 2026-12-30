@@ -46,7 +46,7 @@ fn small_art(st: &State, column: bool) -> Option<f32> {
 /// Where the dot lies on that picture: on its edge at the top right, round or not.
 fn dot_on_art(area: Rect, size: f32, round: bool) -> Rect {
     let out = size / 2.0 * if round { std::f32::consts::FRAC_1_SQRT_2 } else { 0.80 };
-    let d = UNSEEN_DOT + SIGN_LINE * 2.0;
+    let d = UNSEEN_DOT + 1.0;
     rect(area.cx() + out - d / 2.0, area.cy() - out - d / 2.0, d, d)
 }
 
@@ -175,7 +175,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h, column }, st, ctx, i);
     if st.unseen_island() == Some(i) {
         let (r, draw) = match small_art(st, column).filter(|_| i == Island::Pill) {
-            Some(size) => (dot_on_art(area, size, st.cfg.bar.music_record), Drawn::Sign(c.accent, c.solid)),
+            Some(size) => (dot_on_art(area, size, st.cfg.bar.music_record), Drawn::Sign(c.accent)),
             None => (unseen_dot_rect(area, i, &st.pill(), column), Drawn::Dot(c.accent)),
         };
         ui.out.sprites.push(Sprite { key: UNSEEN_KEY.into(), r, draw, magnify: false });

@@ -3,6 +3,44 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 1.3.0
+
+<!-- ru -->
+
+### Главное, что поменялось
+
+- Новое окно настроек: 7 понятных разделов вместо 15, внутри каждого вкладки. Названия разделов видны сразу, наводить мышь на них больше не нужно.
+- У окна настроек 9 видов на выбор: «Матовое стекло», «Небо», «Море», «Точки», «Круглый», «Как Windows», «Зелёный», «Игровой» и «Простой», каждый тёмный и светлый. Выбрать: «Внешний вид» → «Оформление».
+- Щелчок по карточке островка открывает его собственные настройки, а тумблер на ней по-прежнему включает и выключает островок.
+- Всё редкое собрано внизу страницы под строкой «Дополнительно». Ваши настройки остались прежними, поменялось только их место.
+- Вокруг счётчиков и точек на значках больше нет тёмной обводки, у точки на пластинке с музыкой тоже.
+- Значок программы мягко появляется на панели, когда её открывают, и плавно тает, когда закрывают, а соседние значки смыкаются вместе с ним.
+
+### Мелкие изменения и исправления
+
+- Поиск в настройках показывает, где лежит настройка, и сам открывает нужную страницу и складку.
+- Когда новых сообщений с числом нет, Discord показывает на значке маленькую точку, а не большой кружок. Счётчик сообщений остался прежним.
+- Точки и счётчики на значках больше не пропадают после перезапуска панели.
+- В полноэкранной игре курсор больше не прыгает в центр экрана, пока открыт Пуск, Alt+Tab или другое окно панели, а камера не крутится вместе с мышью при открытом Alt+Tab.
+
+<!-- en -->
+
+### Main changes
+
+- A new settings window: 7 clear sections instead of 15, with tabs inside. The names of the sections are always visible, there is no need to point at them any more.
+- The settings window has 9 looks to choose from: Frosted, Sky, Sea, Dots, Round, Windows, Green, Console and Plain, each of them dark and light. Choose one in Appearance → Design.
+- A click on the card of an island opens the settings of that island, and the switch on the card turns it on and off as before.
+- What is rarely needed is at the bottom of the page, under “More”. Your settings stay as they were, only their place is new.
+- There is no dark outline around the counts and dots on icons any more, nor around the dot on the music record.
+- The icon of a program comes to the bar softly when it opens and melts away when it closes, and the icons beside it close up together with it.
+
+### Minor changes and fixes
+
+- The search in the settings shows where a setting lives, and opens the right page and fold by itself.
+- When there is no number to show, the mark of Discord is a small dot instead of a big circle. The count of messages stays as it was.
+- Dots and counts on icons are no longer lost when the bar restarts.
+- In a full-screen game the mouse pointer no longer jumps back to the centre while Start, Alt+Tab or another window of the bar is open, and the camera does not turn with the mouse while Alt+Tab is open.
+
 ## 1.2.1
 
 <!-- ru -->

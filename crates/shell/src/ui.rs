@@ -150,10 +150,35 @@ pub struct Sprite {
 /// The part of a control that moves when it changes. What it lies on is painted, and stays.
 #[derive(Clone, PartialEq)]
 pub struct Part {
-    pub sculpted: bool,
+    pub skin: Option<Rc<crate::skin::Skin>>,
     pub key: String,
     pub r: Rect,
     pub is: Is,
+}
+
+impl Part {
+    pub fn knob_slider(&self) -> bool {
+        matches!(&self.is, Is::Level { .. }) && self.skin.is_some()
+    }
+
+    pub fn thick_slider(&self) -> bool {
+        self.knob_slider() && self.skin.as_ref().is_some_and(|s| s.slider_style == crate::skin::SliderStyle::ThickBar)
+    }
+
+    pub fn dotted_slider(&self) -> bool {
+        self.knob_slider() && self.skin.as_ref().is_some_and(|s| s.slider_style == crate::skin::SliderStyle::Dotted)
+    }
+
+    pub fn piece_count(&self) -> usize {
+        if self.knob_slider() {
+            return 2;
+        }
+        match self.is {
+            Is::Level { .. } | Is::Line { .. } => 1,
+            Is::Switch(_) => 3,
+            Is::Choice(..) => 2,
+        }
+    }
 }
 #[derive(Clone, PartialEq)]
 pub enum Is {
@@ -171,8 +196,8 @@ pub enum Drawn {
     /// Name to take a letter from while there is no icon.
     Letter(String),
     Dot(Color),
-    /// A dot on a picture, with a line of the second colour around it that keeps them apart.
-    Sign(Color, Color),
+    /// A dot that lies on a picture, so it is drawn above it.
+    Sign(Color),
     /// The mark of Start.
     Mark,
     /// An island in the settings: its sign, its name, and whether it is being held.
@@ -195,7 +220,7 @@ impl PartialEq for Drawn {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
-            (Drawn::Sign(a, x), Drawn::Sign(b, y)) => a == b && x == y,
+            (Drawn::Sign(a), Drawn::Sign(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) => true,
             (Drawn::Chip(a, b, x), Drawn::Chip(c, d, y)) => a == c && b == d && x == y,
             (
@@ -251,10 +276,16 @@ pub struct Out {
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
     pub found: Option<Rect>,
+    /// Settings measure these in list coordinates, before painting any tiles.
+    pub sections: Vec<(u8, f32)>,
+    pub cards: Vec<Rect>,
+    pub fold_arrow: Option<(Rect, bool)>,
+    pub heading: Option<Rect>,
     pub sprites: Vec<Sprite>,
     /// Taskbar marks (badge and progress bar) attached to sprites, keyed by `Sprite::key`.
     pub marks: std::collections::HashMap<String, IconMark>,
     pub parts: Vec<Part>,
+    pub skin: Option<Rc<crate::skin::Skin>>,
     pub wave: Option<(Rect, Color)>,
     /// Round cover or note, rotated by the compositor when playing.
     pub record: Option<(Rect, RecordArt)>,
@@ -273,7 +304,7 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
-    pub sculpted: bool,
+    pub skin: Option<Rc<crate::skin::Skin>>,
 }
 
 /// What depends on the screen the view is on.
@@ -306,7 +337,11 @@ impl<'a, 'p> Ui<'a, 'p> {
         Self::with_pal(p, st, ctx, st.pal_on(ctx.monitor))
     }
     pub fn with_pal(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx, c: Palette) -> Self {
-        Ui { p, st, c, out: Out::default(), ctx, sculpted: false }
+        Ui { p, st, c, out: Out::default(), ctx, skin: None }
+    }
+    pub fn use_skin(&mut self, skin: Rc<crate::skin::Skin>) {
+        self.out.skin = Some(skin.clone());
+        self.skin = Some(skin);
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -359,17 +394,41 @@ impl<'a, 'p> Ui<'a, 'p> {
         s
     }
     pub fn button(&mut self, r: Rect, glyph: Option<char>, label: &str, kind: Kind, act: Act) -> &mut Spot {
-        let (bg, fg) = match kind {
-            Kind::Primary => (self.c.accent, self.c.on_accent),
-            Kind::Normal => (self.c.track, self.c.text),
-            Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
-        };
-        let q = if self.sculpted && kind != Kind::Quiet { 11.0 } else { (r.h / 2.0).min(14.0) };
-        if self.sculpted && kind != Kind::Quiet {
-            relief(self.p, r, q, bg, self.c.dark, false);
+        let q = if let Some(s) = &self.skin {
+            if kind == Kind::Quiet { (r.h / 2.0).min(14.0) } else { s.cap(s.btn_radius, r.h) }
         } else {
+            (r.h / 2.0).min(14.0)
+        };
+        let fg = if let Some(s) = self.skin.clone() {
+            match kind {
+                Kind::Primary if s.rows == crate::skin::Rows::Grouped => {
+                    if s.btn_shadow {
+                        draw_shadow(self.p, r, q, s.drop_shadow());
+                    }
+                    self.p.fill(r, q, self.c.accent);
+                    self.c.on_accent
+                }
+                Kind::Normal | Kind::Primary => {
+                    if s.btn_shadow {
+                        draw_shadow(self.p, r, q, s.drop_shadow());
+                    }
+                    self.p.fill(r, q, s.btn_fill);
+                    if let Some(rim) = s.btn_rim {
+                        self.p.stroke(r, q, 0.75, rim);
+                    }
+                    s.btn_text
+                }
+                Kind::Quiet => self.c.dim,
+            }
+        } else {
+            let (bg, fg) = match kind {
+                Kind::Primary => (self.c.accent, self.c.on_accent),
+                Kind::Normal => (self.c.track, self.c.text),
+                Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
+            };
             self.p.fill(r, q, bg);
-        }
+            fg
+        };
         match glyph {
             Some(gl) if label.is_empty() => self.p.icon(gl, r, 14.0, fg),
             Some(gl) => {
@@ -385,7 +444,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// The whole row is interactive. Padding positions only the switch itself.
     pub fn toggle(&mut self, r: Rect, pad: f32, radius: f32, on: bool, label: &str, act: Act) -> &mut Spot {
-        let (w, h) = if self.sculpted { (60.0, 31.0) } else { (42.0, 24.0) };
+        let (w, h) = self.skin.as_ref().map_or((42.0, 24.0), |s| s.switch_size());
         self.knob(rect(r.right() - pad - w, r.cy() - h / 2.0, w, h), on, label);
         let s = self.spot(r, label, radius, act);
         s.role = Role::Toggle(on);
@@ -393,28 +452,45 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// The switch itself, as large as `t`.
     pub fn knob(&mut self, t: Rect, on: bool, label: &str) {
-        if self.sculpted {
-            let shade = Color::BLACK.alpha(if self.c.dark { 0.23 } else { 0.14 });
-            relief(self.p, t, t.h * 0.5, shade, self.c.dark, true);
+        if let Some(s) = &self.skin {
+            s.switch_base(self.p, t, false);
         } else {
             self.p.fill(t, t.h / 2.0, self.c.track);
         }
-        self.out.parts.push(Part { sculpted: self.sculpted, key: label.into(), r: t, is: Is::Switch(on) });
+        self.out.parts.push(Part { skin: self.skin.clone(), key: label.into(), r: t, is: Is::Switch(on) });
     }
     /// A thick slider that says how much, at its right end.
     pub fn level(&mut self, r: Rect, value: f32, off: bool, glyph: char, says: &str, label: &str, slide: Slide) {
         let value = if off { 0.0 } else { value.clamp(0.0, 1.0) };
-        if self.sculpted {
-            relief(self.p, r, r.h * 0.5, self.c.well, self.c.dark, true);
+        let default = if self.skin.is_some() { crate::views::settings::slider_default(&slide, self.st.cfg.bar.scale) } else { None };
+        let mark = default.as_ref().map(|d| d.0);
+        if let Some(s) = &self.skin {
+            if s.slider_style == crate::skin::SliderStyle::Dotted {
+                dotted_track(self.p, r, false, s.slider_track);
+            } else {
+                let h = s.track_height(r);
+                let track = rect(r.x, r.cy() - h * 0.5, r.w, h);
+                self.p.fill(track, s.track_radius(track), s.slider_track);
+            }
+            if s.backdrop == crate::skin::BackdropKind::Frosted {
+                tick_mark(self.p, r, mark, self.c.text.alpha(0.55));
+            } else if let Some(at) = mark {
+                // Clear of the running thumb, including at the factory value.
+                self.p.circle(s.slider_knob_center(r, at), r.bottom() + 1.0, 1.9, self.c.text.alpha(0.76));
+            }
         } else {
             self.p.fill(r, r.h / 2.0, self.c.track);
+            tick_mark(self.p, r, mark, self.c.text);
         }
-        let default = if self.sculpted { crate::views::settings::slider_default(&slide, self.st.cfg.bar.scale) } else { None };
-        let mark = default.as_ref().map(|d| d.0);
-        tick_mark(self.p, r, mark, self.c.text);
         // Light on the empty part. The full one has it in dark, and lies on this.
         self.right(says, says_at(r), 12.5, 600, self.c.text);
-        self.out.parts.push(Part { sculpted: self.sculpted, key: label.into(), r, is: Is::Level { value, glyph, says: says.into(), mark } });
+        let mut skin = self.skin.clone();
+        if let Some(s) = skin.as_mut().filter(|s| off && s.slider_style == crate::skin::SliderStyle::ThickBar) {
+            let s = Rc::make_mut(s);
+            s.slider_fill = Some(s.slider_track.mix(self.c.accent, 0.55));
+            s.slider_knob = s.slider_knob.alpha(0.72);
+        }
+        self.out.parts.push(Part { skin, key: label.into(), r, is: Is::Level { value, glyph, says: says.into(), mark } });
         let s = self.spot(r, label, r.h / 2.0, Act::Slide(slide));
         s.role = Role::Slider;
         s.tip = default.map(|d| d.1);
@@ -424,20 +500,40 @@ impl<'a, 'p> Ui<'a, 'p> {
     /// How full a thin slider is.
     pub fn line(&mut self, b: Rect, value: f32, off: bool, knob: bool, key: &str) {
         self.p.fill(b, b.h / 2.0, self.c.track);
-        self.out.parts.push(Part { sculpted: self.sculpted, key: key.into(), r: b, is: Is::Line { value: if off { 0.0 } else { value.clamp(0.0, 1.0) }, knob } });
+        self.out.parts.push(Part { skin: self.skin.clone(), key: key.into(), r: b, is: Is::Line { value: if off { 0.0 } else { value.clamp(0.0, 1.0) }, knob } });
     }
     /// A thick slider.
     pub fn slider(&mut self, r: Rect, value: f32, label: &str, slide: Slide) {
         self.level(r, value, false, ' ', "", label, slide);
     }
+    pub fn page_tabs(&mut self, r: Rect, items: &[(String, bool, Act)]) {
+        let old = self.skin.clone();
+        if let Some((well, plate, ink)) = old.as_ref().and_then(|s| s.page_tabs) {
+            let s = Rc::make_mut(self.skin.as_mut().unwrap());
+            s.tab_well = well;
+            s.tab_plate = plate;
+            s.tab_text = ink;
+            s.tab_shadow = false;
+            s.tab_rim = None;
+            if let Some(style) = s.page_tabs_style {
+                s.tabs_style = style;
+                if matches!(style, crate::skin::TabsStyle::CapsuleWell | crate::skin::TabsStyle::Chips { .. }) {
+                    s.tab_radius += if style == crate::skin::TabsStyle::CapsuleWell { 2.0 } else { 1.0 };
+                }
+            }
+        }
+        self.segments(r, items);
+        self.skin = old;
+    }
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
-        if self.sculpted {
-            relief(self.p, r, 12.0, self.c.well, self.c.dark, true);
+        if let Some(s) = &self.skin {
+            s.tab_base(self.p, r, items.len());
         } else {
             self.p.fill(r, 12.0, self.c.well);
         }
         for (n, (label, on, act)) in items.iter().enumerate() {
-            let s = self.spot(cell(r, items.len(), n), label, 9.5, act.clone());
+            let glow = self.skin.as_ref().map_or(9.5, |s| s.cap(s.tab_radius, cell(r, items.len(), n).h));
+            let s = self.spot(cell(r, items.len(), n), label, glow, act.clone());
             s.role = Role::Radio(*on);
             // The plate goes to what is chosen. A light under the pointer would look like a second one.
             s.glow = None;
@@ -445,15 +541,14 @@ impl<'a, 'p> Ui<'a, 'p> {
         let names: Vec<String> = items.iter().map(|i| i.0.clone()).collect();
         // A name may count something, and stays the same place when that changes.
         let key = names.join("|").replace(|c: char| c.is_ascii_digit() || c == ' ', "");
-        self.out.parts.push(Part { sculpted: self.sculpted, key, r, is: Is::Choice(items.iter().position(|i| i.1), names) });
+        self.out.parts.push(Part { skin: self.skin.clone(), key, r, is: Is::Choice(items.iter().position(|i| i.1), names) });
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
         let on = self.st.field == Some(f);
-        let fill = if on { self.c.raised } else { self.c.well };
-        if self.sculpted {
-            relief(self.p, r, 9.0, fill, self.c.dark, true);
-            if on { self.p.stroke(r, 9.0, 1.5, self.c.accent); }
+        if let Some(s) = &self.skin {
+            s.draw_field(self.p, r, on, self.c.accent);
         } else {
+            let fill = if on { self.c.raised } else { self.c.well };
             self.p.fill(r, (r.h / 2.0).min(14.0), fill);
         }
         let mut a = r.inset(14.0, 0.0);
@@ -606,50 +701,100 @@ fn says_at(r: Rect) -> Rect {
     rect(r.x + r.h, r.y, r.w - r.h - 14.0, r.h)
 }
 /// The same surface treatment for stationary controls and animated pieces.
-pub fn relief(p: &Painter, a: Rect, q: f32, base: Color, dark: bool, inset: bool) {
-    let light = Color::WHITE;
-    let ink = Color::BLACK;
-    let rim = if dark { light.alpha(0.23) } else { ink.alpha(0.19) };
-    let (top, bottom) = if inset {
-        (ink.alpha(if dark { 0.14 } else { 0.08 }), light.alpha(if dark { 0.065 } else { 0.22 }))
-    } else {
-        (light.alpha(if dark { 0.13 } else { 0.35 }), ink.alpha(0.065))
-    };
-    p.fill(a, q, base);
-    p.fill_gradient(a, q, &[(0.0, top), (0.46, top.alpha(0.0)), (1.0, bottom)], false);
-    p.stroke(a, q, 1.0, rim);
+/// A knob has to be seen on a light card as well, also when the owner has no shadows.
+fn draw_knob(p: &Painter, a: Rect, q: f32, s: &crate::skin::Skin, fill: Color) {
+    if s.shadow || (s.rows != crate::skin::Rows::Grouped && !s.window.dark) {
+        for (grow, down, alpha) in [(1.6, 1.4, 0.05), (0.9, 1.1, 0.08), (0.3, 0.8, 0.12)] {
+            p.fill(a.offset(0.0, down).inset(-grow, -grow), q + grow, Color::BLACK.alpha(alpha * fill.a));
+        }
+    }
+    p.fill(a, q, fill);
+    p.stroke(a, q, 0.8, Color::BLACK.alpha(if s.window.dark { 0.10 } else { 0.26 } * fill.a));
 }
-
-fn pearl(p: &Painter, a: Rect, on: bool, c: &Palette) {
-    let r = a.h * 0.385;
-    let ball = a.center(2.0 * r, 2.0 * r);
-    let light = Color::WHITE;
-    let base = if on { light.mix(c.accent, 0.12) } else { light.mix(c.solid, if c.dark { 0.29 } else { 0.07 }) };
-    p.exactly(|p| {
-        p.circle(a.cx(), a.cy() + 1.4, r + 1.4, Color::BLACK.alpha(0.16));
-        p.circle(a.cx(), a.cy() + 1.0, r + 0.6, Color::BLACK.alpha(0.21));
-        p.fill_light(ball, r, ball.offset(-0.26 * r, -0.38 * r).inset(-r * 0.57, -r * 0.57),
-            &[(0.0, light), (0.5, base), (1.0, base.mix(Color::BLACK, if on { 0.09 } else { 0.22 }))]);
-        p.stroke(ball, r, 1.0, light.alpha(0.53));
-    });
+/// Soft translucent drop shadow beneath capsules and knobs when shadows are enabled.
+pub fn draw_shadow(p: &Painter, a: Rect, q: f32, col: Color) {
+    if col.a <= 0.0 {
+        return;
+    }
+    p.fill(a.offset(0.0, 1.0).inset(-0.5, -0.5), q + 0.5, col.alpha(col.a * 0.45));
+    p.fill(a.offset(0.0, 1.0), q, col);
 }
 /// The centre of the round end is also the position used by pointer input.
 /// Paint the same tick on both sides of the animated clip.
 fn tick_mark(p: &Painter, r: Rect, at: Option<f32>, color: Color) {
     if let Some(at) = at {
         let x = r.x + r.h * 0.5 + (r.w - r.h) * at;
-        p.circle(x, r.cy(), (r.h * 0.11).min(3.0), color.alpha(0.82));
+        p.circle(x, r.cy(), 2.5, color.alpha(0.85));
     }
+}
+
+fn dotted_track(p: &Painter, r: Rect, full: bool, color: Color) {
+    let count = (r.w / 8.0).floor() as usize;
+    let points = (0..count).map(|i| (r.x + 4.0 + i as f32 * 8.0, r.cy()));
+    p.circles(points, if full { 2.6 } else { 2.2 }, color);
 }
 
 /// Piece `n` of what moves in a control, filling `a`.
 pub fn draw_piece(p: &Painter, c: &Palette, part: &Part, n: usize, a: Rect) {
-    if part.sculpted {
+    if let Some(s) = &part.skin {
         match (&part.is, n) {
-            (Is::Switch(_), 0) => return relief(p, a, a.h * 0.5, c.accent.mix(Color::BLACK, 0.12), c.dark, false),
-            (Is::Switch(_), _) => return pearl(p, a, n == 2, c),
-            (Is::Choice(..), 0) => return relief(p, a, 9.5, c.raised, c.dark, false),
-            (Is::Level { glyph: ' ', says, .. }, 0) if says.is_empty() => return relief(p, a, a.h * 0.5, c.accent, c.dark, false),
+            (Is::Switch(_), 0) => {
+                return s.switch_base(p, a, true);
+            }
+            (Is::Switch(_), _) => {
+                // `a` is only the running piece; the size goes by the whole switch.
+                let (_, thumb_w, thumb_h, _) = s.switch_metrics(part.r);
+                let thumb = a.center(thumb_w, thumb_h);
+                let r = s.cap(s.switch_thumb_r, thumb.h);
+                draw_knob(p, thumb, r, s, s.switch_thumb);
+                s.craters(p, thumb);
+                return;
+            }
+            (Is::Choice(..), 0) => {
+                s.draw_tab_plate(p, a);
+                return;
+            }
+            (Is::Choice(on, names), _) => {
+                for (i, label) in names.iter().enumerate() {
+                    let chosen = *on == Some(i);
+                    let w = if chosen { s.tab_selected_weight } else { 500 };
+                    let col = if chosen { s.tab_text } else if matches!(s.tabs_style, crate::skin::TabsStyle::Chips { .. })
+                        && s.page_tabs_style == Some(s.tabs_style) { c.text } else { c.dim };
+                    let box_r = cell(a, names.len(), i).inset(6.0, 0.0);
+                    p.text(label, box_r, Ui::style(fitting(p, label, 13.0, w, box_r.w), w, col, Align::Center));
+                }
+                return;
+            }
+            // A stretched fill would stretch the dots. Reveal the full-width
+            // layer with the same animated end that drives the knob.
+            (Is::Level { .. }, 0) if part.dotted_slider() => return,
+            (Is::Level { .. }, 1) if part.dotted_slider() => return dotted_track(p, a, true, c.text),
+            (Is::Level { .. }, 0) if part.knob_slider() => {
+                return p.fill(a, s.track_radius(a), s.slider_fill.unwrap_or(c.accent));
+            }
+            (Is::Level { mark, .. }, 1) if part.knob_slider() => {
+                if s.backdrop == crate::skin::BackdropKind::Frosted {
+                    tick_mark(p, a, *mark, c.on_accent);
+                }
+                return;
+            }
+            (Is::Level { .. }, 2) if part.knob_slider() => {
+                if part.thick_slider() {
+                    let mark = a.center(s.slider_knob_w.min(a.w), (s.track_height(part.r) * 0.5).min(14.0));
+                    return p.fill(mark, 2.0, s.slider_knob);
+                }
+                let knob = a.center(s.slider_knob_w, s.slider_knob_h);
+                let r = s.cap(s.slider_knob_r, knob.h);
+                if let Some(halo) = s.slider_halo {
+                    p.circle(knob.cx(), knob.cy(), r + 4.0, halo);
+                }
+                draw_knob(p, knob, r, s, s.slider_knob);
+                if s.slider_style == crate::skin::SliderStyle::Ring {
+                    p.circle(knob.cx(), knob.cy(), 5.5, c.accent);
+                }
+                return;
+            }
+            (Is::Level { glyph: ' ', says, .. }, 0) if says.is_empty() => return p.fill(a, a.h * 0.5, c.accent),
             (Is::Level { glyph: ' ', says, mark, .. }, _) if says.is_empty() => return tick_mark(p, a, *mark, c.on_accent),
             _ => {}
         }
@@ -672,28 +817,42 @@ pub fn draw_piece(p: &Painter, c: &Palette, part: &Part, n: usize, a: Rect) {
         (Is::Choice(on, names), _) => {
             for (i, name) in names.iter().enumerate() {
                 let on = *on == Some(i);
-                p.text(name, cell(a, names.len(), i).inset(4.0, 0.0), Ui::style(12.5, if on { 600 } else { 400 }, if on { c.text } else { c.dim }, Align::Center));
+                let mut label = cell(a, names.len(), i).inset(4.0, 0.0);
+                let mut style = Ui::style(12.5, if on { 600 } else { 400 }, if on { c.text } else { c.dim }, Align::Center);
+                if matches!(part.key.as_str(), "settings-tabs" | "settings-tabs-small") {
+                    if part.key == "settings-tabs-small" { style.size = 11.5; }
+                    if p.measure(name, style.size, style.weight) > label.w {
+                        let h = p.height(name, style.size, style.weight, label.w).ceil();
+                        label = label.center(label.w, h);
+                        style.wrap = true;
+                    }
+                }
+                p.text(name, label, style);
             }
         }
     }
 }
 /// All of it where it belongs, for pictures without the compositor.
 pub fn draw_part(p: &mut Painter, c: &Palette, part: &Part) {
-    use crate::moving::{end, middle};
+    use crate::moving::{end, middle, piece_size};
     let r = part.r;
     match &part.is {
         Is::Level { glyph, says, mark, .. } => {
             let full = end(part);
-            if part.sculpted {
-                relief(p, full, r.h * 0.5, c.accent, c.dark, false);
-            } else {
-                p.fill(full, r.h / 2.0, c.accent);
-            }
+            draw_piece(p, c, part, 0, full);
             p.icon(*glyph, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), c.on_accent);
             p.clip(full);
-            tick_mark(p, r, *mark, c.on_accent);
+            if part.knob_slider() {
+                draw_piece(p, c, part, 1, r);
+            } else {
+                tick_mark(p, r, *mark, c.on_accent);
+            }
             p.text(says, says_at(r), Ui::style(12.5, 600, c.on_accent, Align::Right));
             p.unclip();
+            if part.knob_slider() {
+                let (kw, kh, top) = piece_size(part, 2);
+                draw_piece(p, c, part, 2, rect(middle(part) - kw / 2.0, r.y + top, kw, kh));
+            }
         }
         Is::Line { .. } => {
             if end(part).w > 0.0 {
@@ -705,7 +864,8 @@ pub fn draw_part(p: &mut Painter, c: &Palette, part: &Part) {
             if *on {
                 draw_piece(p, c, part, 0, r);
             }
-            draw_piece(p, c, part, 1 + *on as usize, rect(middle(part) - r.h / 2.0, r.y, r.h, r.h));
+            let (tw, th, top) = piece_size(part, 1 + *on as usize);
+            draw_piece(p, c, part, 1 + *on as usize, rect(middle(part) - tw / 2.0, r.y + top, tw, th));
         }
         Is::Choice(on, names) => {
             if let Some(i) = on {
@@ -726,24 +886,40 @@ pub fn folder_plate(p: &Painter, c: &Palette, r: Rect, label: Option<&str>) -> R
     back
 }
 
-/// How wide the line around a dot on a picture is.
-pub const SIGN_LINE: f32 = 1.5;
+pub fn draw_sprite_in(p: &Painter, c: &Palette, skin: Option<&crate::skin::Skin>, d: &Drawn, r: Rect) {
+    if let (Some(s), Drawn::Chip(glyph, name, held)) = (skin, d) {
+        let rad = s.cap(14.0, r.h);
+        let (back, icon, text) = if *held { (c.accent, c.on_accent, c.on_accent) } else { (s.card_fill, c.accent, c.text) };
+        if *held && s.shadow {
+            draw_shadow(p, r, rad, s.drop_shadow());
+        }
+        p.fill(r, rad, back);
+        if !*held {
+            p.stroke(r, rad, 1.0, s.line);
+        }
+        let gap = if r.h < 50.0 { 3.0 } else { 10.0 };
+        let area = if name.is_empty() { r } else { rect(r.x, r.y + gap, r.w, 20.0) };
+        p.icon(*glyph, area, if r.h == 62.0 { 17.0 } else { 16.0 }, icon);
+        let at = rect(r.x + 2.0, r.bottom() - gap - 16.0, r.w - 4.0, 18.0);
+        p.text(name, at, Ui::style(fitting(p, name, 11.0, 600, at.w), 600, text, Align::Center));
+        return;
+    }
+    draw_sprite(p, c, d, r);
+}
 
 pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
     match d {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
-        Drawn::Sign(col, line) => p.exactly(|p| {
-            p.circle(r.cx(), r.cy(), r.h / 2.0, *line);
-            p.circle(r.cx(), r.cy(), r.h / 2.0 - SIGN_LINE, *col);
-        }),
+        Drawn::Sign(col) => p.exactly(|p| p.circle(r.cx(), r.cy(), r.h / 2.0, *col)),
         Drawn::Chip(glyph, name, held) => {
             let (back, icon, text) = if *held { (c.accent, c.on_accent, c.on_accent) } else { (c.raised, c.dim, c.text) };
-            relief(p, r, 12.0, if *held { back } else { c.track }, c.dark, false);
-            let area = if name.is_empty() { r } else { rect(r.x, r.y + 10.0, r.w, 20.0) };
-            p.icon(*glyph, area, 16.0, icon);
-            let at = rect(r.x + 2.0, r.bottom() - 26.0, r.w - 4.0, 18.0);
+            p.fill(r, 12.0, if *held { back } else { c.track });
+            let gap = if r.h < 50.0 { 3.0 } else { 10.0 };
+            let area = if name.is_empty() { r } else { rect(r.x, r.y + gap, r.w, 20.0) };
+            p.icon(*glyph, area, if r.h == 62.0 { 17.0 } else { 16.0 }, icon);
+            let at = rect(r.x + 2.0, r.bottom() - gap - 16.0, r.w - 4.0, 18.0);
             p.text(name, at, Ui::style(fitting(p, name, 11.0, 600, at.w), 600, text, Align::Center));
         }
         Drawn::Mark => {
@@ -882,25 +1058,49 @@ pub fn mark_bar_rect(r: Rect) -> Rect {
     rect(r.x + (r.w - w) / 2.0, r.bottom() - inset_b - h, w, h)
 }
 
-const RIM: f32 = 0.6;
 pub const BADGE_END: f32 = 17.0;
+pub const BADGE_DOT_END: f32 = 13.2;
 
-/// Outer bounds including the rim. Keep the visible picture at least 14 physical pixels.
-pub fn mark_badge_rect(r: Rect, k: f32, zoom: f32, bar: Option<(smooth_core::config::Edge, f32)>) -> Rect {
+pub fn badge_end(dot: bool) -> f32 {
+    if dot { BADGE_DOT_END } else { BADGE_END }
+}
+
+/// Detect and cache once per bitmap whether a taskbar badge is a dot (drawn at half size).
+pub fn badge_kind(b: &Bitmap) -> smooth_compose::BadgeKind {
+    b.badge_kind(|b| {
+        if plain_dot(b) {
+            smooth_compose::BadgeKind::PlainDot
+        } else if let Some(col) = ringed_dot(b) {
+            smooth_compose::BadgeKind::RingedDot(col)
+        } else {
+            smooth_compose::BadgeKind::Picture
+        }
+    })
+}
+
+pub fn badge_is_dot(b: &Bitmap) -> bool {
+    badge_kind(b) != smooth_compose::BadgeKind::Picture
+}
+
+/// Where the badge lies. At least 14 physical pixels.
+/// When `dot` is true, clearances use the dot's visible half-size so it stays at the icon corner when magnified.
+pub fn mark_badge_rect(r: Rect, k: f32, zoom: f32, dot: bool, bar: Option<(smooth_core::config::Edge, f32)>) -> Rect {
     use crate::views::bar::{H, SLOT};
     use smooth_core::config::Edge;
     let icon = r.w.min(r.h);
     let diameter = ((12.0 + icon * 0.15).max(14.0 / k) * zoom).min(26.0);
-    let q = diameter * 0.5 + RIM;
+    let q = diameter * 0.5;
+    let vis_q = if dot { q * 0.5 } else { q };
     let corner = icon * zoom * 0.5 - diameter * 0.1;
     let (x, y) = if let Some((edge, length)) = bar {
         // Leave space for a fully magnified neighbour and the rounded ends of the glass.
-        let reach = corner.min(SLOT - icon * crate::surface::GROWTH * 0.5 - q - 1.0);
+        let reach = corner.min(SLOT - icon * crate::surface::GROWTH * 0.5 - vis_q - 1.0);
         let along = edge.along(r.cx(), r.cy()) + if edge.vertical() { -reach } else { reach };
         // The left bar has its running indicator on the right, so mirror the badge.
-        let near = (H * 0.5 - 1.0 - corner).max(q + 2.0);
+        let near = (H * 0.5 - 1.0 - corner).max(vis_q + 2.0);
         let across = if edge == Edge::Right { H - near } else { near };
-        edge.xy(along.clamp(BADGE_END, (length - BADGE_END).max(BADGE_END)), across)
+        let end = badge_end(dot);
+        edge.xy(along.clamp(end, (length - end).max(end)), across)
     } else {
         (r.cx() + corner, r.cy() - corner)
     };
@@ -912,37 +1112,111 @@ fn badge_fits_glass_and_layer_at_both_ends() {
     use crate::views::bar::{H, SLOT};
     use smooth_core::config::Edge;
     let length = 5.0 * SLOT + 10.0;
-    for &edge in Edge::ALL {
-        let (w, h) = edge.xy(length, H);
-        for k in [0.6, 1.0, 1.5].into_iter().flat_map(|scale| [1.0, 1.25, 1.5].map(|dpi| scale * dpi)) {
-            for size in [16.0, 26.0, 32.0] {
-                for center in [5.0 + SLOT * 1.5, length - 5.0 - SLOT * 0.5] {
-                    let (x, y) = edge.xy(center, if edge == Edge::Right { 21.0 } else { 19.0 });
-                    let icon = rect(x - size / 2.0, y - size / 2.0, size, size);
-                    let badge = |z| mark_badge_rect(icon, k, z, Some((edge, length)));
-                    let rest = badge(1.0);
-                    assert!(badge(crate::surface::GROWTH).w > rest.w);
-                    for z in [1.0, 1.2, crate::surface::GROWTH] {
-                        let b = badge(z);
-                        assert!(b.x >= 0.0 && b.y >= 0.0 && b.right() <= w && b.bottom() <= h);
-                        let along = edge.along(b.cx(), b.cy());
-                        let across = edge.along(b.cy(), b.cx());
-                        let d = along - along.clamp(20.0, length - 20.0);
-                        assert!(d.hypot(across - 20.0) + b.w / 2.0 <= 20.0);
-                        let from_dot = if edge == Edge::Right { H - across } else { across };
-                        assert!(from_dot + b.w / 2.0 < 34.0);
-                        assert!((along - center).abs() + b.w / 2.0 + size * crate::surface::GROWTH / 2.0 < SLOT);
-                        assert!((b.w - RIM * 2.0) * k >= 13.999);
-                        // The independent badge texture is sampled at twice the resting scale.
-                        let layer = (rest.w * k * 2.0).ceil();
-                        assert!(b.w * k <= layer && b.h * k <= layer);
+    for dot in [false, true] {
+        for &edge in Edge::ALL {
+            let (w, h) = edge.xy(length, H);
+            for k in [0.6, 1.0, 1.5].into_iter().flat_map(|scale| [1.0, 1.25, 1.5].map(|dpi| scale * dpi)) {
+                for size in [16.0, 26.0, 32.0] {
+                    for center in [5.0 + SLOT * 0.5, 5.0 + SLOT * 1.5, length - 5.0 - SLOT * 0.5] {
+                        let (x, y) = edge.xy(center, if edge == Edge::Right { 21.0 } else { 19.0 });
+                        let icon = rect(x - size / 2.0, y - size / 2.0, size, size);
+                        let badge = |z| mark_badge_rect(icon, k, z, dot, Some((edge, length)));
+                        let rest = badge(1.0);
+                        assert!(badge(crate::surface::GROWTH).w > rest.w);
+                        for z in [1.0, 1.2, crate::surface::GROWTH] {
+                            let b = badge(z);
+                            let vis = if dot { b.inset(b.w * 0.25, b.h * 0.25) } else { b };
+                            let vis_q = vis.w * 0.5;
+                            assert!(vis.x >= 0.0 && vis.y >= 0.0 && vis.right() <= w && vis.bottom() <= h, "dot={dot} {edge:?} k={k} size={size} z={z} vis={vis:?}");
+                            let along = edge.along(vis.cx(), vis.cy());
+                            let across = edge.along(vis.cy(), vis.cx());
+                            let d = along - along.clamp(20.0, length - 20.0);
+                            assert!(d.hypot(across - 20.0) + vis_q <= 20.0, "dot={dot} {edge:?} k={k} size={size} z={z}");
+                            let from_dot = if edge == Edge::Right { H - across } else { across };
+                            assert!(from_dot + vis_q < 34.0);
+                            assert!((along - center).abs() + vis_q + size * crate::surface::GROWTH / 2.0 < SLOT);
+                            assert!(b.w * k >= 13.999);
+                            // The independent badge texture is sampled at twice the resting scale.
+                            let layer = (rest.w * k * 2.0).ceil();
+                            assert!(b.w * k <= layer && b.h * k <= layer);
+                        }
                     }
                 }
             }
         }
     }
-    let b = mark_badge_rect(rect(0.0, 0.0, 40.0, 40.0), 1.0, 1.0, None);
-    assert_eq!(b.w - RIM * 2.0, 18.0);
+    let b = mark_badge_rect(rect(0.0, 0.0, 40.0, 40.0), 1.0, 1.0, false, None);
+    assert_eq!(b.w, 18.0);
+}
+
+#[test]
+fn dot_stays_on_same_corner_spot_between_rest_and_growth() {
+    use crate::views::bar::{H, SLOT};
+    use smooth_core::config::Edge;
+    let length = 5.0 * SLOT + 10.0;
+    let center = 5.0 + SLOT * 2.5;
+    let growth = crate::surface::GROWTH;
+    for &edge in Edge::ALL {
+        let ic = if edge == Edge::Right { 21.0 } else { 19.0 };
+        let (x, y) = edge.xy(center, ic);
+        for k in [0.6, 0.9, 1.0, 1.25, 1.5, 2.25] {
+            for size in [16.0, 20.0, 26.0, 32.0] {
+                let icon = rect(x - size / 2.0, y - size / 2.0, size, size);
+                let b1 = mark_badge_rect(icon, k, 1.0, true, Some((edge, length)));
+                let bg = mark_badge_rect(icon, k, growth, true, Some((edge, length)));
+                let off_along = |b: Rect, z: f32| ((edge.along(b.cx(), b.cy()) - center).abs() - size * z * 0.5) / z;
+                let off_across = |b: Rect, z: f32| ((edge.along(b.cy(), b.cx()) - ic).abs() - size * z * 0.5) / z;
+                if k >= 0.875 && size <= 26.0 {
+                    assert!(
+                        (off_along(bg, growth) - off_along(b1, 1.0)).abs() < 1e-4,
+                        "{edge:?} k={k} size={size}: along offset shifted {} -> {}",
+                        off_along(b1, 1.0),
+                        off_along(bg, growth)
+                    );
+                }
+                if k >= 0.875 && size == 16.0 {
+                    assert!(
+                        (off_across(bg, growth) - off_across(b1, 1.0)).abs() < 1e-4,
+                        "{edge:?} k={k} size={size}: across offset shifted {} -> {}",
+                        off_across(b1, 1.0),
+                        off_across(bg, growth)
+                    );
+                }
+                // Where the 40 px glass edge forces `near`, a dot stays strictly closer to the corner than a full badge.
+                if size == 26.0 && k >= 0.875 {
+                    let full_g = mark_badge_rect(icon, k, growth, false, Some((edge, length)));
+                    let vis_q = bg.w * 0.25;
+                    let near_dot = if edge == Edge::Right { H - edge.along(bg.cy(), bg.cx()) } else { edge.along(bg.cy(), bg.cx()) };
+                    let near_full = if edge == Edge::Right { H - edge.along(full_g.cy(), full_g.cx()) } else { edge.along(full_g.cy(), full_g.cx()) };
+                    assert!((near_dot - (vis_q + 2.0)).abs() < 1e-4);
+                    assert!(near_dot < near_full);
+                }
+                // Unclamped at scale=0.6 hits only the 26 px diameter cap (small tolerance).
+                if size <= 26.0 && k < 0.875 {
+                    assert!((off_along(bg, growth) - off_along(b1, 1.0)).abs() < 0.5);
+                }
+            }
+        }
+    }
+    // Outside the bar ("More apps"): offset from corner divided by zoom stays exact.
+    let b1 = mark_badge_rect(rect(0.0, 0.0, 36.0, 36.0), 1.0, 1.0, true, None);
+    let bg = mark_badge_rect(rect(0.0, 0.0, 36.0, 36.0), 1.0, growth, true, None);
+    assert!(((b1.cx() - 36.0) / 1.0 - (bg.cx() - 18.0 * (1.0 + growth)) / growth).abs() < 1e-4);
+}
+
+#[test]
+fn badge_kind_is_cached_once_per_bitmap() {
+    let px = (0..32 * 32).flat_map(|i| {
+        let d = ((i % 32) as f32 - 15.5).hypot((i / 32) as f32 - 15.5);
+        if d < 14.0 { [40, 40, 240, 255] } else { [0; 4] }
+    });
+    let bmp = Bitmap::new(32, 32, px.collect());
+    let mut calls = 0;
+    let first = bmp.badge_kind(|b| { calls += 1; if plain_dot(b) { smooth_compose::BadgeKind::PlainDot } else { smooth_compose::BadgeKind::Picture } });
+    let second = bmp.badge_kind(|_| { calls += 1; smooth_compose::BadgeKind::Picture });
+    assert_eq!(first, smooth_compose::BadgeKind::PlainDot);
+    assert_eq!(second, smooth_compose::BadgeKind::PlainDot);
+    assert_eq!(calls, 1);
 }
 
 /// A dot of one colour, with no number or sign in it.
@@ -961,6 +1235,56 @@ fn plain_dot(b: &Bitmap) -> bool {
     !inside.is_empty() && mean[3] > 200 && off * 50 <= inside.len()
 }
 
+/// The colour of a disc with nothing but rings in it, like Discord's "unread" one with a white middle.
+/// It looks the same however it is turned; numbers and signs do not.
+fn ringed_dot(b: &Bitmap) -> Option<Color> {
+    if b.w != b.h || b.w < 8 {
+        return None;
+    }
+    let n = b.w as i32;
+    let (c, q) = ((n - 1) as f32 * 0.5, n as f32 * 0.4);
+    let at = |x: i32, y: i32| {
+        let i = (y.clamp(0, n - 1) * n + x.clamp(0, n - 1)) as usize * 4;
+        &b.bgra[i..i + 4]
+    };
+    for (sin, cos) in [(1.0, 0.0), (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2)] {
+        let (mut all, mut off) = (0, 0);
+        for (x, y) in (0..n * n).map(|i| (i % n, i / n)) {
+            let (dx, dy) = (x as f32 - c, y as f32 - c);
+            if dx.hypot(dy) <= q {
+                let (one, two) = (at(x, y), at((c + dx * cos - dy * sin).round() as i32, (c + dx * sin + dy * cos).round() as i32));
+                all += 1;
+                off += (0..4).any(|i| one[i].abs_diff(two[i]) > 90) as i32;
+            }
+        }
+        // Discord's numbers differ in 8% of the places and more, its dot in none.
+        if off * 33 > all {
+            return None;
+        }
+    }
+    let edge = (0..n / 2).find(|x| at(*x, n / 2)[3] > 250)?;
+    let p = at((edge + 1).min(n / 2), n / 2);
+    (at(n / 2, n / 2)[3] > 200).then(|| smooth_core::color::rgb((p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32))
+}
+
+#[test]
+fn a_disc_with_a_white_middle_is_a_dot_and_a_number_is_not() {
+    for n in [16, 20, 32, 48] {
+        let disc = |white: &dyn Fn(f32, f32) -> bool| {
+            let px = (0..n * n).flat_map(|i| {
+                let (x, y) = (((i % n) as f32 + 0.5) / n as f32 - 0.5, ((i / n) as f32 + 0.5) / n as f32 - 0.5);
+                if white(x, y) { [255; 4] } else if x.hypot(y) < 0.46 { [90, 90, 243, 255] } else { [0; 4] }
+            });
+            Bitmap::new(n, n, px.collect())
+        };
+        assert!(ringed_dot(&disc(&|x, y| x.hypot(y) < 0.2)) == Some(smooth_core::color::rgb(0xF35A5A)), "{n}");
+        let one = |x: f32, y: f32| x.abs() < 0.07 && y.abs() < 0.25;
+        let zero = |x: f32, y: f32| (0.12..0.24).contains(&(x * 1.5).hypot(y));
+        assert!(ringed_dot(&disc(&one)).is_none() && ringed_dot(&disc(&zero)).is_none(), "{n}");
+        assert!(ringed_dot(&disc(&|x, y| one(x, y) || one(y, x))).is_none(), "{n}");
+    }
+}
+
 #[test]
 fn only_a_badge_without_a_number_is_a_dot() {
     let disc = |digit: bool| {
@@ -976,12 +1300,13 @@ fn only_a_badge_without_a_number_is_a_dot() {
     assert!(!plain_dot(&Bitmap::new(8, 8, vec![0; 256])));
 }
 
-pub fn draw_badge(p: &Painter, dark: bool, badge: &Bitmap, r: Rect) {
+pub fn draw_badge(p: &Painter, badge: &Bitmap, r: Rect) {
     // There is nothing to read in a dot, so it need not cover the icon.
-    let r = if plain_dot(badge) { r.inset(r.w * 0.25, r.h * 0.25) } else { r };
-    p.exactly(|p| {
-        p.circle(r.cx(), r.cy(), r.w * 0.5, if dark { Color::BLACK } else { Color::WHITE });
-        p.image_fit(badge, r.inset(RIM, RIM), 1.0);
+    let small = r.inset(r.w * 0.25, r.h * 0.25);
+    p.exactly(|p| match badge_kind(badge) {
+        smooth_compose::BadgeKind::PlainDot => p.image_fit(badge, small, 1.0),
+        smooth_compose::BadgeKind::RingedDot(col) => p.circle(small.cx(), small.cy(), small.w * 0.5, col),
+        smooth_compose::BadgeKind::Picture => p.image_fit(badge, r, 1.0),
     });
 }
 
@@ -1026,7 +1351,7 @@ pub fn draw_icon_mark(p: &Painter, c: &Palette, m: &IconMark, icon_r: Rect, badg
         });
     }
     if let Some(badge) = &m.badge {
-        draw_badge(p, c.dark, badge, badge_r);
+        draw_badge(p, badge, badge_r);
     }
 }
 

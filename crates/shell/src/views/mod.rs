@@ -258,6 +258,9 @@ pub fn radius(st: &State, w: &What, h: f32, zoom: f32) -> f32 {
     radius_on(st, st.cur_monitor(), w, h, zoom)
 }
 pub fn radius_on(st: &State, monitor: isize, w: &What, h: f32, zoom: f32) -> f32 {
+    if matches!(w, What::Settings(_)) {
+        return st.skin_for(monitor).window_radius * zoom * st.look_on(monitor).round;
+    }
     usual_radius(w, h, zoom) * st.look_on(monitor).round
 }
 fn usual_radius(w: &What, h: f32, zoom: f32) -> f32 {
@@ -439,7 +442,7 @@ mod tests {
         let now_u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         st.apps = (0..10).map(|i| smooth_platform::apps::App { id: format!("app{i}"), name: format!("{}App{i}", (b'A' + i as u8) as char), ..Default::default() }).collect();
         st.tasks = (0..10).map(|i| Task { id: format!("app{i}"), windows: vec![100 + i as isize], pinned: i < 4 }).collect();
-        st.wins = (0..3).map(|i| Win { hwnd: 200 + i as isize, title: format!("Window {i}"), aumid: "app0".into(), exe: r"C:\Apps\App0.exe".into(), pid: 1, minimized: false, monitor: 1 }).collect();
+        st.wins = (0..3).map(|i| Win { hwnd: 200 + i as isize, title: format!("Window {i}"), aumid: "app0".into(), exe: r"C:\Apps\App0.exe".into(), pid: 1, class: String::new(), minimized: false, monitor: 1 }).collect();
         for w in &st.wins {
             st.owner.insert(w.hwnd, "app0".into());
         }
@@ -728,7 +731,8 @@ mod tests {
         st.pad.shelf = crate::notes::Shelf::All;
         st.note_rows();
 
-        // 8. Settings: sculpted buttons match 11.0 radius; switches match 13.0; inner lists glide.
+        // 8. Settings: capsule buttons match 18.5 radius (37 px tall); switches match card radius; inner lists glide.
+        let save_radius = st.skin_for(0).cap(st.skin_for(0).btn_radius, 37.0);
         for page in [Page::General, Page::Islands, Page::QuickTiles, Page::Colors, Page::Confirm, Page::Backup, Page::Previous] {
             let (sc, sb) = paint(&st, &What::Settings(page));
             check_no_moving_glow(&sc, &format!("settings {page:?} chrome"));
@@ -736,16 +740,21 @@ mod tests {
             if page == Page::General {
                 let head_btns: Vec<Rect> = sc.spots.iter().filter(|s| s.glow.is_some() && s.r.y < settings::HEAD).map(|s| s.r).collect();
                 check_chain(&head_btns, "settings header");
-                let shortcuts: Vec<Rect> = sc.spots.iter().filter(|s| s.glow.is_some() && s.r.y >= settings::HEAD).map(|s| s.r).collect();
-                check_chain(&shortcuts, "settings general shortcuts");
+                let tabs: Vec<Rect> = sc.spots.iter().filter(|s| matches!(s.act, Act::Open(What::Settings(_)))).map(|s| s.r).collect();
+                assert_eq!(tabs.len(), 4);
+                check_chain(&tabs, "settings general tabs");
                 let save = sc.spots.iter().find(|s| matches!(s.act, Act::Save)).unwrap();
-                assert_eq!(save.glow, Some(11.0), "sculpted settings button radius must match relief 11.0");
+                assert_eq!(save.glow, Some(save_radius), "skinned settings button radius must match capsule");
             }
             if page == Page::Confirm {
                 check_chain(&gliding(&sb, true).into_iter().map(|x| x.0).collect::<Vec<_>>(), "settings confirm toggles");
             }
             if page == Page::Backup {
-                check_chain(&gliding(&sb, true).into_iter().map(|x| x.0).collect::<Vec<_>>(), "settings backup buttons");
+                // The data folder is now in a separate group below two explanatory notes.
+                let buttons: Vec<_> = sb.spots.iter().filter(|s| matches!(s.act, Act::SaveFile | Act::LoadFile | Act::BeforeFile))
+                    .map(|s| { assert!(s.glow.is_some()); s.r }).collect();
+                check_chain(&buttons, "settings backup buttons");
+                assert!(sb.spots.iter().any(|s| matches!(s.act, Act::Url(_)) && s.r.y > buttons.last().unwrap().bottom()));
             }
             if page == Page::Previous {
                 let btns: Vec<Rect> = sb.spots.iter().filter(|s| matches!(s.act, Act::RestoreWindow(_))).map(|s| s.r).collect();
@@ -756,8 +765,9 @@ mod tests {
                 check_chain(&swatches, "settings accent swatches");
             }
             if matches!(page, Page::Islands | Page::QuickTiles) {
-                let cards: Vec<Rect> = sb.spots.iter().filter(|s| matches!(s.role, Role::Toggle(_)) && (s.r.h - 92.0).abs() < 1.0).map(|s| {
-                    assert_eq!(s.glow, Some(13.0), "switch card glow radius must match card 13.0");
+                let (height, radius) = if page == Page::Islands { (98.0, 14.0) } else { (88.0, 13.0) };
+                let cards: Vec<Rect> = sb.spots.iter().filter(|s| (s.r.h - height).abs() < 1.0).map(|s| {
+                    assert_eq!(s.glow, Some(radius), "card glow radius must match card");
                     s.r
                 }).collect();
                 assert!(cards.len() >= 4, "{page:?}: expected switch cards");

@@ -24,6 +24,7 @@ pub enum Button {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
     CloseSettings(isize),
+    BackSettings(isize),
     Move(isize, i32, i32),
     Leave(isize),
     Press(isize, Button, i32, i32),
@@ -77,7 +78,11 @@ thread_local! {
     static WATCHED: Cell<isize> = const { Cell::new(0) };
     static IDS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
     static HOST_ID: Cell<isize> = const { Cell::new(0) };
+    static LOCKED: Cell<bool> = const { Cell::new(false) };
 }
+
+// A display can come back on while the lock screen still owns the input desktop.
+pub fn session_locked() -> bool { LOCKED.get() }
 
 pub const WAKE: u32 = WM_APP + 1;
 /// Callback of the reserved strips.
@@ -146,6 +151,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_LBUTTONUP => push(Ev::Release(me, Button::Left, x, y)),
             WM_RBUTTONUP => push(Ev::Release(me, Button::Right, x, y)),
             WM_MBUTTONUP => push(Ev::Release(me, Button::Middle, x, y)),
+            WM_XBUTTONDOWN if (w.0 >> 16) as u16 == XBUTTON1
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW.0 != 0 => {
+                push(Ev::BackSettings(me));
+                return LRESULT(1);
+            }
+            WM_SYSKEYDOWN if w.0 as u16 == VK_LEFT.0 && l.0 & (1 << 29) != 0
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW.0 != 0 => {
+                push(Ev::BackSettings(me));
+                return LRESULT(0);
+            }
             WM_CAPTURECHANGED => push(Ev::Lost),
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x, y };
@@ -213,8 +228,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 _ => push(Ev::Power),
             },
             WM_WTSSESSION_CHANGE => match w.0 as u32 {
-                WTS_SESSION_LOCK => push(Ev::Visible(false)),
-                WTS_SESSION_UNLOCK => push(Ev::Visible(true)),
+                WTS_SESSION_LOCK => {
+                    LOCKED.set(true);
+                    push(Ev::Visible(false));
+                }
+                WTS_SESSION_UNLOCK => {
+                    LOCKED.set(false);
+                    push(Ev::Visible(true));
+                }
                 _ => {}
             },
             WM_QUERYENDSESSION => {

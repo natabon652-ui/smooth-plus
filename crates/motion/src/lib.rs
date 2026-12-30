@@ -174,6 +174,10 @@ impl Motion {
     pub fn aside(&self) -> Option<Spring> {
         self.spring(9.2, 0.95)
     }
+    /// An icon coming to the bar or leaving it, the others with it and the glass around them.
+    pub fn apps(&self) -> Option<Spring> {
+        self.spring(13.0, 1.0)
+    }
     /// One transition for the glass, foreground, controls and selection.
     pub fn theme(&self) -> Duration {
         self.content_in() + self.content_out()

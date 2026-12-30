@@ -695,7 +695,16 @@ impl Overlay {
         // Growing swings a little, going back does not. Whoever makes room moves the same way as the one
         // that grows, or they would run into each other.
         let grows = places.iter().any(|(i, r)| self.bar.iter().any(|(b, s)| b == i && (r.w > s.rect.w || r.h > s.rect.h)));
-        let one = if panel.is_some() || grows { motion.panel() } else { motion.retreat() };
+        // An app that opens or closes: its icon, the others and all the glass go gently together.
+        let long = |r: &Rect| side.along(r.w, r.h);
+        let apps = |(i, r): &(Island, Rect)| *i == Island::Apps && self.bar.iter().any(|(b, s)| b == i && (long(r) - long(&s.rect)).abs() > 0.5);
+        let one = if panel.is_none() && !arrives && places.iter().any(apps) {
+            motion.apps()
+        } else if panel.is_some() || grows {
+            motion.panel()
+        } else {
+            motion.retreat()
+        };
         let was: Vec<(Island, Rect)> = if arrives {
             let (now, k) = (Instant::now(), 1.0 / self.scale);
             // An island with a window around it reaches as far as that does.
@@ -1169,15 +1178,9 @@ impl Overlay {
             if s.page.nav_glass().is_some() {
                 let r = px(rect(area.x + s.page.nav_left() * s.zoom, area.y, s.page.nav_width() * s.zoom, area.h), k);
                 let radius = views::settings::nav_radius(st, self.m.id) * s.zoom;
-                // The logical hit target shrinks immediately. Keep enough window
-                // space for the compositor until the closing spring has finished.
-                let mut left = r.x as i32;
-                if let Some(end) = s.page.nav_retreat_until().filter(|end| *end > Instant::now()) {
-                    self.nav_clip = Some((end, self.desk_map.x(left as f32) - 2));
-                    left = ((area.x + (s.page.nav_right() - views::settings::EXPANDED) * s.zoom) * k) as i32;
-                }
+                let left = r.x as i32;
                 v.push((left, r.y as i32, r.right() as i32, r.bottom() as i32, (radius * k) as i32));
-                area.cut_left(views::settings::inset(area.w / s.zoom) * s.zoom);
+                area.cut_left(views::settings::inset(area.w / s.zoom, area.h / s.zoom) * s.zoom);
             }
             let r = px(area, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius_on(st, self.m.id, &s.what, r.w.min(r.h) / k, s.zoom) * k) as i32));

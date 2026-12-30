@@ -1,0 +1,232 @@
+General|Language|general.language
+General|What to call you|general.name
+General|Start with Windows|-
+General|Keys in games run as administrator|general.helper
+General|Replace the taskbar|general.replace_taskbar
+General|Step aside for games|games.step_aside
+General|In full-screen games|games.fullscreen
+General|How long to hold|games.hold
+Bar|Place on the screen|bar.edge
+Bar|Size of the bar|bar.scale
+Bar|Space between the islands|bar.gap
+Bar|Automatically hide the bar|bar.hide
+Bar|Keep windows clear of the bar|bar.reserve_space
+Bar|Open separate pop-ups|bar.floating_panels
+Islands|In the middle of the screen|bar.centre
+Islands|Order on the bar|bar.order
+Islands|Clock and status|bar.hidden
+Islands|Keyboard language|bar.hidden
+Islands|Sound|bar.hidden
+Islands|Discord call|bar.hidden
+Islands|Pill|bar.hidden
+Islands|Memory|bar.hidden
+Islands|Processor|bar.hidden
+Islands|Graphics card|bar.hidden
+Islands|Disks|bar.hidden
+Islands|Network|bar.hidden
+Islands|AI limits|bar.hidden
+Islands|GitHub|bar.hidden
+Islands|Screen time|bar.hidden
+Islands|Wallpaper|bar.hidden
+Islands|Folder|bar.hidden
+Islands|Notes|bar.hidden
+Islands|Show desktop|bar.hidden
+Islands|Discord call|bar.discord
+Islands|Tray icons|bar.tray_pins
+Look|Standard|look.design
+Look|Liquid glass|look.design
+Look|Silver|look.design
+Look|Obsidian|look.design
+Look|Northern lights|look.design
+Look|Matte|look.design
+Look|Chameleon|look.design
+Look|Theme|look.theme
+Look|Settings window look|look.settings_skin
+Motion|Animation style|look.style+look.bounce
+Motion|Bounce|look.bounce
+Motion|Speed preset|look.speed+look.pace
+Motion|Animation speed|look.pace
+Motion|When an icon is clicked|bar.press
+Motion|Enlarge icons on hover|bar.magnify
+Motion|Scroll long song titles|look.marquee
+Home|Music|home.media
+Home|Timer and focus|home.timer
+Home|Stash|home.stash
+Home|To do|home.todo
+Home|Notifications|home.notifications
+Home|Calendar|home.calendar
+Home|Event reminders|home.event_reminder
+Home|Duration in minutes|home.focus_minutes
+Home|Snooze|home.alarm_snooze
+Home|Text size|home.note_size
+Home|Notebook for new notes|home.note_book
+Home|Notes|-
+Search|Show recent files|search.recent
+Search|Show recently added apps|search.added
+Search|Show all apps|search.all_apps
+Search|Web search|search.engine
+Search|Find files|search.files
+Search|Remember search choices|search.remember
+Search|Search history|-
+Search|Desktop|search.start_menu_hidden
+Search|Shut down or sign out|search.start_menu_hidden
+Search|Run|search.start_menu_hidden
+Search|Find|search.start_menu_hidden
+Search|File Explorer|search.start_menu_hidden
+Search|Windows Settings|search.start_menu_hidden
+Search|Task Manager|search.start_menu_hidden
+Search|Terminal (Admin)|search.start_menu_hidden
+Search|Terminal|search.start_menu_hidden
+Search|Computer Management|search.start_menu_hidden
+Search|Disk Management|search.start_menu_hidden
+Search|Network Connections|search.start_menu_hidden
+Search|Device Manager|search.start_menu_hidden
+Search|System|search.start_menu_hidden
+Search|Event Viewer|search.start_menu_hidden
+Search|Power Options|search.start_menu_hidden
+Search|Installed apps|search.start_menu_hidden
+Search|Restore all items|search.start_menu_hidden
+Windows|App sets|sets
+Windows|Shortcut|sets
+Windows|Add an app|sets
+Clipboard|Remember what I copy|feeds.clipboard
+Clipboard|Win+V|general.clips_key
+Clipboard|Skip keys and tokens|feeds.skip_secrets
+Clipboard|Show a screenshot preview|alerts.shots
+Clipboard|Recognize text in screenshots|feeds.screenshot_ocr
+Alerts|Do not disturb|alerts.do_not_disturb
+Alerts|Show on the music island|alerts.in_pill
+Alerts|Dot for new notifications|alerts.dot
+Alerts|Reply from the island|alerts.reply
+Alerts|Time on screen|alerts.seconds
+Alerts|Offer login codes|alerts.codes
+Alerts|Agents|alerts.agents
+Alerts|MutedApp|alerts.muted
+Alerts|Windows is not sharing notifications|-
+Alerts|Windows shows its own banners too|-
+Keys|Windows key|general.win_key
+Keys|Alt+Tab|general.alt_tab
+Keys|Volume keys|general.media_keys
+Keys|Win+V|-
+Keys|Start and search|-
+Keys|Start|-
+Keys|Open or switch to an app on the bar|-
+Keys|New window of that app|-
+Keys|Quick settings|-
+Keys|Apps in the background|-
+Keys|Notifications|-
+Keys|New note|-
+Keys|Volume mixer|-
+Keys|What you copied|-
+Keys|Switch windows|-
+Keys|Open a result as administrator|-
+Keys|Close|-
+Keys|App set: Demo set|sets
+Feeds|Town|weather.town
+Feeds|Units|weather.units
+Feeds|calendar.example/…|feeds.calendars
+Feeds|Add a calendar|feeds.calendars
+Feeds|GitHub|feeds.github
+Ai|T3 Code|ai.t3
+Ai|Claude|-
+Ai|Codex|ai.codex
+Ai|limits.example/…|ai.sources
+Ai|Add a source|ai.sources
+Ai|Example of such a file|-
+Ai|Demo account|ai.accounts
+Ai|Limit display|ai.detail
+Ai|Numbers and rings show|ai.count
+Ai|Time period|ai.number
+Ai|Show this island|bar.hidden
+Ai|Tell me about my limits|ai.warn
+Privacy|Your data|-
+About|Version 1.3.0|-
+About|Look for new versions|general.updates
+About|Support the project|-
+About|Quit|-
+Monitors|Show the bar on all monitors|bar.all_screens
+Monitors|Which apps to show|bar.apps_on
+Monitors|Screen settings|bar.per_screen
+Monitors|Disconnected|screens
+Monitors|Place on the screen|screens.edge
+Monitors|Size of the bar|screens.scale
+Monitors|Design|screens.design+screens.preset
+Monitors|Theme|screens.theme
+Icons|App icon size|bar.icon_size
+Icons|One style for all icons|bar.one_shape
+Icons|Match icon shapes in lists|bar.one_shape_lists
+Icons|Match icon shapes in Start|bar.one_shape_start
+Icons|Show names while pointing|bar.labels
+Icons|Show the whole window when pointing at its picture|bar.peek
+Icons|Message counts on icons|bar.counts
+Icons|Copy and download progress on icons|bar.marks
+Icons|Middle-click to close an app|bar.middle_click_closes
+Icons|HiddenApp|bar.hidden_apps
+Details|Show downloads|bar.show_downloads
+Details|Music display|bar.music
+Details|Cover spins like a record|bar.music_record
+Details|Island takes the colour of the album|bar.music_glass
+Details|Colour from the album cover|look.album_colour
+Details|Disk information|bar.disk
+Details|Memory per app|bar.memory
+Details|On the graphics card island|bar.gpu
+Details|Folder on the bar: Downloads|bar.folder
+Details|Quick folders|bar.folder
+Details|Sort files|bar.folder_sort
+QuickTiles|Order in quick settings|bar.quick_tiles
+QuickTiles|Quiet|bar.quick_tiles
+QuickTiles|Focus|bar.quick_tiles
+QuickTiles|Dark / Light|bar.quick_tiles
+QuickTiles|Screenshot|bar.quick_tiles
+QuickTiles|Colour picker|bar.quick_tiles
+QuickTiles|Night light|bar.quick_tiles
+QuickTiles|Cast|bar.quick_tiles
+QuickTiles|Accessibility|bar.quick_tiles
+QuickTiles|Notes|bar.quick_tiles
+QuickTiles|Clipboard|bar.quick_tiles
+QuickTiles|Desktop|bar.quick_tiles
+QuickTiles|Lock|bar.quick_tiles
+QuickTiles|Sleep|bar.quick_tiles
+QuickTiles|Task Manager|bar.quick_tiles
+QuickTiles|Display|bar.quick_tiles
+QuickTiles|Airplane mode|bar.quick_tiles
+QuickTiles|Lock the bar|bar.quick_tiles
+QuickTiles|Calculator|bar.quick_tiles
+QuickTiles|Settings|bar.quick_tiles
+QuickTiles|Bar settings|bar.quick_tiles
+QuickTiles|Reset tiles|bar.quick_tiles
+QuickTiles|Battery of devices|bar.device_battery
+Colors|Background|look.glass
+Colors|Tint|look.tint
+Colors|Accent|look.accent
+Colors|Roundness|look.round
+Colors|Shadow|look.shadow
+Colors|Softness of the shadow|look.shadow_soft
+Colors|Window and text size|general.size
+Colors|Typeface|look.font
+Themes|Save current theme|themes
+Themes|Demo theme|themes
+Clocks|Time format|general.clock
+Clocks|Second time zone|general.clocks
+Clocks|Second clock|general.elsewhere
+Clocks|Week starts on Monday|general.week_starts_monday
+Previous|Remember open windows before restart|general.remember_windows
+Confirm|Lock|confirm.lock
+Confirm|Sleep|confirm.sleep
+Confirm|Sign out|confirm.sign_out
+Confirm|Restart|confirm.restart
+Confirm|Shut down|confirm.shut_down
+Confirm|Restart Explorer|confirm.explorer
+Confirm|Quit the bar|confirm.quit
+Confirm|Restore previous windows|confirm.restore
+Confirm|Uninstall apps|confirm.uninstall
+Confirm|Delete custom themes|confirm.theme
+Confirm|Delete app sets|confirm.set
+Confirm|Clear clipboard|confirm.stash_clear
+Confirm|Delete notebooks|confirm.delete_book
+Confirm|Permanently delete notes|confirm.erase_note
+Confirm|Empty the notes bin|confirm.empty_bin
+Confirm|Clear notifications|confirm.notes_clear
+Backup|Create a backup|-
+Backup|Load from a file|-
+Backup|Go back to what it was before loading|-

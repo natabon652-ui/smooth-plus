@@ -63,6 +63,7 @@ pub fn detach(pid: u32) {
 
 /// The guard itself.
 pub fn watch(pid: u32) {
+    let release = crate::pointer::watch_exit(pid);
     let code = unsafe {
         let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return taskbar::restore();
@@ -71,6 +72,7 @@ pub fn watch(pid: u32) {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         let started = util::now();
         WaitForSingleObject(p, INFINITE);
+        release();
         let mut code = 0;
         if GetExitCodeProcess(p, &mut code).is_err() {
             record(pid, "Cannot read exit status");

@@ -4,7 +4,7 @@ use crate::gfx::Gfx;
 use smooth_shapes::color::Color;
 use smooth_shapes::design::Slope;
 use smooth_shapes::{rect, Rect};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use windows::core::*;
@@ -39,13 +39,15 @@ pub struct TextStyle {
     pub wrap: bool,
 }
 
-type Key = (u32, u16, Align, bool, bool);
+type Key = (u32, u16, Align, bool, bool, bool);
 
 /// Fonts; the same for every device.
 pub struct Shared {
     dwrite: IDWriteFactory,
     formats: RefCell<HashMap<Key, IDWriteTextFormat>>,
     family: RefCell<(HSTRING, HSTRING)>,
+    monospace: OnceCell<Option<HSTRING>>,
+    use_monospace: Cell<bool>,
     round: ID2D1StrokeStyle,
     /// How round all corners are, from 0 to 1.
     corners: Cell<f32>,
@@ -55,7 +57,7 @@ pub struct Shared {
 }
 
 /// The size of a line of text, by its text, size and weight.
-type Widths = HashMap<(String, u32, u16), (f32, f32)>;
+type Widths = HashMap<(String, u32, u16, bool), (f32, f32)>;
 
 impl Shared {
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
@@ -70,6 +72,8 @@ impl Shared {
                 widths: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
+                monospace: OnceCell::new(),
+                use_monospace: Cell::new(false),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
                 corners: Cell::new(1.0),
             })
@@ -115,8 +119,24 @@ impl Shared {
             self.dwrite.GetSystemFontCollection(&mut c, false).is_ok() && c.is_some_and(|c: IDWriteFontCollection| c.FindFamilyName(&HSTRING::from(name), &mut i, &mut ok).is_ok()) && ok.as_bool()
         }
     }
+    /// Use the system monospace face for this label, if one is available.
+    pub fn with_monospace<R>(&self, draw: impl FnOnce() -> R) -> R {
+        struct Guard<'a>(&'a Cell<bool>, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let family = self.monospace.get_or_init(|| {
+            ["Consolas", "Cascadia Mono", "Courier New"].into_iter()
+                .find(|name| self.has_family(name)).map(HSTRING::from)
+        });
+        let previous = self.use_monospace.replace(family.is_some());
+        let _guard = Guard(&self.use_monospace, previous);
+        draw()
+    }
+
     fn format(&self, size: f32, weight: u16, align: Align, wrap: bool, icon: bool) -> Result<IDWriteTextFormat> {
-        let key = ((size * 100.0) as u32, weight, align, wrap, icon);
+        let mono = !icon && self.use_monospace.get();
+        let key = ((size * 100.0) as u32, weight, align, wrap, icon, mono);
         if let Some(f) = self.formats.borrow().get(&key) {
             return Ok(f.clone());
         }
@@ -124,6 +144,8 @@ impl Shared {
             let fam = self.family.borrow();
             let name = if icon {
                 HSTRING::from(if self.has_family(ICONS) { ICONS } else { ICONS_FALLBACK })
+            } else if mono {
+                self.monospace.get().and_then(Option::as_ref).unwrap().clone()
             } else if size >= 18.0 {
                 fam.1.clone()
             } else {
@@ -155,7 +177,7 @@ impl Shared {
     }
     /// Width and height of one line, or of a wrapped paragraph.
     pub fn measure(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> (f32, f32) {
-        let key = (text.to_string(), (size * 100.0) as u32, weight);
+        let key = (text.to_string(), (size * 100.0) as u32, weight, self.use_monospace.get());
         if let Some(m) = self.widths.borrow().get(&key).filter(|_| wrap.is_none()) {
             return *m;
         }
@@ -191,6 +213,14 @@ impl Shared {
     }
 }
 
+/// Whether a taskbar badge picture is a solid/ringed dot (drawn at half size) or a general image/number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BadgeKind {
+    Picture,
+    PlainDot,
+    RingedDot(Color),
+}
+
 /// An image in main memory; uploaded once per device.
 pub struct Bitmap {
     pub w: u32,
@@ -198,12 +228,17 @@ pub struct Bitmap {
     /// Premultiplied BGRA.
     pub bgra: Vec<u8>,
     gpu: RefCell<Option<(u64, ID2D1Bitmap1)>>,
+    badge: OnceCell<BadgeKind>,
 }
 
 impl Bitmap {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
         assert_eq!(bgra.len(), (w * h * 4) as usize);
-        Rc::new(Bitmap { w, h, bgra, gpu: RefCell::new(None) })
+        Rc::new(Bitmap { w, h, bgra, gpu: RefCell::new(None), badge: OnceCell::new() })
+    }
+    /// Compute and cache once per bitmap whether it is a dot badge.
+    pub fn badge_kind(&self, detect: impl FnOnce(&Self) -> BadgeKind) -> BadgeKind {
+        *self.badge.get_or_init(|| detect(self))
     }
 }
 
@@ -241,8 +276,21 @@ impl<'a> Painter<'a> {
     pub fn shared(&self) -> &'a Shared {
         &self.gfx.shared
     }
+    /// A separate drawing context, also usable while painting a layer.
+    pub fn gfx(&self) -> &'a Gfx {
+        self.gfx
+    }
+
+    pub fn text_family(&self) -> String {
+        self.shared().family.borrow().0.to_string_lossy()
+    }
     pub fn area(&self) -> Rect {
         rect(0.0, 0.0, self.size.0, self.size.1)
+    }
+    /// Nearest physical pixel centre, including the origin of a nested painter.
+    pub fn snap_pixel_center(&self, x: f32, y: f32) -> (f32, f32) {
+        let snap = |value: f32, origin: f32| ((value * self.scale + origin).floor() + 0.5 - origin) / self.scale;
+        (snap(x, self.base.M31), snap(y, self.base.M32))
     }
     /// Draw with corners just as they are given: a shape of its own, like that of the icons, or glass, whose corners
     /// have been worked out already.
@@ -315,9 +363,13 @@ impl<'a> Painter<'a> {
         }
     }
     pub fn fill_gradient(&self, a: Rect, radius: f32, stops: &[(f32, Color)], horizontal: bool) {
-        let q = self.corner(a, radius);
         let end = if horizontal { (a.right(), a.y) } else { (a.x, a.bottom()) };
-        if let Some(b) = self.gradient(stops, (a.x, a.y), end) {
+        self.fill_gradient_along(a, radius, stops, (a.x, a.y), end);
+    }
+
+    pub fn fill_gradient_along(&self, a: Rect, radius: f32, stops: &[(f32, Color)], start: (f32, f32), end: (f32, f32)) {
+        let q = self.corner(a, radius);
+        if let Some(b) = self.gradient(stops, start, end) {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
         }
     }
@@ -360,8 +412,14 @@ impl<'a> Painter<'a> {
         }
     }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
+        self.circles([(x, y)], radius, col);
+    }
+    /// Reuse a single brush for all points of a dot matrix.
+    pub fn circles(&self, points: impl IntoIterator<Item = (f32, f32)>, radius: f32, col: Color) {
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b) }
+            for (x, y) in points {
+                unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b) }
+            }
         }
     }
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
@@ -371,6 +429,25 @@ impl<'a> Painter<'a> {
             build(&s);
             s.Close().ok()?;
             Some(g)
+        }
+    }
+    /// A closed silhouette, or a round-ended open stroke.
+    pub fn polyline(&self, points: &[(f32, f32)], col: Color, stroke: Option<f32>) {
+        let Some(&(x, y)) = points.first() else { return };
+        let path = self.path(|s| unsafe {
+            s.BeginFigure(v2(x, y), if stroke.is_some() { D2D1_FIGURE_BEGIN_HOLLOW } else { D2D1_FIGURE_BEGIN_FILLED });
+            for &(x, y) in &points[1..] {
+                s.AddLine(v2(x, y));
+            }
+            s.EndFigure(if stroke.is_some() { D2D1_FIGURE_END_OPEN } else { D2D1_FIGURE_END_CLOSED });
+        });
+        if let (Some(g), Some(b)) = (path, self.brush(col)) {
+            unsafe {
+                match stroke {
+                    Some(w) => self.dc.DrawGeometry(&g, &b, w, &self.shared().round),
+                    None => self.dc.FillGeometry(&g, &b, None),
+                }
+            }
         }
     }
     /// An arc from twelve o'clock, clockwise; `from` and `to` in 0..=1.
@@ -430,25 +507,6 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillGeometry(&g, &b, None) }
         }
     }
-    /// Two arcs in one path leave the sky visible through the crescent.
-    pub fn crescent(&self, x: f32, y: f32, r: f32, color: Color) {
-        let v = |u: f32, t: f32| v2(x + u * r, y + t * r);
-        let path = self.path(|s| unsafe {
-            s.BeginFigure(v(-0.49, -0.87), D2D1_FIGURE_BEGIN_FILLED);
-            for (p, q, t) in [
-                ((0.15, -1.24), (1.0, -0.77), (1.0, 0.0)),
-                ((1.0, 0.87), (-0.03, 1.35), (-0.70, 0.72)),
-                ((-0.10, 1.01), (0.50, 0.55), (0.48, -0.04)),
-                ((0.45, -0.58), (0.03, -0.94), (-0.49, -0.87)),
-            ] {
-                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v(p.0, p.1), point2: v(q.0, q.1), point3: v(t.0, t.1) });
-            }
-            s.EndFigure(D2D1_FIGURE_END_CLOSED);
-        });
-        if let (Some(g), Some(b)) = (path, self.brush(color)) {
-            unsafe { self.dc.FillGeometry(&g, &b, None) }
-        }
-    }
     pub fn chart(&self, a: Rect, values: &[f32], width: f32, col: Color, fill: bool) {
         if values.len() < 2 {
             return;
@@ -485,6 +543,15 @@ impl<'a> Painter<'a> {
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
+        self.draw_text(s, a, t, None::<fn(Rect)>);
+    }
+
+    /// Paint behind the measured text block before drawing the same layout.
+    pub fn text_with_background(&self, s: &str, a: Rect, t: TextStyle, background: impl FnOnce(Rect)) {
+        self.draw_text(s, a, t, Some(background));
+    }
+
+    fn draw_text(&self, s: &str, a: Rect, t: TextStyle, background: Option<impl FnOnce(Rect)>) {
         if s.is_empty() || a.w <= 0.0 || !self.sees(a) {
             return;
         }
@@ -495,6 +562,12 @@ impl<'a> Painter<'a> {
             let utf: Vec<u16> = s.encode_utf16().collect();
             let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
+            if let Some(background) = background {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                if l.GetMetrics(&mut m).is_ok() {
+                    background(rect(a.x + m.left, a.y + m.top, m.width.min(a.w), m.height.min(a.h)));
+                }
+            }
             self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }
@@ -560,6 +633,42 @@ impl<'a> Painter<'a> {
             }
         }
     }
+    /// Paint only the rounded pane's portion of a picture spanning several panes.
+    pub fn image_pane(&self, b: &Bitmap, canvas: Rect, pane: Rect, radius: f32) {
+        if !self.sees(pane) { return; }
+        let m = Matrix3x2 {
+            M11: canvas.w / b.w as f32, M22: canvas.h / b.h as f32,
+            M31: canvas.x, M32: canvas.y, ..Default::default()
+        };
+        self.bitmap_brush(b, m, pane, radius);
+    }
+    /// Draw `b` (spanning `canvas_px` target pixels) aligned behind `a` and clipped to its rounded corners.
+    pub fn backdrop(&self, b: &Bitmap, canvas_px: (u32, u32), a: Rect, radius: f32) {
+        if b.w == 0 || b.h == 0 || !self.sees(a) {
+            return;
+        }
+        let (sx, sy) = (canvas_px.0 as f32 / b.w as f32, canvas_px.1 as f32 / b.h as f32);
+        let m = Matrix3x2 {
+            M11: sx / self.base.M11,
+            M12: 0.0,
+            M21: 0.0,
+            M22: sy / self.base.M22,
+            M31: -self.base.M31 / self.base.M11,
+            M32: -self.base.M32 / self.base.M22,
+        };
+        self.bitmap_brush(b, m, a, radius);
+    }
+    fn bitmap_brush(&self, b: &Bitmap, m: Matrix3x2, a: Rect, radius: f32) {
+        let Some(img) = self.upload(b) else { return };
+        unsafe {
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            let bp = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: m };
+            let radius = self.corner(a, radius);
+            if let Ok(br) = self.dc.CreateBitmapBrush(&img, Some(&props), Some(&bp)) {
+                self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: radius, radiusY: radius }, &br);
+            }
+        }
+    }
     /// The whole image inside `a`, keeping its shape.
     pub fn image_fit(&self, b: &Bitmap, a: Rect, opacity: f32) {
         if !self.sees(a) {
@@ -610,7 +719,7 @@ impl<'a> Painter<'a> {
     }
     /// Black pixels of a rounded, blurred box: the shadow texture.
     pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
-        let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };
+        let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None), badge: OnceCell::new() };
         if let Some(img) = self.upload(&b) {
             unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
         }

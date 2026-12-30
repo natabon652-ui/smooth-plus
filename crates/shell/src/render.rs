@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [ru] [edge=left] [zoom=1.2] [gap=8] [round=1] [music=small|cover|dots] [record] [album-glass] [scale=1.5] [design=liquid] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
+/// `what out.png [light] [ru] [edge=left] [zoom=1.2] [gap=8] [round=1] [music=small|cover|dots] [record] [album-glass] [scale=1.5] [design=liquid] [skin=frosted] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
 /// picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -140,6 +140,11 @@ pub fn run(args: &[String]) -> Result<()> {
         if has("marks-demo") {
             apply_marks_demo(&gfx, &mut st);
             // The same badge as a dot without a number.
+            if let Some(b) = val("badge").and_then(|f| os::image::load(f, 64).ok()) {
+                if let Some(m) = st.marks.first_mut() {
+                    m.badge = Some(Arc::new(b));
+                }
+            }
             if has("dot") {
                 if let Some(m) = st.marks.first_mut() {
                     m.badge = demo_badge(&gfx, "");
@@ -275,6 +280,9 @@ pub fn run(args: &[String]) -> Result<()> {
         st.cfg.look.round = number("round", st.cfg.look.round);
         gfx.shared.set_corners(st.cfg.look.round);
         st.cfg.look.design = val("design").and_then(|d| Design::ALL.into_iter().find(|x| format!("{x:?}").to_lowercase() == d)).unwrap_or_default();
+        if let Some(skin) = val("skin").and_then(smooth_core::config::SettingsSkin::parse) {
+            st.cfg.look.settings_skin = skin;
+        }
         st.pal = st.palette_of(&st.cfg.look);
         if has("themes-demo") {
             use smooth_core::config::Theme;
@@ -555,6 +563,11 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         }
         if let Some(What::Settings(p)) = list.first_mut() {
+            if has("expanded") {
+                for key in ["more", "keys", "start", "online"] {
+                    st.settings_view.toggle(*p, key);
+                }
+            }
             if let Some(q) = val("find") {
                 st.drafts.insert(Field::FindSetting, TextBox::new(q));
                 st.field = Some(Field::FindSetting);
@@ -656,7 +669,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     ) {
         st.notes[0].reply = Some(smooth_core::toast::Reply { input: "answer".into(), placeholder: String::new(), arguments: "demo".into() });
     }
-    let page = |s: &str| Page::ALL.into_iter().find(|p| format!("{p:?}").to_lowercase() == s);
+    // --render settings-{general,games,clocks,keys,islands,bar,icons,quicktiles,monitors,
+    // look,colors,motion,search,clipboard,windows,previous,alerts,home,timers,notes,
+    // feeds,ai,backup,confirm,about} or settings-island-{status,pill,discord,memory,
+    // gpu,disk,folder,ai,github,notes}.
+    let page = |s: &str| Page::ALL.into_iter().find(|p| match p {
+        Page::Island(i) => format!("island-{i:?}").to_lowercase() == s,
+        _ => format!("{p:?}").to_lowercase() == s,
+    });
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
@@ -862,7 +882,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             let id = "MSEdge";
             st.players.push(os::media::Player { key: 1, app: id.into(), playing: name == "media-preview", can_play_pause: true, can_prev: true, can_next: true });
             st.owner.insert(401, id.into());
-            st.wins.push(os::wins::Win { hwnd: 401, title: "Northern Lights – The Quiet Hours".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: true, monitor: 1 });
+            st.wins.push(os::wins::Win { hwnd: 401, title: "Northern Lights – The Quiet Hours".into(), aumid: id.into(), exe: String::new(), pid: 1, class: String::new(), minimized: true, monitor: 1 });
             What::Windows(id.into())
         }
         // `discord-tray` is Discord with only its tray icon.
@@ -872,7 +892,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.apps.push(os::apps::App { id: id.into(), name: id.into(), target: crate::discord::PREVIEW.into(), ..Default::default() });
             for n in 0..match name { "discord-tray" => 0, "discord-many" => 3, _ => 1 } {
                 st.owner.insert(410 + n, id.into());
-                st.wins.push(os::wins::Win { hwnd: 410 + n, title: "general | Friends - Discord".into(), aumid: id.into(), exe: crate::discord::PREVIEW.into(), pid: 1, minimized: n == 0, monitor: 1 });
+                st.wins.push(os::wins::Win { hwnd: 410 + n, title: "general | Friends - Discord".into(), aumid: id.into(), exe: crate::discord::PREVIEW.into(), pid: 1, class: String::new(), minimized: n == 0, monitor: 1 });
             }
             What::Windows(id.into())
         }
@@ -1165,7 +1185,8 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             for (i, s) in out.sprites.iter().enumerate() {
                 let mark = out.marks.get(&s.key);
                 let edge = st.edge_on(ctx.monitor);
-                let badge = mark_badge_rect(s.r, scale, 1.0, Some((edge, edge.along(r.w, r.h))));
+                let dot = mark.and_then(|m| m.badge.as_deref()).is_some_and(badge_is_dot);
+                let badge = mark_badge_rect(s.r, scale, 1.0, dot, Some((edge, edge.along(r.w, r.h))));
                 let bounds = if mark.is_some_and(|m| m.badge.is_some()) {
                     let (x, y) = (s.r.x.min(badge.x), s.r.y.min(badge.y));
                     rect(x, y, s.r.right().max(badge.right()) - x, s.r.bottom().max(badge.bottom()) - y)
@@ -1219,6 +1240,31 @@ fn agent(title: &str, phase: Phase) -> Agent {
     Agent { id: title.into(), title: title.into(), project: "Notes".into(), run: String::new(), phase }
 }
 
+fn saturate_bgra(bgra: &mut [u8], amount: f32) {
+    if (amount - 1.0).abs() < 0.001 {
+        return;
+    }
+    for px in bgra.chunks_exact_mut(4) {
+        let a = px[3] as f32;
+        if a == 0.0 {
+            continue;
+        }
+        let (b, g, r) = (px[0] as f32, px[1] as f32, px[2] as f32);
+        let luma = 0.0722 * b + 0.7152 * g + 0.2126 * r;
+        px[0] = (luma + (b - luma) * amount).clamp(0.0, a).round() as u8;
+        px[1] = (luma + (g - luma) * amount).clamp(0.0, a).round() as u8;
+        px[2] = (luma + (r - luma) * amount).clamp(0.0, a).round() as u8;
+    }
+}
+
+fn make_backdrop(w: u32, h: u32, bgra: &[u8], scale: f32, vivid: f32) -> Rc<Bitmap> {
+    let src = Pixels { w, h, bgra: bgra.to_vec() };
+    let mut small = src.shrink((w / 4).max(1), (h / 4).max(1));
+    small.blur((10.0 * scale).round().clamp(6.0, 24.0) as usize);
+    saturate_bgra(&mut small.bgra, vivid);
+    Bitmap::new(small.w, small.h, small.bgra)
+}
+
 fn glass(p: &mut Painter, pal: &Palette, r: Rect, radius: f32) {
     shadow(p, pal, r, radius);
     smooth_compose::pane::draw(p, pal, r, radius);
@@ -1267,10 +1313,11 @@ fn view_with_drop(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, drop
                 let k = 1.0 + (crate::surface::GROWTH - 1.0) * near * near * (3.0 - 2.0 * near);
                 r = r.center(r.w * k, r.h * k);
             }
-            draw_sprite(p, &pal, &s.draw, r);
+            draw_sprite_in(p, &pal, out.skin.as_deref(), &s.draw, r);
             if let Some(m) = out.marks.get(&s.key) {
                 let area = p.area();
-                let badge = mark_badge_rect(s.r, p.scale, r.w / s.r.w, Some((edge, edge.along(area.w, area.h))));
+                let dot = m.badge.as_deref().is_some_and(badge_is_dot);
+                let badge = mark_badge_rect(s.r, p.scale, r.w / s.r.w, dot, Some((edge, edge.along(area.w, area.h))));
                 draw_icon_mark(p, &pal, m, r, badge);
             }
         }
@@ -1313,11 +1360,17 @@ fn view_with_drop(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, drop
                 let mut ui = Ui::with_pal(p, st, ctx, pal);
                 views::body(&mut ui, w);
                 let o = ui.out;
+                if let Some((r, open)) = o.fold_arrow {
+                    p.icon(if open { crate::ui::g::UP } else { crate::ui::g::DOWN }, r, 14.0, pal.dim);
+                }
                 o.parts.iter().for_each(|x| draw_part(p, &pal, x));
                 for s in &o.sprites {
-                    draw_sprite(p, &pal, &s.draw, s.r);
+                    draw_sprite_in(p, &pal, o.skin.as_deref(), &s.draw, s.r);
                 }
-                if let Some(row) = out.found { p.fill(row, 12.0, pal.accent.alpha(0.25)); }
+                if let Some(row) = out.found {
+                    let q = o.skin.as_deref().map_or(12.0, |s| s.card_radius);
+                    p.fill(row, q, pal.accent.alpha(0.25));
+                }
                 if let Some((r, q)) = o.ring {
                     p.fill(r, q, pal.glow.alpha(if pal.dark { 0.13 } else { 0.10 }));
                 }
@@ -1330,12 +1383,11 @@ fn view_with_drop(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, drop
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f32), nav_progress: f32, nav_hover: Option<usize>, nav_press: Option<usize>, popup: (f32, bool), drop_demo: bool) -> Result<(u32, u32, Vec<u8>)> {
+fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f32), _nav_progress: f32, nav_hover: Option<usize>, nav_press: Option<usize>, popup: (f32, bool), drop_demo: bool) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
     let monitor = st.monitor;
     let _scr = st.on_screen(monitor);
     let edge = st.edge_on(monitor);
-    let pal = st.pal_on(monitor);
     let round = st.look_on(monitor).round;
     let mut ctx = Ctx { apps: 10, monitor, w: viewport.0, h: viewport.1, zoom: st.scale_on(monitor) };
     sh.with_corners(round, || {
@@ -1343,27 +1395,33 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
             return popup_sample(gfx, st, ctx, scale, owner, child, popup);
         }
         let islands = if list.is_empty() { layout::islands(st, sh, &mut ctx, None) } else { Vec::new() };
-        // Give every explicit animation sample the same canvas and stationary origin.
-        let (extra, desk_zoom) = if matches!(list.first(), Some(What::Settings(_))) {
-            let (width, _, z) = views::settings::fit(st, ctx);
-            let room = if nav_progress >= 0.0 { views::settings::reach(width / z) * z } else { 0.0 };
-            (room, z)
-        } else { (0.0, 1.0) };
+        let desk_zoom = if matches!(list.first(), Some(What::Settings(_))) {
+            views::settings::fit(st, ctx).2
+        } else { 1.0 };
         let (w, h) = match list.first() {
             // A notification or a code can extend farther into the screen than the resting column.
             None if edge.vertical() => (islands.iter().map(|(_, r)| r.w + 40.0).fold(if drop_demo { 280.0 * ctx.zoom } else { 130.0 }, f32::max), ctx.h),
             None => (ctx.w, 130.0 * ctx.zoom.max(1.0)),
             Some(x) => {
                 let s = views::size(st, sh, ctx, x);
-                (s.0 + extra + 80.0, s.1 + 80.0)
+                (s.0 + 80.0, s.1 + 80.0)
             }
         };
         let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
-        let px = gfx.offscreen(pw, ph, scale, |p| {
-            match &st.wallpaper {
-                Some(b) => p.image(b, p.area(), 0.0, 1.0),
-                None => p.fill_gradient(p.area(), 0.0, &[(0.0, rgb(0x3a4a7a)), (1.0, rgb(0xb0688c))], true),
+        let draw_bg = |p: &Painter| match &st.wallpaper {
+            Some(b) => p.image(b, p.area(), 0.0, 1.0),
+            None => p.fill_gradient(p.area(), 0.0, &[(0.0, rgb(0x3a4a7a)), (1.0, rgb(0xb0688c))], true),
+        };
+        let settings_skin = matches!(list.first(), Some(What::Settings(_))).then(|| st.skin_for(monitor));
+        let backdrop = match &settings_skin {
+            Some(skin) if skin.translucent => {
+                let bg = gfx.offscreen(pw, ph, scale, |p| draw_bg(p))?;
+                Some(make_backdrop(pw, ph, &bg, scale, skin.window.finish.vivid))
             }
+            _ => None,
+        };
+        let px = gfx.offscreen(pw, ph, scale, |p| {
+            draw_bg(p);
             match list.first() {
                 None => {
                     for (i, r) in islands {
@@ -1382,42 +1440,59 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
                     }
                 }
                 Some(x) => {
-                    let r = rect(40.0 + extra, 40.0, w - extra - 80.0, h - 80.0);
+                    let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
                     if let What::Settings(page) = x {
-                        use views::settings::{self, EXPANDED};
+                        use views::settings;
+                        let skin = settings_skin.clone().unwrap_or_else(|| st.skin_for(monitor));
+                        let win_pal = st.pal_for(monitor, x);
+                        let nav_pal = skin.sidebar;
                         p.zoomed(r, desk_zoom, |p| {
                             let ctx = ctx.inside(desk_zoom);
                             let r = p.area();
                             let mut main = r;
-                            main.cut_left(settings::inset(r.w));
-                            glass(p, &pal, main, views::radius_on(st, monitor, x, r.h, 1.0));
+                            main.cut_left(settings::inset(r.w, r.h));
+                            let scene = skin.scene(r.w, r.h, p.scale);
+                            let picture = scene.and_then(|key| key.image(p.gfx()).ok());
+                            let main_rad = views::radius_on(st, monitor, x, r.h, 1.0);
+                            shadow(p, &win_pal, main, main_rad);
+                            if let Some(bd) = &backdrop {
+                                p.exactly(|p| p.backdrop(bd, (pw, ph), main, main_rad));
+                            }
+                            smooth_compose::pane::draw(p, &win_pal, main, main_rad);
+                            if let Some(b) = &picture {
+                                p.exactly(|p| p.image_pane(b, r, main, main_rad));
+                            }
                             view(p, st, ctx, x, r);
-                            let compact = settings::nav_width(r.w);
-                            let width = compact + nav_progress.clamp(0.0, 1.0) * (EXPANDED - compact);
-                            let nav = rect(compact - width, 0.0, width, r.h);
+                            let width = settings::nav_width(r.w, r.h);
+                            let nav = rect(0.0, 0.0, width, r.h);
                             let radius = settings::nav_radius(st, monitor);
-                            glass(p, &pal, nav, radius);
-                            p.inner(nav, |p| settings::nav_wash(&Ui::new(p, st, ctx), radius));
+                            shadow(p, &nav_pal, nav, radius);
+                            if let Some(bd) = &backdrop {
+                                p.exactly(|p| p.backdrop(bd, (pw, ph), nav, radius));
+                            }
+                            smooth_compose::pane::draw(p, &nav_pal, nav, radius);
+                            if let Some(b) = picture.as_ref().filter(|_| scene.is_some_and(|k| k.in_sidebar())) {
+                                p.exactly(|p| p.image_pane(b, r, nav, radius));
+                            }
                             p.clip(nav);
-                            p.inner(rect(compact - EXPANDED, 0.0, EXPANDED, r.h), |p| {
-                                let mut ui = Ui::new(p, st, ctx);
+                            p.inner(nav, |p| {
+                                let mut ui = Ui::with_pal(p, st, ctx, nav_pal);
+                                ui.use_skin(Rc::new(skin.clone()));
                                 settings::sidebar(&mut ui, r.w, *page, true);
-                                let alpha = (1.0 - (EXPANDED - width) / (settings::LABEL_MARGIN - 3.0)).clamp(0.0, 1.0);
-                                if alpha > 0.0 {
-                                    settings::nav_labels(&ui, r.w, &ui.out.spots, alpha);
-                                }
                                 if let Some(spot) = nav_hover.and_then(|i| ui.out.spots.get(i)) {
-                                    let row = settings::nav_light(spot.r, compact, width);
-                                    ui.p.fill(row, 12.0, pal.glow);
+                                    let row = settings::nav_light(&skin, spot.r);
+                                    let q = skin.cap(skin.nav_row_radius, row.h);
+                                    ui.p.fill(row, q, nav_pal.glow);
                                 }
                                 // Peak of a click near the icon, clipped to the same moving row.
                                 if let Some(spot) = nav_press.and_then(|i| ui.out.spots.get(i)) {
-                                    let row = settings::nav_light(spot.r, compact, width);
-                                    let light = pal.glow.alpha((pal.glow.a * 3.2).min(0.5));
-                                    let reach = EXPANDED - compact * 0.5;
+                                    let row = settings::nav_light(&skin, spot.r);
+                                    let q = skin.cap(skin.nav_row_radius, row.h);
+                                    let light = nav_pal.glow.alpha((nav_pal.glow.a * 3.2).min(0.5));
+                                    let reach = width * 0.5;
                                     let bulb = rect(0.0, row.cy() - reach, reach * 2.0, reach * 2.0);
                                     let stops = [(0.0, 1.0), (0.35, 0.62), (0.7, 0.18), (1.0, 0.0)].map(|(t, a)| (t, light.alpha(light.a * a)));
-                                    ui.p.fill_light(row, sh.corner(row.w, row.h, 12.0), bulb, &stops);
+                                    ui.p.fill_light(row, sh.corner(row.w, row.h, q), bulb, &stops);
                                 }
                             });
                             p.unclip();
@@ -1568,7 +1643,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
                 62 => "Recipes",
                 _ => "Ideas for the garden",
             };
-            st.wins.push(os::wins::Win { hwnd: *w, title: title.into(), aumid: t.id.clone(), exe: String::new(), pid: 1, minimized: w % 4 == 3, monitor: 1 });
+            st.wins.push(os::wins::Win { hwnd: *w, title: title.into(), aumid: t.id.clone(), exe: String::new(), pid: 1, class: String::new(), minimized: w % 4 == 3, monitor: 1 });
         }
     }
     st.active = 21;
@@ -1914,7 +1989,7 @@ fn unseen_dot_appears_in_every_state_without_resizing_and_updates_detail_and_tip
                 let dot = out_pill.sprites.iter().find(|s| s.key == "unseen").expect("unseen dot on Pill");
                 let c = st.pal_on(st.monitor);
                 let on_picture = matches!(music, smooth_core::config::Music::Cover | smooth_core::config::Music::Small);
-                assert!(dot.draw == if on_picture { Drawn::Sign(c.accent, c.solid) } else { Drawn::Dot(c.accent) });
+                assert!(dot.draw == if on_picture { Drawn::Sign(c.accent) } else { Drawn::Dot(c.accent) });
                 // Never cut off by the edge of the island.
                 assert!(dot.r.x >= 1.0 && dot.r.y >= 1.0 && dot.r.right() <= pill_sz.0 - 1.0 && dot.r.bottom() <= pill_sz.1 - 1.0, "{edge:?} {music:?} {:?} in {pill_sz:?}", dot.r);
                 assert!(!out_status.sprites.iter().any(|s| s.key == "unseen"), "dot must be in exactly one place");
@@ -1978,7 +2053,7 @@ fn settings_layers_react_to_pointer_and_keyboard_and_settle() -> Result<()> {
     let scale = 1.25;
     use crate::surface::{Cx, Surface};
     use smooth_compose::{glass::Shade, parts::Lens, Backdrop, GlassStyle};
-    use views::settings::{inset, nav_width, EXPANDED};
+    use views::settings::{inset, nav_width};
     let lens = Lens::new(gfx)?;
     let style = GlassStyle::new(gfx, Backdrop::Solid, scale, Shade { on: false, strength: 1.0, soft: 0.5 })?;
     // Exercise the island-specific compositor path, which PNGs cannot run.
@@ -2042,7 +2117,7 @@ fn settings_layers_react_to_pointer_and_keyboard_and_settle() -> Result<()> {
         for place in desk.page.order() {
             let at = desk.page.place(place).unwrap();
             let spot = desk.page.spot(place).unwrap();
-            if at.cx() > inset(r.w) && at.cy() < r.h && spot.glow.is_some()
+            if at.cy() < r.h && spot.glow.is_some()
                 && desk.page.hit(at.cx(), at.cy()) == Some(place) {
                 trace.push((place, at));
             }
@@ -2059,67 +2134,58 @@ fn settings_layers_react_to_pointer_and_keyboard_and_settle() -> Result<()> {
             assert_eq!(desk.glass.target().rect, before);
         }
         desk.page.hover(&cx, None)?;
-        let gap = r.x + (nav_width(r.w) + inset(r.w)) * 0.5;
+        let gap = r.x + (nav_width(r.w, r.h) + inset(r.w, r.h)) * 0.5;
         let main = desk.glass.target();
-        assert!((main.rect.x - (r.x + inset(r.w)) * scale).abs() <= 1.0);
+        assert!((main.rect.x - (r.x + inset(r.w, r.h)) * scale).abs() <= 1.0);
         assert!(desk.local(gap, r.cy()).is_none());
         let target = desk.page.order().into_iter().find(|&p| {
             matches!(desk.page.spot(p).map(|s| &s.act), Some(Act::Open(What::Settings(Page::General))))
         }).expect("active section");
         let y = desk.page.place(target).unwrap().cy();
         assert_eq!(desk.page.hit(30.0, y), Some(target));
-        desk.page.nav_pointer(&cx, true)?;
         desk.page.hover(&cx, Some(target))?;
         let second = desk.page.order().into_iter().find(|&p| {
-            matches!(desk.page.spot(p).map(|s| &s.act), Some(Act::Open(What::Settings(Page::Bar))))
+            matches!(desk.page.spot(p).map(|s| &s.act), Some(Act::Open(What::Settings(Page::Islands))))
         }).expect("next section");
         desk.page.hover(&cx, None)?;
         desk.page.hover(&cx, Some(second))?;
-        let animation = desk.page.order().into_iter().find(|&p| {
-            matches!(desk.page.spot(p).map(|s| &s.act), Some(Act::Open(What::Settings(Page::Motion))))
-        }).expect("animation settings");
+        let appearance = desk.page.order().into_iter().find(|&p| {
+            matches!(desk.page.spot(p).map(|s| &s.act), Some(Act::Open(What::Settings(Page::Look))))
+        }).expect("appearance settings");
         let inner = cx.inside(desk.zoom);
         let nav = desk.page.nav_glass().unwrap().content.clone();
         let count = nav.Children()?.Count()?;
-        for place in [animation, second, animation] {
+        for place in [appearance, second, appearance] {
             let row = desk.page.place(place).unwrap();
             desk.page.hover(&inner, Some(place))?;
             desk.page.press(&inner, place, Some((row.right() - 10.0, row.cy())))?;
             desk.page.press(&inner, place, None)?;
-            desk.page.nav_pointer(&inner, false)?;
-            desk.page.nav_pointer(&inner, true)?;
         }
         assert_eq!(nav.Children()?.Count()?, count + 3);
         desk.tick(Instant::now() + Duration::from_secs(2));
         assert_eq!(nav.Children()?.Count()?, count);
-        desk.page.nav_pointer(&cx, false)?;
-        desk.page.nav_pointer(&cx, true)?;
-        assert_eq!(desk.page.nav_width(), EXPANDED);
-        assert_eq!(desk.page.nav_glass().unwrap().target().rect.w, (EXPANDED * scale).round());
+        assert_eq!(desk.page.nav_width(), nav_width(r.w, r.h));
+        assert_eq!(desk.page.nav_glass().unwrap().target().rect.w, (nav_width(r.w, r.h) * scale).round());
         desk.page.focus(&cx, &start, Some(target))?;
-        desk.page.nav_pointer(&cx, false)?;
-        assert_eq!(desk.page.nav_width(), EXPANDED);
+        assert_eq!(desk.page.nav_width(), nav_width(r.w, r.h));
         assert_eq!(desk.glass.target().rect, main.rect);
         desk.page.focus(&cx, &start, None)?;
         desk.page.hover(&cx, None)?;
         assert!(desk.local(gap, r.cy()).is_none());
         cx.motion.reduced = true;
-        desk.page.nav_pointer(&cx, true)?;
-        // The labels now occupy negative local coordinates. The former
-        // overlay area must stay available to the main page throughout.
-        let label = desk.page.nav_left() + 40.0;
+        // Icon and label always hit the same section without shifting the main pane.
+        let label = nav_width(r.w, r.h) - 30.0;
         assert_eq!(desk.page.hit(label, y), Some(target));
         assert_eq!(desk.page.hit(30.0, y), Some(target));
-        assert_ne!(desk.page.hit(185.0, y), Some(target));
+        assert_ne!(desk.page.hit(-1.0, y), Some(target));
         assert!(desk.local(gap, r.cy()).is_none());
         assert!(desk.local(r.x + label, r.y + y).is_some());
         assert!(desk.page.place(target).unwrap().contains(label, y));
-        assert!(desk.page.place(target).unwrap().right() < nav_width(r.w));
+        assert!(desk.page.place(target).unwrap().right() < nav_width(r.w, r.h));
         assert_eq!(desk.glass.target().rect, main.rect);
         assert_eq!(views::topics(&start) & views::topic::SETTINGS_TIP, 0);
-        desk.page.nav_pointer(&cx, false)?;
-        assert!(desk.local(r.x + label, r.y + y).is_none());
-        assert_eq!(desk.page.hit(label, y), None);
+        assert!(desk.local(r.x - 1.0, r.y + y).is_none());
+        assert_eq!(desk.page.hit(-1.0, y), None);
         for p in Page::ALL {
             let view = What::Settings(p);
             desk.update(&cx, &style, &view, r, 0, None)?;
@@ -2130,7 +2196,7 @@ fn settings_layers_react_to_pointer_and_keyboard_and_settle() -> Result<()> {
                 }
             }
             let (body, total) = desk.page.out.body.expect("settings list");
-            assert!(body.x >= inset(r.w) && body.h > 0.0 && total > 0.0);
+            assert!(body.x >= inset(r.w, r.h) && body.h > 0.0 && total > 0.0);
             desk.page.scroll_to(&cx, &view, total)?;
             assert!((desk.page.scrolled() - (total - body.h).max(0.0)).abs() <= 1.0);
             desk.tick(Instant::now() + Duration::from_secs(5));
@@ -2205,7 +2271,7 @@ fn record_and_album_glass_work_across_edges_modes_and_transitions() -> Result<()
         let ctx = Ctx { apps: 10, monitor: settings.monitor, w: 1920.0, h: 1080.0, zoom: 1.0 };
         gfx.offscreen(840, 960, 1.0, |p| {
             let mut ui = Ui::new(p, &settings, ctx);
-            views::settings::body(&mut ui, Page::Details);
+            views::settings::body(&mut ui, Page::Island(Island::Pill));
             let toggle = ui.out.spots.iter().find(|s| s.label == tr("Cover spins like a record") || s.label == tr("Icon spins like a record"));
             assert_eq!(toggle.is_some(), music != Music::Dots);
             if let Some(s) = toggle {
@@ -2429,6 +2495,7 @@ fn apply_marks_demo(gfx: &Gfx, st: &mut State) {
                 aumid: t.id.clone(),
                 exe: String::new(),
                 pid: 1,
+                class: String::new(),
                 minimized: false,
                 monitor: 1,
             });
@@ -2512,7 +2579,8 @@ fn app_marks_render_respect_setting_update_tips_and_animate_in_compositor() -> R
                             assert!(b.x >= s.r.x && b.right() <= s.r.right() && b.y >= s.r.y && b.bottom() <= s.r.bottom());
                         }
                         if m.badge.is_some() {
-                            let b = mark_badge_rect(s.r, 1.0, 1.0, Some((*edge, edge.along(w, h))));
+                            let dot = m.badge.as_deref().is_some_and(badge_is_dot);
+                            let b = mark_badge_rect(s.r, 1.0, 1.0, dot, Some((*edge, edge.along(w, h))));
                             assert!(b.x >= 0.0 && b.right() <= w && b.y >= 0.0 && b.bottom() <= h);
                             assert!(b.y < s.r.y);
                         }
@@ -2578,6 +2646,12 @@ fn app_marks_render_respect_setting_update_tips_and_animate_in_compositor() -> R
     let tip = surf.page.out.spots.iter().find(|s| s.drag.as_deref() == Some(st.tasks[1].id.as_str())).and_then(|s| s.tip.clone());
     assert_eq!(tip.as_deref(), Some("Notepad · 82%"));
 
+    // Switching from numbered badge to dot badge recomputes layout using half visible dot limits.
+    st.marks[0] = Mark { hwnd: st.tasks[0].windows[0], progress: None, badge: demo_badge(gfx, "") };
+    let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
+    surf.update(&cx, &style, &what, r, views::topic::MARKS, cx.motion.follow())?;
+    assert!(surf.page.out.marks.get(&st.tasks[0].id).and_then(|m| m.badge.as_deref()).is_some_and(badge_is_dot));
+
     // Turning bar.marks off removes every mark smoothly and settles cleanly.
     (st.cfg.bar.marks, st.cfg.bar.counts) = (false, false);
     let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
@@ -2585,7 +2659,7 @@ fn app_marks_render_respect_setting_update_tips_and_animate_in_compositor() -> R
     assert!(surf.page.out.marks.is_empty());
     assert!(surf.tick(Instant::now() + Duration::from_secs(2)).is_none());
 
-    // 5. Settings page `Icons` exposes the toggle next to `bar.peek` and Russian translation exists.
+    // 5. Icons: counts and progress precede the two hover options.
     assert!(smooth_core::i18n::known("Message counts on icons"));
     let settings_st = demo(true, None, None);
     for term in ["уведомления", "счётчик", "кружок", "сообщения", "badge", "notifications"] {
@@ -2599,7 +2673,8 @@ fn app_marks_render_respect_setting_update_tips_and_animate_in_compositor() -> R
     })?;
     let peek_pos = settings_spots.iter().position(|s| s.label == tr("Show the whole window when pointing at its picture")).expect("peek toggle");
     let marks_pos = settings_spots.iter().position(|s| s.label == tr("Message counts on icons")).expect("marks toggle");
-    assert_eq!(marks_pos, peek_pos + 1);
+    assert_eq!(peek_pos, marks_pos + 3);
+    assert_eq!(settings_spots[marks_pos + 2].label, tr("Show names while pointing"));
     assert_eq!(settings_spots[marks_pos + 1].label, tr("Copy and download progress on icons"));
     assert!(matches!(settings_spots[marks_pos].role, Role::Toggle(true)));
     Ok(())

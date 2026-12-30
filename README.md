@@ -16,6 +16,7 @@ Smooth Plus делается отдельно, с автором оригина�
 Собери панель под себя. Почти всё меняется мышкой, и результат видно сразу.
 
 - 🎨 **7 оформлений стекла:** Стандарт, Жидкое стекло, Серебро, Обсидиан, Северное сияние, Матовый и Хамелеон, который берёт цвета с твоих обоев.
+- 🪟 **9 видов окна настроек:** Матовое стекло, Небо, Море, Точки, Круглый, Как Windows, Зелёный, Игровой и Простой, каждый тёмный и светлый.
 - 💾 **Свои темы.** Настроил, назвал, сохранил, переключаешь одним щелчком.
 - 🧭 **Любая сторона экрана:** сверху, снизу, слева, справа.
 - 🖥️ **Каждый монитор живёт своей жизнью:** своё место, своя тема, свой размер.
@@ -27,6 +28,8 @@ Smooth Plus делается отдельно, с автором оригина�
 ![Семь оформлений и светлая тема](docs/images/plus/themes-ru.png)
 
 ![Окно настроек](docs/images/plus/settings-ru.png)
+
+![Девять видов окна настроек](docs/images/plus/looks-ru.png)
 
 ## 🚀 Крутые фишки
 
@@ -59,7 +62,7 @@ Windows 11, x64.
 
 Панель несколько раз в день спрашивает GitHub, нет ли новой версии, и показывает, что в ней нового. Ставится она только по
 кнопке «Обновить». Скачанный файл сверяется с контрольной суммой, а если новая версия не запустится, вернётся прежняя.
-Выключается в «Настройки» → «О программе».
+Выключается в «Настройки» → «Данные и о программе».
 
 ## Собрать самому
 
@@ -86,6 +89,7 @@ About the original program: [docs/README-smooth-0.5.0.md](docs/README-smooth-0.5
 Build the bar you want. Almost everything is done with the mouse, and you see the result at once.
 
 - 🎨 **7 designs of the glass:** Standard, Liquid glass, Silver, Obsidian, Northern lights, Matte, and Chameleon, which takes its colours from your wallpaper.
+- 🪟 **9 looks for the settings window:** Frosted, Sky, Sea, Dots, Round, Windows, Green, Console and Plain, each of them dark and light.
 - 💾 **Themes of your own.** Set it up, name it, save it, switch with one click.
 - 🧭 **Any side of the screen:** top, bottom, left, right.
 - 🖥️ **Each monitor has a life of its own:** its own place, theme and size.
@@ -97,6 +101,8 @@ Build the bar you want. Almost everything is done with the mouse, and you see th
 ![Seven designs and the light theme](docs/images/plus/themes-en.png)
 
 ![The settings](docs/images/plus/settings-en.png)
+
+![Nine looks of the settings window](docs/images/plus/looks-en.png)
 
 ## 🚀 Cool things
 
@@ -129,7 +135,7 @@ The file has no paid digital signature, so Windows may warn about an unknown pub
 
 A few times a day the bar asks GitHub whether there is a new version, and shows what is new in it. It is installed only when you
 press "Update now". The downloaded file is compared with its checksum, and if the new version does not start, the one before comes back.
-You can turn this off in Settings → About.
+You can turn this off in Settings → Data and about.
 
 ## Build it yourself
 

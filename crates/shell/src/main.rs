@@ -19,8 +19,10 @@ mod layout;
 mod moving;
 mod overlay;
 mod pick;
+mod pointer;
 mod render;
 mod search;
+mod skin;
 mod state;
 mod surface;
 mod take;
@@ -178,6 +180,9 @@ fn run(first: &str) {
     }
     let var = |k: &str| std::env::var(k).ok();
     let hands_off = var("SMOOTH_TEST").is_some();
+    if !hands_off {
+        pointer::start();
+    }
     let cfg_path = util::data_dir().join("config.toml");
     // A brand-new profile with no config.toml opens in safe "Try first" mode beside the Windows taskbar.
     // Existing users updating already have config.toml, so they never see the trial prompt.
@@ -195,6 +200,7 @@ fn run(first: &str) {
     }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
+        pointer::emergency_release();
         // A panic payload can contain a notification or clipboard text.
         let at = p.location().map(|loc| loc.to_string()).unwrap_or_default();
         guard::record(std::process::id(), &format!("Panic at {at}\n{}", std::backtrace::Backtrace::force_capture()));

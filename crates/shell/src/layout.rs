@@ -332,17 +332,9 @@ pub fn desk(st: &State, ctx: Ctx, s: (f32, f32), by: (f32, f32)) -> Rect {
     rect(hold(m.x, by.0, pad(Edge::Left), ctx.w - s.0 - pad(Edge::Right)), hold(m.y, by.1, pad(Edge::Top), ctx.h - s.1 - pad(Edge::Bottom)), s.0, s.1)
 }
 
-/// Clamp the whole open drawer, retaining the usual drag origin on the
-/// folded rail. Include the same space before and after the pointer enters.
+/// The two panes move as one window, with a fixed gutter.
 pub fn settings_desk(st: &State, ctx: Ctx, s: (f32, f32), by: (f32, f32)) -> Rect {
-    use crate::views::settings;
-    let zoom = settings::fit(st, ctx).2;
-    let extra = settings::reach(s.0 / zoom) * zoom;
-    let open = (s.0 + extra, s.1);
-    let dx = middle(ctx, s).x - middle(ctx, open).x - extra;
-    let mut r = desk(st, ctx, open, (by.0 + dx, by.1));
-    r.cut_left(extra);
-    r
+    desk(st, ctx, s, by)
 }
 
 /// Physical pixels on the virtual desktop. Keep the point in the title
@@ -465,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn open_drawer_fits_even_after_dragging_to_an_edge() {
+    fn settings_fit_even_after_dragging_to_an_edge() {
         use crate::views::settings;
         for (w, h) in [(640.0, 480.0), (800.0, 600.0), (1097.0, 617.0), (1152.0, 864.0), (1920.0, 1080.0)] {
             let (mut ctx, mut st) = screen(w, h);
@@ -476,11 +468,12 @@ mod tests {
                     let (width, height, zoom) = settings::fit(&st, ctx);
                     for by in [(0.0, 0.0), (-1e4, -1e4), (1e4, 1e4)] {
                         let r = settings_desk(&st, ctx, (width, height), by);
-                        let left = r.x - settings::reach(width / zoom) * zoom;
+                        let left = r.x;
                         let pad = |e| MARGIN + if e == edge { strip(ctx) } else { 0.0 };
                         assert!(left >= pad(Edge::Left) - 0.51 && r.right() <= w - pad(Edge::Right) + 0.51, "{r:?} {edge:?}");
                         assert!(r.y >= pad(Edge::Top) - 0.51 && r.bottom() <= h - pad(Edge::Bottom) + 0.51);
-                        assert!(left + settings::EXPANDED * zoom < r.x + settings::inset(width / zoom) * zoom);
+                        assert!(settings::nav_width(width / zoom, height / zoom) < settings::inset(width / zoom, height / zoom));
+                        assert!(width / zoom >= 775.99 && height / zoom >= 509.99);
                     }
                 }
             }

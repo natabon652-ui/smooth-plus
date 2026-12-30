@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiscordKind {
     Classic,
+    /// The Rust client (Phoenix), development or official build.
     Development,
 }
 
@@ -59,10 +60,21 @@ fn discord_guid(guid: u128) -> Option<DiscordKind> {
     classic.then_some(DiscordKind::Classic)
 }
 
-fn discord_exe(path: &str) -> Option<DiscordKind> {
-    let name = std::path::Path::new(path).file_name()?.to_str()?.to_ascii_lowercase();
+/// Which Discord client an executable belongs to.
+/// `Discord.exe`, `DiscordPTB.exe`, and `DiscordCanary.exe` directly inside a folder
+/// whose name starts with `phoenix-` (any case) are `Development` (the Rust client
+/// (Phoenix), development or official build); elsewhere they are `Classic`.
+/// `DiscordDevelopment.exe` is always `Development`.
+pub fn discord_kind(path: &str) -> Option<DiscordKind> {
+    let p = std::path::Path::new(path);
+    let name = p.file_name()?.to_str()?.to_ascii_lowercase();
+    let phoenix = p
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with("phoenix-"));
     match name.as_str() {
-        "discord.exe" | "discordptb.exe" | "discordcanary.exe" => Some(DiscordKind::Classic),
+        "discord.exe" | "discordptb.exe" | "discordcanary.exe" => Some(if phoenix { DiscordKind::Development } else { DiscordKind::Classic }),
         "discorddevelopment.exe" => Some(DiscordKind::Development),
         _ => None,
     }
@@ -70,6 +82,15 @@ fn discord_exe(path: &str) -> Option<DiscordKind> {
 
 impl Icon {
     fn discord_owner(&self) -> Option<(u32, DiscordKind)> {
+        self.discord_owner_with(owner_pid, crate::util::process_path, |pid| crate::wins::has_visible_class(pid, "Zed::Window"))
+    }
+
+    fn discord_owner_with(
+        &self,
+        pid_of: impl FnOnce(&Icon) -> u32,
+        path_of: impl FnOnce(u32) -> Option<String>,
+        has_zed: impl FnOnce(u32) -> bool,
+    ) -> Option<(u32, DiscordKind)> {
         let known = discord_guid(self.guid);
         let fallback = if self.guid == 0 {
             match self.pin_key.split(':').nth(1) {
@@ -83,9 +104,13 @@ impl Icon {
         if known.is_none() && fallback.is_none() {
             return None;
         }
-        let pid = owner_pid(self);
-        if let Some(path) = crate::util::process_path(pid) {
-            return discord_exe(&path).map(|kind| (pid, kind));
+        let pid = pid_of(self);
+        if let Some(path) = path_of(pid) {
+            return match discord_kind(&path) {
+                Some(DiscordKind::Classic) if has_zed(pid) => Some(DiscordKind::Development),
+                other => other,
+            }
+            .map(|kind| (pid, kind));
         }
         known.filter(|_| pid != 0).map(|kind| (pid, kind))
     }
@@ -310,6 +335,71 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
     }
 }
 
+/// Programs tell of a badge only when it changes, so the bar hands them on to itself when it starts again.
+fn badges_file() -> std::path::PathBuf {
+    crate::util::data_dir().join("badges.bin")
+}
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+/// The time, then for each badge: window, process, size and picture. Progress is out of date at once, so it is left out.
+fn pack_badges(marks: &[Mark], now: u64, pid: impl Fn(isize) -> u32) -> Vec<u8> {
+    let mut out = now.to_le_bytes().to_vec();
+    for (m, b) in marks.iter().filter_map(|m| Some((m, m.badge.as_ref()?))) {
+        out.extend((m.hwnd as i64).to_le_bytes());
+        [pid(m.hwnd), b.w, b.h].iter().for_each(|v| out.extend(v.to_le_bytes()));
+        out.extend(&b.bgra);
+    }
+    out
+}
+/// Only from a moment ago, and only for windows that are still there and of the same process.
+fn unpack_badges(data: &[u8], now: u64, pid: impl Fn(isize) -> u32) -> Vec<Mark> {
+    fn take<const N: usize>(d: &mut &[u8]) -> Option<[u8; N]> {
+        let (a, rest) = d.split_first_chunk::<N>()?;
+        *d = rest;
+        Some(*a)
+    }
+    let (mut d, mut out) = (data, vec![]);
+    let Some(then) = take::<8>(&mut d).map(u64::from_le_bytes) else { return out };
+    if now.abs_diff(then) > 60 {
+        return out;
+    }
+    while let Some(h) = take::<8>(&mut d) {
+        let hwnd = i64::from_le_bytes(h) as isize;
+        let Some([p, w, h]) = (|| Some([take::<4>(&mut d)?, take::<4>(&mut d)?, take::<4>(&mut d)?].map(u32::from_le_bytes)))() else { break };
+        let size = w as usize * h as usize * 4;
+        if !(1..=256).contains(&w) || !(1..=256).contains(&h) || d.len() < size {
+            break;
+        }
+        let (bgra, rest) = d.split_at(size);
+        d = rest;
+        if p != 0 && pid(hwnd) == p {
+            out.push(Mark { hwnd, progress: None, badge: Some(std::sync::Arc::new(Pixels { w, h, bgra: bgra.to_vec() })) });
+        }
+    }
+    out
+}
+
+#[test]
+fn badges_outlive_a_restart_of_the_bar() {
+    let badge = |v: u8| Some(std::sync::Arc::new(Pixels { w: 2, h: 3, bgra: vec![v; 24] }));
+    let marks = [
+        Mark { hwnd: 5, progress: Some(Progress::Busy), badge: badge(7) },
+        Mark { hwnd: 6, progress: Some(Progress::Going(0.5)), badge: None },
+        Mark { hwnd: 8, progress: None, badge: badge(9) },
+    ];
+    let data = pack_badges(&marks, 1000, |h| h as u32 * 10);
+    let same = |h: isize| h as u32 * 10;
+    assert_eq!(unpack_badges(&data, 1003, same), [Mark { hwnd: 5, progress: None, badge: badge(7) }, Mark { hwnd: 8, progress: None, badge: badge(9) }]);
+    // The window went, or its number belongs to another program now.
+    assert_eq!(unpack_badges(&data, 1003, |h| if h == 5 { 0 } else { 80 }).len(), 1);
+    assert_eq!(unpack_badges(&data, 1003, |_| 1).len(), 0);
+    // Too old to be believed, cut off, or empty.
+    assert!(unpack_badges(&data, 1100, same).is_empty());
+    assert_eq!(unpack_badges(&data[..data.len() - 1], 1003, same).len(), 1);
+    assert!(unpack_badges(&[], 1003, same).is_empty());
+}
+
 struct Host {
     icons: Vec<Icon>,
     marks: Vec<Mark>,
@@ -496,7 +586,11 @@ pub fn start(post: Post<Event>) {
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
-        HOST.set(Some(Host { icons: vec![], marks: vec![], post }));
+        let kept = std::fs::read(badges_file()).map(|d| unpack_badges(&d, unix_now(), |h| crate::wins::pid(hwnd(h)))).unwrap_or_default();
+        if !kept.is_empty() {
+            post(Event::Marks(kept.clone()));
+        }
+        HOST.set(Some(Host { icons: vec![], marks: kept, post }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
         // Programs look for the notification area inside.
         let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
@@ -516,6 +610,11 @@ pub fn start(post: Post<Event>) {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
         }
+        HOST.with_borrow(|host| {
+            if let Some(host) = host {
+                let _ = std::fs::write(badges_file(), pack_badges(&host.marks, unix_now(), |h| crate::wins::pid(hwnd(h))));
+            }
+        });
         WINDOW.store(0, Relaxed);
         HOST.with_borrow(|host| {
             if let Some(host) = host {
@@ -697,10 +796,45 @@ mod tests {
         assert_eq!(discord_guid(raw(0xd9c5e1da_d4ab_424f_97cf_00c2ce9bec67)), Some(DiscordKind::Classic));
         assert_eq!(discord_guid(raw(0x38ab0780_3d94_4c5a_bfce_32d2f0311417)), Some(DiscordKind::Development));
         assert_eq!(discord_guid(raw(0x11111111_2222_3333_4444_555555555555)), None);
-        assert_eq!(discord_exe(r"C:\Discord\app-1.0\Discord.exe"), Some(DiscordKind::Classic));
-        assert_eq!(discord_exe(r"C:\DiscordPTB\DiscordPTB.exe"), Some(DiscordKind::Classic));
-        assert_eq!(discord_exe(r"C:\DiscordCanary\DiscordCanary.exe"), Some(DiscordKind::Classic));
-        assert_eq!(discord_exe(r"C:\DiscordPhoenix\DiscordDevelopment.exe"), Some(DiscordKind::Development));
-        assert_eq!(discord_exe(r"C:\Other\NotDiscord.exe"), None);
+        assert_eq!(discord_kind(r"C:\Discord\app-1.0\Discord.exe"), Some(DiscordKind::Classic));
+        assert_eq!(discord_kind(r"C:\DiscordPTB\DiscordPTB.exe"), Some(DiscordKind::Classic));
+        assert_eq!(discord_kind(r"C:\DiscordCanary\DiscordCanary.exe"), Some(DiscordKind::Classic));
+        assert_eq!(discord_kind(r"C:\Users\u\AppData\Local\Discord\phoenix-2.0.102170\Discord.exe"), Some(DiscordKind::Development));
+        assert_eq!(discord_kind(r"C:\DiscordPTB\Phoenix-2.0\DiscordPTB.exe"), Some(DiscordKind::Development));
+        assert_eq!(discord_kind(r"C:\DiscordCanary\PHOENIX-2.0\DiscordCanary.exe"), Some(DiscordKind::Development));
+        assert_eq!(discord_kind(r"C:\Discord\phoenix-2.0\sub\Discord.exe"), Some(DiscordKind::Classic));
+        assert_eq!(discord_kind(r"C:\Discord\phoenix_2.0\Discord.exe"), Some(DiscordKind::Classic));
+        assert_eq!(discord_kind(r"C:\DiscordPhoenix\DiscordDevelopment.exe"), Some(DiscordKind::Development));
+        assert_eq!(discord_kind(r"C:\Other\NotDiscord.exe"), None);
+        assert_eq!(discord_kind(r"C:\Discord\phoenix-2.0\NotDiscord.exe"), None);
+
+        // Path wins over Classic GUID, and a visible Zed::Window promotes Classic paths.
+        let classic_guid = raw(0x699e423d_73da_42ba_b94e_881ff8672467);
+        let icon = Icon { guid: classic_guid, ..Default::default() };
+        assert_eq!(
+            icon.discord_owner_with(|_| 42, |_| Some(r"C:\Discord\phoenix-2.0.102170\Discord.exe".into()), |_| false),
+            Some((42, DiscordKind::Development)),
+        );
+        assert_eq!(
+            icon.discord_owner_with(|_| 42, |_| Some(r"C:\Discord\app-1.0.9275\Discord.exe".into()), |_| false),
+            Some((42, DiscordKind::Classic)),
+        );
+        assert_eq!(
+            icon.discord_owner_with(|_| 42, |_| Some(r"C:\Discord\app-1.0.9275\Discord.exe".into()), |_| true),
+            Some((42, DiscordKind::Development)),
+        );
+        assert_eq!(
+            icon.discord_owner_with(|_| 42, |_| Some(r"C:\Program Files\Zed\Zed.exe".into()), |_| true),
+            None,
+        );
+        assert_eq!(
+            icon.discord_owner_with(|_| 42, |_| None, |_| false),
+            Some((42, DiscordKind::Classic)),
+        );
+        let by_pin = Icon { guid: 0, pin_key: "app:discord:1".into(), ..Default::default() };
+        assert_eq!(
+            by_pin.discord_owner_with(|_| 42, |_| Some(r"C:\Discord\phoenix-2.0.102170\Discord.exe".into()), |_| false),
+            Some((42, DiscordKind::Development)),
+        );
     }
 }

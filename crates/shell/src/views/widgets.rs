@@ -289,7 +289,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 let icon_r = rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0);
                 ui.tile(&t.id, icon_r);
                 if let Some(m) = &mark {
-                    draw_icon_mark(ui.p, &c, m, icon_r, mark_badge_rect(icon_r, ui.p.scale, 1.0, None));
+                    let dot = m.badge.as_deref().is_some_and(badge_is_dot);
+                    draw_icon_mark(ui.p, &c, m, icon_r, mark_badge_rect(icon_r, ui.p.scale, 1.0, dot, None));
                 }
                 ui.center(&name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 400, c.text);
                 if !t.windows.is_empty() {
@@ -894,7 +895,7 @@ mod tests {
     fn example() -> State {
         let mut st = State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None });
         st.owner.insert(1, "Player".into());
-        st.wins.push(Win { hwnd: 1, title: "Other.exe".into(), aumid: "Player.Id".into(), exe: r"C:\Apps\Player.exe".into(), pid: 1, minimized: false, monitor: 1 });
+        st.wins.push(Win { hwnd: 1, title: "Other.exe".into(), aumid: "Player.Id".into(), exe: r"C:\Apps\Player.exe".into(), pid: 1, class: String::new(), minimized: false, monitor: 1 });
         for (key, app) in [(1, "Other.exe"), (2, "player.EXE")] {
             st.players.push(Player { key, app: app.into(), playing: key == 1, can_play_pause: true, can_prev: false, can_next: false });
         }
