@@ -580,6 +580,7 @@ pub struct Look {
     pub tint: f32,
     /// `#rrggbb`; empty follows the wallpaper.
     pub accent: String,
+    pub colour_glass: bool,
     pub font: String,
     pub style: MotionStyle,
     pub speed: MotionSpeed,
@@ -606,6 +607,8 @@ pub struct SavedTheme {
     glass: Glass,
     tint: f32,
     accent: String,
+    #[serde(default)]
+    colour_glass: bool,
     round: f32,
     shadow: bool,
     shadow_soft: f32,
@@ -615,6 +618,7 @@ impl SavedTheme {
     pub fn from_look(l: &Look) -> Self {
         Self {
             design: l.design, theme: l.theme, glass: l.glass, tint: l.tint,
+            colour_glass: l.colour_glass,
             accent: l.accent.clone(), round: l.round, shadow: l.shadow, shadow_soft: l.shadow_soft,
         }
     }
@@ -625,6 +629,7 @@ impl SavedTheme {
         l.glass = self.glass;
         l.tint = self.tint;
         l.accent.clone_from(&self.accent);
+        l.colour_glass = self.colour_glass;
         l.round = self.round;
         l.shadow = self.shadow;
         l.shadow_soft = self.shadow_soft;
@@ -794,6 +799,10 @@ impl MotionStyle {
     }
 }
 impl Look {
+    pub fn accent_locked(&self) -> bool {
+        self.design == Design::Chameleon && !self.colour_glass
+    }
+
     pub const PACE: (f32, f32) = (0.5, 2.0);
     pub const BOUNCE: (f32, f32) = (0.0, 1.5);
     pub fn pace(&self) -> f32 {
@@ -962,6 +971,7 @@ impl Default for Look {
             glass: Glass::Live,
             tint: 0.62,
             accent: String::new(),
+            colour_glass: false,
             font: String::new(),
             style: MotionStyle::Springy,
             speed: MotionSpeed::Normal,
@@ -1443,6 +1453,29 @@ mod tests {
         let (restored, _) = crate::backup::read(&file).unwrap();
         assert_eq!(restored.feeds, cfg.feeds);
         assert!(!restored.feeds.recognizes_shots());
+    }
+
+    #[test]
+    fn glass_colour_follows_saved_themes_and_screen_overrides() {
+        let mut cfg = Config::parse("[look]\naccent = 'windows'\n[themes.Old]\ndesign = 'silver'\ntheme = 'light'\nglass = 'live'\ntint = 0.8\naccent = '#654321'\nround = 0.4\nshadow = true\nshadow_soft = 0.7");
+        assert!(!cfg.look.colour_glass && cfg.look.accent == "windows");
+        cfg.look.colour_glass = true;
+        assert!(cfg.save_theme("New"));
+        cfg.themes["Old"].apply(&mut cfg.look);
+        assert!(!cfg.look.colour_glass && cfg.look.accent == "#654321" && cfg.look.tint == 0.8);
+        cfg.bar.per_screen = true;
+        cfg.edit_screen("one", "One", |s| s.preset = Some("New".into()));
+        let mut restored = Config::parse(&toml::to_string(&cfg).unwrap());
+        assert!(restored.look_for("one").colour_glass && !restored.look_for("two").colour_glass);
+        restored.reset_screen("one");
+        assert!(!restored.look_for("one").colour_glass);
+
+        let mut on = cfg.clone();
+        on.look.colour_glass = true;
+        let mut history = crate::undo::History::<(), ()>::default();
+        history.record((), None, cfg.clone(), on.clone(), std::time::Instant::now());
+        assert_eq!(history.undo(&on).unwrap().0, cfg);
+        assert_eq!(history.redo(&cfg).unwrap().0, on);
     }
 
     #[test]

@@ -29,6 +29,7 @@ use windows::Win32::System::WinRT::*;
 
 /// `what out.png [light] [ru] [edge=left] [zoom=1.2] [gap=8] [round=1] [music=small|cover|dots] [record] [album-glass] [scale=1.5] [design=liquid] [skin=frosted] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
 /// picture is used as it is, so that several views can be put back into one scene.
+/// Add `colour=1` to colour the glass with the accent.
 /// For settings-bar, `taskbar-gap` shows the Windows taskbar hint and defaults to `hide=always`.
 /// Add `tip` to show a hover hint in settings.
 /// Use `hide=always|covered|never` to choose the hide mode explicitly.
@@ -292,6 +293,7 @@ pub fn run(args: &[String]) -> Result<()> {
         st.cfg.bar.scale = number("zoom", st.cfg.bar.scale);
         st.cfg.bar.gap = number("gap", st.cfg.bar.gap);
         st.cfg.look.round = number("round", st.cfg.look.round);
+        st.cfg.look.colour_glass = has("colour=1");
         gfx.shared.set_corners(st.cfg.look.round);
         st.cfg.look.design = val("design").and_then(|d| Design::ALL.into_iter().find(|x| format!("{x:?}").to_lowercase() == d)).unwrap_or_default();
         if let Some(skin) = val("skin").and_then(smooth_core::config::SettingsSkin::parse) {

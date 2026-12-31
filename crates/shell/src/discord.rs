@@ -3,6 +3,7 @@
 //! adds a lightweight background UIA poller when its process is present.
 mod controls;
 mod signs;
+mod timing;
 
 pub use controls::{windows, Button, TreeState};
 pub use signs::Sign;
@@ -23,6 +24,8 @@ const GRACE: Duration = Duration::from_millis(1500);
 const ACK: Duration = Duration::from_secs(2);
 const DEV_POLL: Duration = Duration::from_secs(3);
 const DEV_POLL_GAME: Duration = Duration::from_secs(10);
+/// The icon changes at once, the button is found by the next look at the window.
+const JOINING: Duration = Duration::from_secs(12);
 
 struct Frame {
     pid: u32,
@@ -54,6 +57,7 @@ pub struct Discord {
     reader: Option<mpsc::Sender<Frame>>,
     poller: Option<DevPoller>,
     calls: Vec<Call>,
+    memory: timing::Memory,
     dev: HashMap<u32, DevTrack>,
     /// Classic-path Discord processes already observed with a visible `Zed::Window`.
     zed: HashSet<u32>,
@@ -63,6 +67,7 @@ pub struct Discord {
 
 struct Call {
     pid: u32,
+    created: Option<u64>,
     kind: DiscordKind,
     since: Instant,
     last: Instant,
@@ -94,7 +99,7 @@ impl Call {
     fn new(pid: u32, kind: DiscordKind, at: Instant, sign: Option<Sign>) -> Call {
         let live = Arc::new(AtomicBool::new(true));
         let exe = util::process_path(pid).unwrap_or_default();
-        Call { pid, kind, since: at, last: at, sign, missing: None, live, busy: false, waiting: None, exe, before: sign, muted: sign == Some(Sign::Muted), queue: VecDeque::new(), seen: None, hold: None }
+        Call { pid, created: timing::created(pid), kind, since: at, last: at, sign, missing: None, live, busy: false, waiting: None, exe, before: sign, muted: sign == Some(Sign::Muted), queue: VecDeque::new(), seen: None, hold: None }
     }
     /// It is there again. Clicks sent to the earlier one count no more.
     fn back(&mut self) {
@@ -140,6 +145,8 @@ fn after(sign: Sign, button: Button, muted: bool) -> Sign {
 #[derive(Default)]
 struct DevTrack {
     tray: Option<(Instant, Option<Sign>)>,
+    // A pre-click icon can still confirm the call, but not the buttons.
+    clicked: Option<Instant>,
     tree: TreeState,
     no_disconnects: u8,
     had_tray: bool,
@@ -208,14 +215,14 @@ fn next_misses(prev: u8, was_in_call: bool, tree: TreeState) -> u8 {
 /// - `Idle`/`Unread` from fallback tray recognition never ends a call while a visible tree shows `rtc-disconnect`
 ///   nor while the window is minimised.
 /// - A visible (non-minimised) window's tree wins over a doubtful tray sign about whether a call is active;
-///   an ongoing call ends when a visible tree reports no `rtc-disconnect` twice in a row.
+///   two misses end an ongoing call only without a recognised call icon.
 /// - A minimised window's tree is stale: it neither starts nor ends a call and provides no mic/audio state.
 pub fn dev_state(was_in_call: bool, tray: Option<Sign>, tree: TreeState, no_disconnects: u8) -> (bool, Option<Sign>) {
     let tray_call = call_sign(tray);
     match tree {
         TreeState::Visible { in_call: true, sign } => (true, tray_call.or(sign)),
         TreeState::Visible { in_call: false, sign } => {
-            if !was_in_call || no_disconnects >= 2 {
+            if !was_in_call || (no_disconnects >= 2 && tray_call.is_none()) {
                 (false, None)
             } else {
                 (true, tray_call.or(sign))
@@ -366,9 +373,15 @@ impl Discord {
     }
 
     pub fn stop(&mut self) {
-        self.stopped = Some(Instant::now());
+        let now = Instant::now();
+        self.stopped = Some(now);
         self.poller = None;
-        self.calls.clear();
+        if self.active() {
+            for c in self.calls.drain(..) {
+                self.memory.remember(&c, now, timing::GAP);
+            }
+            self.save_times(now);
+        }
         self.dev.clear();
         self.zed.clear();
     }
@@ -378,6 +391,11 @@ impl Discord {
     pub fn icons(&mut self, link: &Link, old: &[Icon], new: &[Icon]) {
         let now = Instant::now();
         let zed = &self.zed;
+        for (pid, track) in &mut self.dev {
+            if !new.iter().any(|i| i.discord.is_some_and(|d| d.0 == *pid)) {
+                track.tray = None;
+            }
+        }
         for c in &mut self.calls {
             let in_tray = new.iter().any(|i| i.discord.is_some_and(|d| d.0 == c.pid && kind_for(zed, d.0, d.2) == c.kind));
             if c.kind == DiscordKind::Classic && !in_tray {
@@ -445,7 +463,7 @@ impl Discord {
         for w in wins {
             if w.pid != 0 && w.class == "Zed::Window" && discord_kind(&w.exe).is_some() && self.zed.insert(w.pid) {
                 // Never keep a Classic and a Development call for one pid.
-                self.calls.retain(|c| !(c.pid == w.pid && c.kind == DiscordKind::Classic));
+                self.end_call(w.pid, now, DiscordKind::Classic, Some(timing::GAP));
             }
         }
         self.zed.retain(|pid| {
@@ -481,6 +499,9 @@ impl Discord {
             let had_tray = self.dev.get(&c.pid).is_some_and(|d| d.had_tray);
             let present = if had_tray { in_tray } else { in_tray || in_wins };
             if !present {
+                if let Some(track) = self.dev.get_mut(&c.pid) {
+                    track.tray = None;
+                }
                 c.missing.get_or_insert(now + GRACE);
                 c.live.store(false, Ordering::Release);
             } else if c.missing.take().is_some() {
@@ -526,14 +547,34 @@ impl Discord {
         }
     }
 
+    fn start_call(&mut self, pid: u32, kind: DiscordKind, at: Instant, sign: Option<Sign>) {
+        let mut call = Call::new(pid, kind, at, sign);
+        self.memory.resume(&mut call);
+        self.calls.push(call);
+        self.save_times(Instant::now());
+    }
+
+    fn end_call(&mut self, pid: u32, at: Instant, kind: DiscordKind, gap: Option<Duration>) -> bool {
+        let forgotten = gap.is_none() && self.memory.forget(pid);
+        let index = self.calls.iter().position(|c| c.pid == pid && c.kind == kind);
+        if let Some(i) = index {
+            let c = self.calls.remove(i);
+            if let Some(limit) = gap {
+                self.memory.remember(&c, at, limit);
+            }
+        }
+        if forgotten || index.is_some() {
+            self.save_times(Instant::now());
+        }
+        index.is_some()
+    }
+
     fn observe_classic(&mut self, pid: u32, at: Instant, sign: Option<Sign>) -> bool {
         if self.stopped.is_some_and(|s| at <= s) || self.zed.contains(&pid) {
             return false;
         }
         if matches!(sign, Some(Sign::Idle | Sign::Unread)) {
-            let before = self.calls.len();
-            self.calls.retain(|c| !(c.pid == pid && c.kind == DiscordKind::Classic));
-            before != self.calls.len()
+            self.end_call(pid, at, DiscordKind::Classic, None)
         } else if let Some(c) = self.calls.iter_mut().find(|c| c.pid == pid && c.kind == DiscordKind::Classic) {
             let back = c.missing.take().is_some();
             if back {
@@ -552,18 +593,31 @@ impl Discord {
         } else if sign.is_some() {
             // InvokePattern is also used by unrelated controls in the voice panel.
             // Treat a first muted/deafened tray icon as joining an existing call.
-            self.calls.push(Call::new(pid, DiscordKind::Classic, at, sign));
+            self.start_call(pid, DiscordKind::Classic, at, sign);
             true
         } else {
             false
         }
     }
 
-    fn apply_dev(&mut self, pid: u32, at: Instant, in_call: bool, sign: Option<Sign>) -> bool {
+    fn apply_dev(&mut self, pid: u32, at: Instant, from_icon: bool) -> bool {
+        let kind = DiscordKind::Development;
+        let since = self.calls.iter().find(|c| c.pid == pid && c.kind == kind).map(|c| c.since);
+        let track = &self.dev[&pid];
+        // A tree update cannot start a call from an old icon. Conversely an
+        // icon alone must not resurrect a call from a cached positive tree.
+        let tray = track.tray.filter(|(t, _)| since.map_or(from_icon, |start| *t + JOINING >= start));
+        let status = tray.and_then(|(_, s)| s);
+        let idle = matches!(status, Some(Sign::Idle | Sign::Unread));
+        let (in_call, mut sign) = dev_state(since.is_some(), status, track.tree, track.no_disconnects);
+        if since.is_none() && from_icon && call_sign(status).is_none() {
+            return idle && self.end_call(pid, at, kind, None);
+        }
         if !in_call {
-            let before = self.calls.len();
-            self.calls.retain(|c| !(c.pid == pid && c.kind == DiscordKind::Development));
-            return before != self.calls.len();
+            return self.end_call(pid, at, kind, (!idle).then_some(timing::MISSES));
+        }
+        if tray.is_some_and(|(t, _)| track.clicked.is_some_and(|click| t < click)) {
+            sign = dev_state(true, None, track.tree, track.no_disconnects).1;
         }
         if let Some(c) = self.calls.iter_mut().find(|c| c.pid == pid && c.kind == DiscordKind::Development) {
             c.last = c.last.max(at);
@@ -578,8 +632,8 @@ impl Discord {
             }
             changed
         } else {
-            self.calls.retain(|c| !(c.pid == pid && c.kind == DiscordKind::Classic));
-            self.calls.push(Call::new(pid, DiscordKind::Development, at, sign));
+            self.end_call(pid, at, DiscordKind::Classic, Some(timing::GAP));
+            self.start_call(pid, kind, at, sign);
             true
         }
     }
@@ -588,11 +642,9 @@ impl Discord {
         if self.stopped.is_some_and(|s| at <= s) {
             return false;
         }
-        let was_in_call = self.calls.iter().any(|c| c.pid == pid && c.kind == DiscordKind::Development);
         let track = self.dev.entry(pid).or_default();
         track.had_tray = true;
         track.tray = Some((at, sign));
-        let (in_call, resolved) = dev_state(was_in_call, sign, track.tree, track.no_disconnects);
         let mut recovered = false;
         if let Some(c) = self.calls.iter_mut().find(|c| c.pid == pid && c.kind == DiscordKind::Development) {
             if c.missing.take().is_some() {
@@ -600,7 +652,7 @@ impl Discord {
                 recovered = true;
             }
         }
-        self.apply_dev(pid, at, in_call, resolved) || recovered
+        self.apply_dev(pid, at, true) || recovered
     }
 
     fn observe_dev_tree(&mut self, pid: u32, at: Instant, tree: TreeState) -> bool {
@@ -611,9 +663,7 @@ impl Discord {
         let track = self.dev.entry(pid).or_default();
         track.tree = tree;
         track.no_disconnects = next_misses(track.no_disconnects, was_in_call, tree);
-        let tray_sign = track.tray.and_then(|(_, s)| s);
-        let (in_call, resolved) = dev_state(was_in_call, tray_sign, track.tree, track.no_disconnects);
-        self.apply_dev(pid, at, in_call, resolved)
+        self.apply_dev(pid, at, false)
     }
 
     pub fn toggle(&mut self, link: &Link, button: Button) {
@@ -681,11 +731,11 @@ impl Discord {
                 if self.stopped.is_some_and(|s| at <= s) {
                     return Outcome::default();
                 }
-                let before = self.calls.len();
-                self.calls.retain(|c| !(c.pid == pid && c.kind == DiscordKind::Development));
+                let kind = self.calls.iter().find(|c| c.pid == pid).map_or(DiscordKind::Development, |c| c.kind);
+                let changed = self.end_call(pid, at, kind, None);
                 self.dev.remove(&pid);
                 self.zed.remove(&pid);
-                Outcome { changed: before != self.calls.len(), ..Default::default() }
+                Outcome { changed, ..Default::default() }
             }
             Event::Pressed(live, sent, post_tree) => {
                 let Some(idx) = self.calls.iter().position(|c| Arc::ptr_eq(&live, &c.live) && c.missing.is_none()) else {
@@ -732,16 +782,12 @@ impl Discord {
                     DiscordKind::Development => {
                         c.seen = None;
                         let track = self.dev.entry(pid).or_default();
-                        if track.tray.is_some_and(|(t, _)| t < at) {
-                            track.tray = None;
-                        }
+                        track.clicked = Some(at);
                         if let Some(tree) = post_tree {
                             track.tree = tree;
                             track.no_disconnects = next_misses(track.no_disconnects, true, tree);
                         }
-                        let tray_sign = track.tray.and_then(|(_, s)| s);
-                        let (in_call, resolved) = dev_state(true, tray_sign, track.tree, track.no_disconnects);
-                        let changed = self.apply_dev(pid, Instant::now().max(at), in_call, resolved);
+                        let changed = self.apply_dev(pid, Instant::now().max(at), false);
                         Outcome { changed, ..Default::default() }
                     }
                 }
@@ -756,8 +802,19 @@ impl Discord {
 
     pub fn expire(&mut self, now: Instant) -> bool {
         let before = self.calls.len();
-        self.calls.retain(|c| c.missing.is_none_or(|t| t > now));
+        self.calls.retain(|c| {
+            if let Some(lost) = c.missing.filter(|t| *t <= now) {
+                self.memory.remember(c, lost, timing::GAP);
+                return false;
+            }
+            true
+        });
         let mut changed = self.calls.len() != before;
+        if changed {
+            self.save_times(now);
+        } else {
+            changed = self.maintain(now);
+        }
         for c in &mut self.calls {
             if c.hold.is_some_and(|h| h.0 <= now) {
                 c.hold = None;
@@ -781,6 +838,123 @@ impl Discord {
 mod tests {
     use super::*;
     use Sign::*;
+
+    const HERE: TreeState = TreeState::Visible { in_call: true, sign: Some(Connected) };
+    const MISS: TreeState = TreeState::Visible { in_call: false, sign: None };
+
+    #[test]
+    fn hidden_disconnect_survives_until_the_icon_alone_reports_exit() {
+        let pid = std::process::id();
+        let t = Instant::now();
+        for sign in [Connected, Speaking, Muted, Deafened] {
+            for exit in [Idle, Unread] {
+                let mut d = Discord::default();
+                d.observe_dev_tree(pid, t, HERE);
+                d.observe_dev_icon(pid, t + ACK, Some(sign));
+                d.observe_dev_tree(pid, t + DEV_POLL, MISS);
+                d.observe_dev_tree(pid, t + DEV_POLL * 2, MISS);
+                assert_eq!(d.shown().unwrap().since, t);
+                // poll_dev won't send another identical tree.
+                assert!(d.observe_dev_icon(pid, t + DEV_POLL * 3, Some(exit)));
+                assert!(!d.active());
+                d.observe_dev_icon(pid, t + DEV_POLL * 4, Some(sign));
+                assert!(!d.active());
+                let next = t + DEV_POLL * 4 + JOINING + ACK;
+                d.observe_dev_tree(pid, next, HERE);
+                assert_eq!(d.shown().unwrap().since, next);
+                // The icon predates this new call and cannot keep it alive.
+                d.observe_dev_tree(pid, next + DEV_POLL, MISS);
+                d.observe_dev_tree(pid, next + DEV_POLL * 2, MISS);
+                assert!(!d.active());
+                d.observe_dev_tree(pid, next + DEV_POLL * 3, TreeState::Minimized);
+                assert!(!d.active());
+            }
+        }
+    }
+
+    #[test]
+    fn an_icon_just_before_the_button_belongs_to_the_same_call() {
+        let pid = std::process::id();
+        let t = Instant::now();
+        let mut d = Discord::default();
+        d.observe_dev_tree(pid, t, MISS);
+        d.observe_dev_icon(pid, t + ACK, Some(Connected));
+        assert!(!d.active());
+        let start = t + ACK + DEV_POLL;
+        d.observe_dev_tree(pid, start, HERE);
+        d.observe_dev_tree(pid, start + DEV_POLL, MISS);
+        d.observe_dev_tree(pid, start + DEV_POLL * 2, MISS);
+        assert_eq!(d.shown().unwrap().since, start);
+        d.observe_dev_icon(pid, start + DEV_POLL * 3, Some(Idle));
+        assert!(!d.active());
+    }
+
+    #[test]
+    fn unrecognised_icon_after_two_misses_allows_one_minute() {
+        let pid = std::process::id();
+        let t = Instant::now();
+        for (seconds, resume) in [(60, true), (61, false)] {
+            let mut d = Discord::default();
+            d.observe_dev_icon(pid, t, Some(Connected));
+            d.observe_dev_tree(pid, t + DEV_POLL, MISS);
+            d.observe_dev_tree(pid, t + DEV_POLL * 2, MISS);
+            let lost = t + DEV_POLL * 3;
+            d.observe_dev_icon(pid, lost, None);
+            assert!(!d.active());
+            let back = lost + Duration::from_secs(seconds);
+            d.observe_dev_tree(pid, back, HERE);
+            assert_eq!(d.shown().unwrap().since, if resume { t } else { back });
+        }
+    }
+
+    #[test]
+    fn tray_restart_and_stop_keep_only_the_clock_for_two_minutes() {
+        let (link, _) = Link::new(0);
+        let pid = std::process::id();
+        for observe in [Discord::observe_classic, Discord::observe_dev_icon] {
+            for stop in [false, true] {
+                for (seconds, resume) in [(120, true), (121, false)] {
+                    let mut d = Discord::default();
+                    let t = Instant::now();
+                    observe(&mut d, pid, t, Some(Connected));
+                    let lost = if stop {
+                        d.stop();
+                        d.stopped.unwrap()
+                    } else {
+                        d.icons(&link, &[], &[]);
+                        let deadline = d.deadline(false, t).unwrap();
+                        assert!(d.expire(deadline));
+                        deadline
+                    };
+                    assert!(!d.active());
+                    let back = lost + Duration::from_secs(seconds);
+                    observe(&mut d, pid, back, Some(Muted));
+                    assert_eq!(d.shown().unwrap().since, if resume { t } else { back });
+                    assert_eq!(d.shown().unwrap().sign, Some(Muted));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn definite_exit_during_a_gap_forgets_the_clock() {
+        let pid = std::process::id();
+        for observe in [Discord::observe_classic, Discord::observe_dev_icon] {
+            for exit in [Some(Idle), Some(Unread), None] {
+                let mut d = Discord::default();
+                observe(&mut d, pid, Instant::now(), Some(Connected));
+                d.stop();
+                let at = d.stopped.unwrap() + ACK;
+                if exit.is_some() {
+                    observe(&mut d, pid, at, exit);
+                } else {
+                    d.event(Event::ProcessGone(pid, at), &[], &[]);
+                }
+                observe(&mut d, pid, at + ACK, Some(Connected));
+                assert_eq!(d.shown().unwrap().since, at + ACK);
+            }
+        }
+    }
 
     #[test]
     fn tray_transitions() {
@@ -907,14 +1081,14 @@ mod tests {
             dev_state(false, Some(Connected), TreeState::Visible { in_call: false, sign: Some(Connected) }, 0),
             (false, None),
         );
-        // Active call survives one visible miss, ends on the second consecutive miss.
+        // A recognised current call icon protects even after the second miss.
         assert_eq!(
             dev_state(true, None, TreeState::Visible { in_call: false, sign: Some(Muted) }, 1),
             (true, Some(Muted)),
         );
         assert_eq!(
             dev_state(true, Some(Connected), TreeState::Visible { in_call: false, sign: Some(Connected) }, 2),
-            (false, None),
+            (true, Some(Connected)),
         );
         // Minimised tree never starts a call, never ends an ongoing call, and never supplies mic/audio state.
         assert_eq!(dev_state(false, None, TreeState::Minimized, 0), (false, None));

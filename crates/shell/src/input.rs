@@ -14,6 +14,7 @@ use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item, move_shown};
 use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, util, wins};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -2092,14 +2093,18 @@ impl App {
             Key::Switch(back) => {
                 if self.st.switch.is_empty() {
                     self.windows();
-                    self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
+                    self.switch_all = switch_order(&self.st.wins, &self.activation_history);
                     self.st.switch = self.switch_all.clone();
-                    self.st.selected = 0;
+                    self.st.selected = first_switch_selection(&self.st.switch, self.switch_active(), back);
                     self.st.drafts.remove(&Field::Filter);
                     // A quick press switches at once, without showing anything.
                     self.after(Tick::Switcher, 90);
+                    if !self.st.switch.is_empty() {
+                        self.dirty |= topic::VIEW;
+                    }
+                } else {
+                    self.choose(if back { -1 } else { 1 });
                 }
-                self.choose(if back { -1 } else { 1 });
             }
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
             Key::SwitchDone => {
@@ -2417,6 +2422,22 @@ impl App {
     }
 }
 
+fn switch_order(windows: &[wins::Win], history: &[isize]) -> Vec<isize> {
+    let handles = windows.iter().map(|w| w.hwnd);
+    let mut remaining: HashSet<_> = handles.clone().collect();
+    history.iter().copied().chain(handles).filter(|h| remaining.remove(h)).collect()
+}
+
+fn first_switch_selection(windows: &[isize], active: isize, back: bool) -> usize {
+    let last = windows.len().saturating_sub(1);
+    match (windows.iter().position(|&h| h == active), back) {
+        (Some(i), false) if i < last => i + 1,
+        (Some(i), true) if i > 0 => i - 1,
+        (_, true) => last,
+        _ => 0,
+    }
+}
+
 fn wheel_steps(turned: &mut i32, target: &mut Option<String>, now: Option<&str>, delta: i32) -> i32 {
     if target.as_deref() != now {
         *turned = 0;
@@ -2495,6 +2516,42 @@ mod tests {
         assert!(pointer_moved(&mut origin, (505, 300)));
         assert_eq!(origin, None);
         assert!(pointer_moved(&mut origin, (500, 300)));
+    }
+
+    #[test]
+    fn switch_order_uses_recency_before_window_stacking() {
+        let window = |hwnd, minimized| wins::Win {
+            hwnd,
+            minimized,
+            title: String::new(),
+            aumid: String::new(),
+            exe: String::new(),
+            pid: 0,
+            class: String::new(),
+            monitor: 0,
+        };
+        // The topmost window is first in the enumeration and the minimized one is last.
+        let windows = [window(3, false), window(1, false), window(5, false), window(4, false), window(2, true)];
+        assert_eq!(switch_order(&windows, &[1, 2, 3]), [1, 2, 3, 5, 4]);
+        assert_eq!(switch_order(&windows, &[1, 2, 99, 2, 3]), [1, 2, 3, 5, 4]);
+    }
+
+    #[test]
+    fn first_switch_selection_steps_from_the_active_window_or_starts_at_an_end() {
+        let windows = [1, 2, 3];
+        assert_eq!(first_switch_selection(&windows, 1, false), 1);
+        assert_eq!(first_switch_selection(&windows, 1, true), 2);
+        assert_eq!(first_switch_selection(&windows, 99, false), 0);
+        assert_eq!(first_switch_selection(&windows, 99, true), 2);
+    }
+
+    #[test]
+    fn first_switch_selection_handles_one_or_no_windows() {
+        for back in [false, true] {
+            assert_eq!(first_switch_selection(&[1], 1, back), 0);
+            assert_eq!(first_switch_selection(&[1], 0, back), 0);
+            assert_eq!(first_switch_selection(&[], 0, back), 0);
+        }
     }
 
     #[test]

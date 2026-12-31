@@ -223,6 +223,74 @@ impl Palette {
         };
         p.legible()
     }
+
+    /// Colour the glass itself. Keep each design's opacity curve, reflections and edge geometry.
+    pub fn coloured(design: Design, dark: bool, accent: Color, strength: f32) -> Palette {
+        let dark = design.dark(dark);
+        let t = (strength.clamp(0.3, 0.95) - 0.3) / 0.65;
+        let (h, s, _) = accent.hsl();
+        let sat = (s * 1.1).min(0.68);
+        let shade = |offset, lightness| Color::from_hsl(h + offset, sat, lightness);
+        // Chameleon's existing sheen and rim follow this pair instead of the wallpaper.
+        let mut p = Self::of(design, dark, accent, [shade(0.0, 0.5), shade(26.0, 0.5)], strength);
+        if let Some(lights) = &mut p.finish.drift {
+            // Softer in the dark theme where two lights can meet behind white text.
+            for (light, offset) in lights.iter_mut().zip([-36.0, 0.0, 36.0]) {
+                let c = shade(offset, if dark { 0.39 } else { 0.72 });
+                *light = c.alpha(light.a * if dark { 0.75 } else { 1.0 });
+            }
+            for ((_, line), c) in p.finish.rim.stops.iter_mut().zip([lights[0], lights[1], lights[2], lights[0]]) {
+                *line = c.alpha(line.a);
+            }
+        }
+
+        // Lightness at the top, bottom and on solid backgrounds, then how much colour to keep.
+        let (top, bottom, solid, colour) = match (design, dark) {
+            (Design::Standard, true) => (0.21, 0.14, 0.17, 0.88),
+            (Design::Standard, false) => (0.85, 0.77, 0.82, 0.88),
+            (Design::Liquid, true) => (0.19, 0.11, 0.15, 1.0),
+            (Design::Liquid, false) => (0.89, 0.76, 0.84, 1.0),
+            (Design::Silver, true) => (0.26, 0.14, 0.20, 0.56),
+            (Design::Silver, false) => (0.91, 0.69, 0.81, 0.56),
+            (Design::Obsidian, _) => (0.13, 0.05, 0.09, 1.0),
+            (Design::Aurora, true) => (0.16, 0.09, 0.13, 0.90),
+            (Design::Aurora, false) => (0.90, 0.81, 0.86, 0.90),
+            (Design::Matte, true) => (0.19, 0.19, 0.19, 0.47),
+            (Design::Matte, false) => (0.84, 0.84, 0.84, 0.47),
+            (Design::Chameleon, true) => (0.19, 0.11, 0.15, 0.95),
+            (Design::Chameleon, false) => (0.88, 0.76, 0.83, 0.95),
+        };
+        let neighbour = if design == Design::Chameleon { 26.0 } else { 0.0 };
+        // The tint slider also deepens the colour where opacity is limited by readability.
+        let face = |offset, l| {
+            let depth = 0.8 + 0.2 * t;
+            let lightness = if dark { l * depth } else { 1.0 - (1.0 - l) * depth };
+            Color::from_hsl(h + offset, sat * colour, lightness)
+        };
+        p.tint = (face(0.0, top).alpha(p.tint.0.a), face(neighbour, bottom).alpha(p.tint.1.a));
+        p.solid = face(0.0, solid);
+
+        // Only cover more of the backdrop if the text needs it. Search for the smallest
+        // correction at text positions, leaving the bright reflections at the edges alone.
+        let behind = rgb(if dark { 0xe6e6e6 } else { 0x101010 });
+        let readable = |p: &Palette| p.contrast_over(&[behind], &[0.2, 0.35, 0.5, 0.65, 0.8]) >= 4.05;
+        if !readable(&p) {
+            let (a, b) = (p.tint.0.a, p.tint.1.a);
+            let cover = |p: &mut Palette, k: f32| {
+                p.tint.0.a = a + (1.0 - a) * k;
+                p.tint.1.a = b + (1.0 - b) * k;
+            };
+            let (mut low, mut high) = (0.0, 1.0);
+            for _ in 0..9 {
+                let mid = (low + high) * 0.5;
+                cover(&mut p, mid);
+                if readable(&p) { high = mid; } else { low = mid; }
+            }
+            cover(&mut p, high);
+        }
+        p.legible()
+    }
+
     /// The accent is made for the usual glass. On glass that is lighter or darker it gives way as far as it must.
     fn legible(mut self) -> Palette {
         let mut face = rgb(if self.dark { 0x505050 } else { 0xa8a8a8 }).mix(self.tint.0.mix(self.tint.1, 0.5).alpha(1.0), (self.tint.0.a + self.tint.1.a) / 2.0);
@@ -244,6 +312,10 @@ impl Palette {
     /// Minimum WCAG contrast ratio of `self.text` across the glass face over both pure white and
     /// pure black backgrounds, as well as the opaque fallback.
     pub fn worst_text_contrast(&self) -> f32 {
+        self.contrast_over(&[Color::WHITE, Color::BLACK], &[0.0, 0.2, 0.35, 0.5, 0.65, 0.8, 1.0])
+    }
+
+    fn contrast_over(&self, backgrounds: &[Color], positions: &[f32]) -> f32 {
         let over = |top: Color, below: Color| below.mix(top, top.a).alpha(1.0);
         let at = |s: &Slope<6>, u: f32| {
             let i = s.stops.iter().rposition(|x| x.0 <= u).unwrap_or(0).min(4);
@@ -251,8 +323,8 @@ impl Palette {
             a.1.mix(b.1, ((u - a.0) / (b.0 - a.0).max(1e-4)).clamp(0.0, 1.0))
         };
         let mut worst = self.text.contrast(self.solid);
-        for behind in [Color::WHITE, Color::BLACK] {
-            for u in [0.0, 0.2, 0.35, 0.5, 0.65, 0.8, 1.0] {
+        for &behind in backgrounds {
+            for &u in positions {
                 let mut face = over(self.tint.0.mix(self.tint.1, u), behind);
                 for l in self.finish.drift.iter().flatten().take(2) {
                     face = over(l.alpha(l.a * 0.6), face);
@@ -377,6 +449,58 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn coloured_glass_keeps_text_readable_across_the_tint_range() {
+        for design in Design::ALL {
+            for dark in [false, true] {
+                for h in (0..360).step_by(30) {
+                    let c = vivid(Color::from_hsl(h as f32, 0.9, 0.5));
+                    for strength in [0.3, 0.62, 0.95] {
+                        let p = Palette::coloured(design, dark, c, strength);
+                        assert_eq!(p.dark, design.dark(dark));
+                        assert!(p.text.contrast(p.solid) > 7.0);
+                        assert!(p.on_accent.contrast(p.accent) > 3.0);
+                        let behind = if p.dark { rgb(0xe6e6e6) } else { rgb(0x101010) };
+                        for t in [0.2, 0.35, 0.5, 0.65, 0.8] {
+                            let mut face = over(p.tint.0.mix(p.tint.1, t), behind);
+                            for l in p.finish.drift.iter().flatten().take(2) {
+                                face = over(l.alpha(l.a * 0.6), face);
+                            }
+                            let contrast = p.text.contrast(over(at(&p.finish.sheen, t), face));
+                            assert!(contrast > 4.0, "{design:?} dark {dark} hue {h} strength {strength} at {t}: {contrast}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coloured_finishes_keep_their_character_and_grey_stays_neutral() {
+        let accent = rgb(0xf472b6);
+        for dark in [false, true] {
+            let clear = Design::ALL.map(|d| Palette::coloured(d, dark, accent, 0.3));
+            for (i, d) in Design::ALL.into_iter().enumerate() {
+                let p = clear[i];
+                assert!(clear[..i].iter().all(|other| other.finish != p.finish && other.tint != p.tint));
+                assert!(p.tint.0.a < Palette::coloured(d, dark, accent, 0.95).tint.0.a);
+                assert_eq!(p.finish.bevel.is_some(), d == Design::Liquid);
+                assert_eq!(p.finish.drift.is_some(), d == Design::Aurora);
+                for c in [p.tint.0, p.tint.1, p.solid] {
+                    assert!(c.hsl().1 > 0.25, "{d:?} at minimum tint");
+                }
+                let grey = Palette::coloured(d, dark, rgb(0x808080), 0.62);
+                for c in [grey.tint.0, grey.tint.1, grey.solid].iter()
+                    .chain(grey.finish.drift.iter().flatten())
+                    .chain(grey.finish.rim.stops.iter().map(|s| &s.1))
+                    .chain(grey.finish.sheen.stops.iter().map(|s| &s.1))
+                {
+                    assert!(c.hsl().1 < 0.001, "{d:?} {c:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_usual_look_is_what_it_was() {
         let c = rgb(0x7aa2f7);

@@ -856,7 +856,8 @@ fn settings_reverse_in_place_and_skip_motion_when_reduced() -> Result<()> {
 
         if !reduced {
             st.cfg.look.shadow = true;
-            let big = rect(0.0, 0.0, settings::W, settings::H);
+            // Tall enough for the closed page, too low for the open one.
+            let big = rect(0.0, 0.0, settings::W, settings::H + 40.0);
             let ctx = Ctx { w: 1280.0, h: 800.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
             let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
             let mut wide = Surface::new(&cx, &style, (ctx.w, ctx.h), &colors, big, (0.5, 0.5), 0.0)?;

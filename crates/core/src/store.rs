@@ -57,6 +57,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// A Discord call noticed by the bar. Process creation is a Windows FILETIME.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct KeptCall {
+    pub pid: u32,
+    pub created: u64,
+    pub since_ms: u64,
+    pub seen_ms: u64,
+}
+
 /// A timer that outlives a restart of the program.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

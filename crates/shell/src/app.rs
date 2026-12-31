@@ -583,6 +583,8 @@ pub struct App {
     asking: u32,
     pub switch_generation: u64,
     pub switch_all: Vec<isize>,
+    /// Window activations, newest first.
+    pub(crate) activation_history: Vec<isize>,
     /// When something was last chosen or switched.
     pub acted: Option<Instant>,
     /// When "Show desktop" last minimised windows, so transient focus hops do not clear it.
@@ -630,6 +632,13 @@ fn note_apps(apps: &[os::apps::App]) -> Vec<(String, u64)> {
     seen.fresh(now)
 }
 
+fn remember_activation(history: &mut Vec<isize>, h: isize) {
+    if history.first() != Some(&h) {
+        history.retain(|&window| window != h);
+        history.insert(0, h);
+    }
+}
+
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
@@ -643,6 +652,9 @@ impl App {
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
         st.trial = run.trial;
+        if !cfg!(test) && !run.trial && !run.hands_off {
+            st.discord.restore(file("discord_call.json"));
+        }
         st.rights = os::helper::rights();
         st.elevated = os::helper::elevated();
         st.first_launch = run.first_launch;
@@ -766,6 +778,7 @@ impl App {
             asking: 0,
             switch_generation: 0,
             switch_all: vec![],
+            activation_history: vec![],
             acted: None,
             desktop_at: None,
             pasting: None,
@@ -1303,6 +1316,11 @@ impl App {
         match t {
             Tick::Minute => {
                 self.look_at_clocks();
+                // The Discord second hand sleeps while the island is hidden.
+                if self.st.discord.maintain(Instant::now()) {
+                    self.dirty |= topic::DISCORD;
+                    self.drop_call_preview();
+                }
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
@@ -1976,9 +1994,29 @@ impl App {
             self.close_menu();
         }
     }
+    fn listed_foreground(&self, foreground: isize, root: isize) -> Option<isize> {
+        [foreground, root].into_iter().find(|&h| h != 0 && self.st.wins.iter().any(|w| w.hwnd == h))
+    }
+
+    pub(crate) fn switch_active(&self) -> isize {
+        let foreground = wins::foreground();
+        let root = wins::root_owner(foreground);
+        if self.screens.iter().any(|s| s.owns_overlay(foreground) || s.owns_overlay(root)) {
+            self.st.active
+        } else {
+            self.listed_foreground(foreground, root).unwrap_or(0)
+        }
+    }
+
     /// Another window came to the front.
     fn activated(&mut self) {
-        let h = wins::root_owner(wins::foreground());
+        let foreground = wins::foreground();
+        let h = wins::root_owner(foreground);
+        if foreground != 0 && !self.ours(foreground) && (h == 0 || !self.ours(h)) {
+            if let Some(window) = self.listed_foreground(foreground, h) {
+                remember_activation(&mut self.activation_history, window);
+            }
+        }
         if self.screens.iter().any(|s| s.owns_overlay(h)) || h == 0 {
             return;
         }
@@ -2946,6 +2984,8 @@ impl App {
     /// Read the list of windows and match them with apps.
     pub fn windows(&mut self) {
         let list = self.lister.list();
+        // A window on another desktop can be absent from the list while still open.
+        self.activation_history.retain(|&h| wins::exists(h));
         let st = &mut self.st;
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mut owner = HashMap::new();
@@ -4935,10 +4975,11 @@ impl App {
                 || self.screens.iter().any(|s| was.look_for(&s.m.key).glass != now.look_for(&s.m.key).glass);
             let any_theme = was.look.design != now.look.design
                 || was.look.theme != now.look.theme
+                || was.look.colour_glass != now.look.colour_glass
                 || was.look.settings_skin != now.look.settings_skin
                 || self.screens.iter().any(|s| {
                     let (a, b) = (was.look_for(&s.m.key), now.look_for(&s.m.key));
-                    a.design != b.design || a.theme != b.theme || a.settings_skin != b.settings_skin
+                    a.design != b.design || a.theme != b.theme || a.colour_glass != b.colour_glass || a.settings_skin != b.settings_skin
                 });
             let visual_changed = lang_changed || !same_visual(&was.look, &now.look) || !changed_screens.is_empty();
             self.look();
@@ -5284,6 +5325,9 @@ impl App {
         let first = std::mem::take(&mut self.run.first_launch);
         self.run.trial = false;
         self.st.trial = false;
+        if !cfg!(test) && !self.run.hands_off {
+            self.st.discord.restore(file("discord_call.json"));
+        }
         self.st.first_launch = false;
         self.st.cfg.general.welcomed = true;
         if matches!(self.panel(), Some(What::Welcome(_))) {
@@ -5361,6 +5405,17 @@ fn choose_screen(active: Option<isize>, cursor: isize, screens: &[isize], fallba
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reactivating_a_window_moves_it_to_the_front_once() {
+        let mut history = vec![];
+        remember_activation(&mut history, 1);
+        remember_activation(&mut history, 2);
+        remember_activation(&mut history, 1);
+        assert_eq!(history, [1, 2]);
+        remember_activation(&mut history, 1);
+        assert_eq!(history, [1, 2]);
+    }
 
     fn waiting(start: Instant) -> PendingPlace {
         PendingPlace::new("editor".into(), Default::default(), HashSet::from([9]), start)
@@ -5819,6 +5874,7 @@ mod tests {
             asking: 0,
             switch_generation: 0,
             switch_all: vec![],
+            activation_history: vec![],
             acted: None,
             desktop_at: None,
             pasting: None,

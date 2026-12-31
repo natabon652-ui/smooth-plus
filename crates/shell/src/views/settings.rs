@@ -1600,18 +1600,8 @@ fn design(d: Design) -> (&'static str, &'static str) {
 /// They do not fit into one row. Only one of the two has the plate.
 /// Draw a small working sample using the same finish as the compositor.
 fn sample(ui: &Ui, r: Rect, look: &Look, d: Design) {
-    use smooth_core::color::{readable, rgb, Color, Palette};
     let st = ui.st;
-    let dark = match look.theme {
-        Theme::Dark => true,
-        Theme::Light => false,
-        Theme::Auto => st.look.dark,
-    };
-    let accent = match look.accent.as_str() {
-        "windows" => st.look.accent.map(|c| readable(rgb(c))),
-        c => Color::parse(c),
-    }.filter(|_| d != Design::Chameleon).unwrap_or(st.accent);
-    let pal = Palette::of(d, dark, accent, st.wall, look.tint);
+    let pal = st.palette_of(&Look { design: d, ..look.clone() });
     let p = &ui.p;
     let edge = st.edge_on(ui.ctx.monitor);
     let moon = rgb(0xffc28e).mix(st.wall[1], 0.3);
@@ -1652,7 +1642,7 @@ fn skin_sample(ui: &Ui, r: Rect, kind: SettingsSkin) {
     if !ui.p.sees(r) { return; }
     let st = ui.st;
     let look = st.look_on(ui.ctx.monitor);
-    let dark = st.palette_of(&look).dark;
+    let dark = st.dark_for(&look);
     let accent = st.accent_of(&look);
     let translucent = st.look.transparency && look.glass != Glass::Solid;
     let s = crate::skin::of(kind, dark, accent, st.wall, look.tint, translucent, look.round, look.shadow);
@@ -1770,13 +1760,17 @@ fn skins(l: &mut List) {
 fn designs(l: &mut List) {
     const LINE: f32 = 34.0;
     const IMAGE: f32 = 78.0;
+    let coloured = l.st.cfg.look.colour_glass;
+    let describe = |d| match d {
+        Design::Chameleon if coloured => tr("The glass shifts between the accent and a nearby shade"),
+        _ => design(d).1,
+    };
     let r = l.a.cut_top(156.0 + IMAGE * 2.0).inset(0.0, 3.0);
     for (n, group) in Design::ALL.chunks(4).enumerate() {
         let y = r.y + 54.0 + n as f32 * (IMAGE + LINE + 10.0);
         let row = rect(r.x, y, r.w, IMAGE + LINE).inset(ROW_PAD, 0.0);
         for (i, &d) in group.iter().enumerate() {
-            let (name, sub) = design(d);
-            l.record(cell(row, group.len(), i), name, sub, &[]);
+            l.record(cell(row, group.len(), i), design(d).0, describe(d), &[]);
         }
     }
     if l.dry {
@@ -1786,7 +1780,7 @@ fn designs(l: &mut List) {
     l.group(r);
     let q = r.inset(ROW_PAD, 0.0);
     l.ui.text(design(now).0, rect(q.x, q.y + 9.0, q.w, 21.0), 15.0, 600, c.text);
-    l.ui.text(design(now).1, rect(q.x, q.y + 30.0, q.w, 18.0), 12.5, 400, c.dim);
+    l.ui.text(describe(now), rect(q.x, q.y + 30.0, q.w, 18.0), 12.5, 400, c.dim);
     for (n, some) in Design::ALL.chunks(4).enumerate() {
         let items: Vec<_> = some.iter().map(|d| (*d, Rc::new(move |c: &mut Config| c.look.design = *d) as Change)).map(|(d, f)| (design(d).0.to_string(), d == now, Act::Set(f))).collect();
         let from = l.ui.out.spots.len();
@@ -1801,7 +1795,7 @@ fn designs(l: &mut List) {
                 l.ui.p.stroke(image.inset(-1.5, -1.5), 11.5, 2.0, c.accent);
             }
             let s = &mut l.ui.out.spots[from + i];
-            s.detail = design(d).1.into();
+            s.detail = describe(d).into();
             s.r = rect(b.x, y, b.w, b.bottom() - y);
         }
     }
@@ -2195,6 +2189,11 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::Colors => {
             accent(l);
+            l.toggle(
+                tr("Tint themes with the selected colour"),
+                tr("The colour tints the glass of the bar and windows in every design"),
+                cfg.look.colour_glass, defaults().look.colour_glass, |c| c.look.colour_glass ^= true,
+            );
             l.pick(
                 tr("Background"),
                 tr("Blurring open windows uses more resources than blurring the wallpaper."),
@@ -2615,7 +2614,7 @@ fn accent(l: &mut List) {
     let st = l.st;
     let cur = st.cfg.look.accent.clone();
     // What is chosen here stays chosen for the other designs.
-    let locked = st.cfg.look.design == Design::Chameleon;
+    let locked = st.cfg.look.accent_locked();
     let about = if locked { tr("This design takes it from the wallpaper") } else { tr("Automatic follows the wallpaper") };
     let Some(q) = l.row(tr("Accent"), about, 321.0) else { return };
     let c = l.ui.c;
@@ -3433,6 +3432,7 @@ mod navigation_tests {
         let st = rich_settings();
         let mut expected: Vec<_> = baseline().collect();
         expected.push((Page::Islands, "Start and apps".into(), "-"));
+        expected.push((Page::Colors, "Tint themes with the selected colour".into(), "look.colour_glass"));
         expected.push((Page::Backup, "What goes online".into(), "-"));
         for p in Page::ALL {
             if let Page::Island(_) = p { expected.push((p, "Show on the bar".into(), "bar.hidden")); }
@@ -3445,6 +3445,19 @@ mod navigation_tests {
             }
         }
         assert!(expected.is_empty(), "missing settings: {expected:?}");
+        smooth_core::i18n::set_russian_here(None);
+    }
+
+    #[test]
+    fn glass_colour_is_searchable_below_accent_in_both_languages() {
+        let st = rich_settings();
+        for ru in [false, true] {
+            smooth_core::i18n::set_russian_here(Some(ru));
+            let title = if ru { "Красить темы выбранным цветом" } else { "Tint themes with the selected colour" };
+            for query in ["Красить темы", "selected colour", "стекло панели", "glass of the bar"] {
+                assert!(matches(&st, query).iter().any(|e| e.page == Page::Colors && e.title == title && e.row == 1));
+            }
+        }
         smooth_core::i18n::set_russian_here(None);
     }
 

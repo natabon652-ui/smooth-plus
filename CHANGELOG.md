@@ -3,6 +3,34 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 1.3.4
+
+<!-- ru -->
+
+### Главное, что поменялось
+
+- Alt+Tab ставит окна по порядку, в котором вы ими пользовались: сначала текущее, потом прошлое и так далее. Быстрое нажатие возвращает в прошлое окно, даже если оно свёрнуто.
+- Любое оформление можно окрасить в свой цвет: «Внешний вид» → «Цвета и форма» → «Красить темы выбранным цветом». Если выключить, всё станет как было.
+- Время звонка Discord больше не начинается заново после обновления или перезапуска панели.
+
+### Мелкие изменения и исправления
+
+- Время звонка не должно сбрасываться, когда вы смотрите трансляцию на весь экран или когда перезапустился Проводник.
+- Для «Хамелеона» теперь тоже можно выбрать цвет, если включена окраска тем.
+
+<!-- en -->
+
+### Main changes
+
+- Alt+Tab lists windows in the order you used them: the current one first, then the previous one and so on. A quick press takes you back to the previous window, even if it is minimised.
+- Any design can take on your own colour: “Appearance” → “Colors and shape” → “Tint themes with the selected colour”. Turn it off and everything looks as before.
+- The time of a Discord call no longer starts again after the bar is updated or restarted.
+
+### Minor changes and fixes
+
+- The call time should no longer reset while you watch a stream in full screen or when Explorer restarts.
+- Chameleon can have a colour of your choice too, when tinting is on.
+
 ## 1.3.3
 
 <!-- ru -->

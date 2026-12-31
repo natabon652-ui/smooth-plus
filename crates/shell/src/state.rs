@@ -1489,21 +1489,20 @@ impl State {
         self.pals.get(&id).copied().unwrap_or(self.pal)
     }
     pub(crate) fn accent_of(&self, look: &smooth_core::config::Look) -> Color {
-        use smooth_core::config::Design;
         let accent = match look.accent.as_str() {
             "windows" => self.look.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
             c => Color::parse(c),
         };
-        accent.filter(|_| look.design != Design::Chameleon).unwrap_or(self.accent)
+        accent.filter(|_| !look.accent_locked()).unwrap_or(self.accent)
     }
     pub fn palette_of(&self, look: &smooth_core::config::Look) -> Palette {
-        use smooth_core::config::Theme;
-        let dark = match look.theme {
-            Theme::Dark => true,
-            Theme::Light => false,
-            Theme::Auto => self.look.dark,
-        };
-        Palette::of(look.design, dark, self.accent_of(look), self.wall, look.tint)
+        let dark = self.dark_for(look);
+        let accent = self.accent_of(look);
+        if look.colour_glass {
+            Palette::coloured(look.design, dark, accent, look.tint)
+        } else {
+            Palette::of(look.design, dark, accent, self.wall, look.tint)
+        }
     }
     /// The album cover colour to tint the music island with, when that setting is on,
     /// a track with a cover is shown on the island itself, and no panel is unfolded around it.
@@ -1536,7 +1535,7 @@ impl State {
         )
     }
 
-    fn dark_for(&self, look: &smooth_core::config::Look) -> bool {
+    pub(crate) fn dark_for(&self, look: &smooth_core::config::Look) -> bool {
         use smooth_core::config::Theme;
         look.design.dark(match look.theme {
             Theme::Dark => true,
@@ -1574,7 +1573,9 @@ impl State {
         if matches!(what, What::Island(Island::Pill)) {
             let _scr = self.on_screen(monitor);
             if let Some(col) = self.pill_album_color() {
-                let look = self.look_on(monitor);
+                let mut look = self.look_on(monitor);
+                // Album glass keeps its own colours, including Chameleon's original accent.
+                look.colour_glass = false;
                 return Palette::album_glass(look.design, self.accent_of(&look), self.wall, look.tint, col);
             }
         }
@@ -1961,6 +1962,31 @@ mod tests {
     }
 
     #[test]
+    fn glass_colour_is_opt_in_for_every_design_and_accent_source() {
+        use smooth_core::color::{readable, rgb};
+        use smooth_core::config::{Design, Theme};
+        let sys = os::util::SystemLook { dark: false, transparency: true, animations: true, h24: true, russian: false, accent: Some(0x305080) };
+        let st = State::new(Config::default(), sys);
+        let mut look = st.cfg.look.clone();
+        for design in Design::ALL {
+            look.design = design;
+            for dark in [false, true] {
+                look.theme = if dark { Theme::Dark } else { Theme::Light };
+                for (source, colour) in [("", st.accent), ("windows", readable(rgb(0x305080))), ("#bf5070", rgb(0xbf5070))] {
+                    look.accent = source.into();
+                    look.colour_glass = false;
+                    assert_eq!(look.accent_locked(), design == Design::Chameleon);
+                    let old = if design == Design::Chameleon { st.accent } else { colour };
+                    assert_eq!(st.palette_of(&look), Palette::of(design, dark, old, st.wall, look.tint));
+                    look.colour_glass = true;
+                    assert!(!look.accent_locked());
+                    assert_eq!(st.palette_of(&look), Palette::coloured(design, dark, colour, look.tint));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn album_glass_applies_only_to_resting_music_island_with_cover() {
         use smooth_core::color::rgb;
         use smooth_core::config::Theme;
@@ -2000,6 +2026,16 @@ mod tests {
         // Enabled: only Island::Pill switches to dark album glass with light text.
         st.cfg.bar.music_glass = true;
         let album = st.pal_for(0, &What::Island(Island::Pill));
+        let original = st.cfg.look.clone();
+        st.cfg.look.accent = "#4ade80".into();
+        for design in smooth_core::config::Design::ALL {
+            st.cfg.look.design = design;
+            st.cfg.look.colour_glass = false;
+            let before = st.pal_for(0, &What::Island(Island::Pill));
+            st.cfg.look.colour_glass = true;
+            assert_eq!(st.pal_for(0, &What::Island(Island::Pill)), before);
+        }
+        st.cfg.look = original;
         assert!(album.dark && album.text.luminance() > 0.7 && album.worst_text_contrast() >= 4.5);
         assert_eq!(st.pal_for(0, &What::Home), base);
         assert_eq!(st.pal_for(0, &What::Island(Island::Status)), base);
