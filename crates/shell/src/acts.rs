@@ -25,6 +25,16 @@ pub struct At {
 }
 
 impl App {
+    pub fn open_result(&mut self, i: usize, ctrl: bool, at: At) {
+        if self.st.showing_recents() && (i >= self.st.results.len() || !self.st.cfg.search.remember || self.run.hands_off) {
+            return;
+        }
+        let Some(h) = self.st.results.get(i).cloned() else { return };
+        self.record_search_pick(&h);
+        let admin = h.more.iter().find(|m| ctrl && matches!(m.2, Act::Admin(_))).map(|m| m.2.clone());
+        self.act(admin.unwrap_or(h.act), at);
+    }
+
     pub fn act(&mut self, a: Act, at: At) {
         if !matches!(a, Act::None | Act::Slide(_)) {
             self.acted = Some(Instant::now());
@@ -100,7 +110,14 @@ impl App {
             Act::App(id) => self.app(&id, at.monitor),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
             Act::Launch(id) => self.launch(id, false),
+            Act::SearchBack => {
+                self.opens(&at, false);
+                self.leave_recents();
+            }
+            Act::ForgetSearch(key) => self.forget_search(Some(&key)),
+            Act::ClearRecentSearches => self.forget_search(None),
             Act::Letters(on) => {
+                self.leave_recents();
                 self.opens(&at, on);
                 self.st.letters = on;
                 self.dirty |= topic::VIEW;
@@ -112,6 +129,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Act::Folder(name) => {
+                self.leave_recents();
                 self.st.pin_land.set(None);
                 self.st.pin_out.set(None);
                 if self.st.renaming_folder.is_some() {
@@ -474,14 +492,10 @@ impl App {
                 self.events_changed();
             }
             Act::Memo(action) => self.memo_action(action, at.monitor),
+            Act::Field(Field::Search) => self.click_search(at),
             Act::Field(f) => self.set_field(Some(f)),
             Act::Submit(f) => self.submit(f),
-            Act::Result(i) => {
-                if let Some(h) = self.st.results.get(i).cloned() {
-                    self.record_search_pick(&h);
-                    self.act(h.act, at);
-                }
-            }
+            Act::Result(i) => self.open_result(i, false, at),
 
             Act::Session(s) => {
                 self.close(false);
@@ -512,9 +526,22 @@ impl App {
                 }
             }
             Act::Bluetooth(on) => {
-                self.st.net.bluetooth = Some(on);
-                let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
+                let _ = self.to.net.send(self.st.net.request_bt_power(on));
                 self.dirty |= topic::NET;
+            }
+            Act::BluetoothAudio(id, connect) => {
+                if let Some(cmd) = self.st.net.request_bt(id, connect) {
+                    let _ = self.to.net.send(cmd);
+                    self.st.gentle = true;
+                    self.dirty |= topic::NET;
+                }
+            }
+            Act::BluetoothRemove(id) => {
+                if let Some(cmd) = self.st.net.request_bt_remove(id) {
+                    let _ = self.to.net.send(cmd);
+                    self.st.gentle = true;
+                    self.dirty |= topic::NET;
+                }
             }
             Act::Connect(ssid, ask) => {
                 if ask {

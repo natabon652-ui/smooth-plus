@@ -182,9 +182,10 @@ impl App {
                 if moved && self.panel() == Some(&What::Start) && self.shown.menu.is_none() {
                     if let Some((_, slot, Some(place))) = self.hover {
                         let row = self.screens[n].spot(slot, place)
-                            .and_then(|(s, _)| crate::views::start::result_row(&s.act, s.role));
+                            .and_then(|(s, _)| crate::views::start::pointed_recent_row(&s.act, s.role, &self.st.results));
                         if let Some(i) = row.filter(|&i| i != self.st.selected && i < self.st.results.len()) {
                             self.st.selected = i;
+                            self.sync_recents_pointer = false;
                             self.dirty |= topic::SEARCH;
                         }
                     }
@@ -687,7 +688,11 @@ impl App {
                 Grab::Slide(s.clone(), r, thick)
             }
             (Act::Field(f), Button::Left) => {
-                self.set_field(Some(*f));
+                if *f == Field::Search {
+                    self.click_search(At { monitor: self.screens[n].m.id, slot, from: r, x, y });
+                } else {
+                    self.set_field(Some(*f));
+                }
                 if matches!(slot, Slot::Bar(_)) {
                     self.desk_left = true;
                     self.take_keyboard(self.screens[n].m.id);
@@ -1652,7 +1657,12 @@ impl App {
                 self.dirty |= topic::EDIT;
             }
             Field::Search => {
-                (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                if self.st.showing_recents() {
+                    self.st.selected = usize::MAX;
+                    self.refresh_recents();
+                } else {
+                    (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                }
                 self.later(Tick::Files, 120);
                 self.dirty |= topic::SEARCH;
             }
@@ -1705,7 +1715,8 @@ impl App {
             return;
         }
         let menu = self.shown.menu.is_some();
-        let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
+        let recents = self.panel() == Some(&What::Start) && self.st.showing_recents();
+        let searching = recents || self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         let desk = !menu && self.shown.desk.is_some() && self.shown.panel.is_none();
         let finding = desk && !self.st.draft(Field::FindSetting).is_empty();
         match k {
@@ -1745,6 +1756,7 @@ impl App {
                 return self.let_go();
             }
             VK_ESCAPE if menu => return self.close_menu(),
+            VK_ESCAPE if recents => return self.act(Act::SearchBack, self.keyboard()),
             VK_ESCAPE if self.st.field == Some(Field::FolderName) || self.st.renaming_folder.is_some() => {
                 self.cancel_folder_rename();
                 return;
@@ -1789,21 +1801,25 @@ impl App {
             VK_TAB => return self.step(if shift { -1 } else { 1 }),
             VK_UP | VK_DOWN if menu => return self.step(if k == VK_UP { -1 } else { 1 }),
             VK_UP | VK_DOWN if searching && self.focus.is_none() => {
-                let n = self.st.results.len().min(crate::views::start::ROWS);
+                let n = if recents { self.st.results.len() } else { self.st.results.len().min(crate::views::start::ROWS) };
                 if n > 0 {
-                    self.st.selected = (self.st.selected + if k == VK_UP { n - 1 } else { 1 }) % n;
+                    self.st.selected = match (self.st.selected, k == VK_UP) {
+                        (i, true) if i == 0 || i >= n => n - 1,
+                        (i, true) => i - 1,
+                        (i, false) if i >= n - 1 => 0,
+                        (i, false) => i + 1,
+                    };
+                    if recents {
+                        self.reveal = true;
+                        self.sync_recents_pointer = false;
+                    }
                     self.dirty |= topic::SEARCH;
                 }
                 return;
             }
             VK_RETURN if self.focus.is_none() => {
                 if searching {
-                    let hit = self.st.results.get(self.st.selected).cloned();
-                    if let Some(h) = hit {
-                        self.record_search_pick(&h);
-                        let admin = h.more.iter().find(|m| ctrl && matches!(m.2, Act::Admin(_))).map(|m| m.2.clone());
-                        self.act(admin.unwrap_or(h.act), self.keyboard());
-                    }
+                    self.open_result(self.st.selected, ctrl, self.keyboard());
                 } else if let Some(f) = self.st.field {
                     self.submit(f);
                 } else if let Some(What::Welcome(n)) = self.panel() {
@@ -1999,6 +2015,7 @@ impl App {
                 } else {
                     self.point(n, Some((x, y)));
                 }
+                self.sync_recents_pointer(Instant::now());
             }
         }
         if self.st.field.is_some() {

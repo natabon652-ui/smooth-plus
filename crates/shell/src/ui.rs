@@ -216,10 +216,14 @@ pub enum Drawn {
     Mark,
     /// An island in the settings: its sign, its name, and whether it is being held.
     Chip(char, String, bool),
+    /// The complete recent result moves as one when its neighbour is removed.
+    SearchRow { icon: Option<Rc<Bitmap>>, glyph: Option<char>, title: String, kind: &'static str, remove: bool },
     /// A pinned app tile in Start: rendered as a sprite so neighbours glide on springs while reordering.
     PinTile { icon: Option<Rc<Bitmap>>, name: String, lifted: bool, preview_folder: bool },
     /// A pinned folder tile in Start: up to four mini-icons and its label.
     FolderTile { name: String, icons: Vec<(Option<Rc<Bitmap>>, String)>, lifted: bool, editing: bool },
+    /// A Bluetooth device row: keeps its identity so connecting reorders and removals glide smoothly.
+    BluetoothRow { name: String, status: String, connected: bool, warn: bool, battery: Option<u8> },
 }
 fn same_opt_bmp(a: &Option<Rc<Bitmap>>, b: &Option<Rc<Bitmap>>) -> bool {
     match (a, b) {
@@ -236,6 +240,10 @@ impl PartialEq for Drawn {
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
             (Drawn::Sign(a), Drawn::Sign(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) => true,
+            (
+                Drawn::SearchRow { icon: a, glyph: ga, title: ta, kind: ka, remove: ra },
+                Drawn::SearchRow { icon: b, glyph: gb, title: tb, kind: kb, remove: rb },
+            ) => same_opt_bmp(a, b) && ga == gb && ta == tb && ka == kb && ra == rb,
             (Drawn::Chip(a, b, x), Drawn::Chip(c, d, y)) => a == c && b == d && x == y,
             (
                 Drawn::PinTile { icon: a, name: na, lifted: la, preview_folder: pa },
@@ -251,6 +259,10 @@ impl PartialEq for Drawn {
                     && ia.len() == ib.len()
                     && ia.iter().zip(ib).all(|((ba, s1), (bb, s2))| same_opt_bmp(ba, bb) && s1 == s2)
             }
+            (
+                Drawn::BluetoothRow { name: na, status: sa, connected: ca, warn: wa, battery: ba },
+                Drawn::BluetoothRow { name: nb, status: sb, connected: cb, warn: wb, battery: bb },
+            ) => na == nb && sa == sb && ca == cb && wa == wb && ba == bb,
             _ => false,
         }
     }
@@ -902,6 +914,11 @@ pub fn folder_plate(p: &Painter, c: &Palette, r: Rect, label: Option<&str>) -> R
     back
 }
 
+pub fn draw_search_cross(p: &Painter, c: &Palette, r: Rect) {
+    let cross = r.inset(10.0, 0.0).cut_right(30.0);
+    p.icon(g::CLOSE, cross, 12.0, c.dim);
+}
+
 pub fn draw_sprite_in(p: &Painter, c: &Palette, skin: Option<&crate::skin::Skin>, d: &Drawn, r: Rect) {
     if let (Some(s), Drawn::Chip(glyph, name, held)) = (skin, d) {
         let rad = s.cap(14.0, r.h);
@@ -937,6 +954,36 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
             p.icon(*glyph, area, if r.h == 62.0 { 17.0 } else { 16.0 }, icon);
             let at = rect(r.x + 2.0, r.bottom() - gap - 16.0, r.w - 4.0, 18.0);
             p.text(name, at, Ui::style(fitting(p, name, 11.0, 600, at.w), 600, text, Align::Center));
+        }
+        Drawn::SearchRow { icon, glyph, title, kind, remove } => {
+            let mut row = r.inset(10.0, 0.0);
+            let pic = row.cut_left(30.0).center(28.0, 28.0);
+            match (icon, glyph) {
+                (Some(b), _) => p.image_fit(b, pic, 1.0),
+                (_, Some(g)) => p.icon(*g, pic, 16.0, c.text),
+                _ => letter(p, c, title, pic),
+            }
+            row.cut_left(12.0);
+            let _cross = row.cut_right(30.0);
+            if *remove {
+                draw_search_cross(p, c, r);
+            }
+            row.cut_right(10.0);
+            let w = p.measure(kind, 11.5, 400) + 4.0;
+            p.text(kind, row.cut_right(w), Ui::style(11.5, 400, c.faint, Align::Right));
+            row.cut_right(10.0);
+            p.text(title, row, Ui::style(13.5, 600, c.text, Align::Left));
+        }
+        Drawn::BluetoothRow { name, status, connected, warn, battery } => {
+            let mut row = r.inset(12.0, 0.0);
+            p.icon(g::BLUETOOTH, row.cut_left(20.0), 15.0, if *connected { c.accent } else { c.dim });
+            row.cut_left(12.0);
+            if let Some(b) = battery {
+                p.text(&format!("{b}%"), row.cut_right(44.0), Ui::style(12.5, 600, c.dim, Align::Right));
+                row.cut_right(6.0);
+            }
+            p.text(name, rect(row.x, row.y + 4.0, row.w, 20.0), Ui::style(13.0, 600, c.text, Align::Left));
+            p.text(status, rect(row.x, row.y + 22.0, row.w, 16.0), Ui::style(11.5, 400, if *warn { c.warn } else { c.dim }, Align::Left));
         }
         Drawn::Mark => {
             let s = r.h * 0.285;

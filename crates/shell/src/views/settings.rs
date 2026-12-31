@@ -2307,7 +2307,7 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Find files"), tr("Uses the index Windows already keeps"), cfg.search.files, defaults().search.files, |c| c.search.files ^= true);
             l.toggle(
                 tr("Remember search choices"),
-                tr("Show previous choices higher in results. History stays on this PC."),
+                tr("Rank previous choices higher and show recent searches, including web searches, in Start. History stays on this PC."),
                 cfg.search.remember,
                 defaults().search.remember,
                 |c| c.search.remember ^= true,

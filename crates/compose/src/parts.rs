@@ -494,6 +494,18 @@ impl Mark {
     }
     pub fn size(&self, w: f32, h: f32) -> Result<()> {
         self.visual.SetSize(v2(w, h))?;
+        self.ensure_mask(w)
+    }
+    /// Initialize or refresh width mask without overwriting an animated `Size.Y`.
+    pub fn prepare(&self, w: f32, init_h: f32) -> Result<()> {
+        if self.wide.get() == 0.0 || self.picture.stale() {
+            self.visual.SetSize(v2(w, init_h))?;
+        } else {
+            put(&self.visual, h!("Size.X"), w)?;
+        }
+        self.ensure_mask(w)
+    }
+    fn ensure_mask(&self, w: f32) -> Result<()> {
         if self.wide.get() == w && !self.picture.stale() {
             return Ok(());
         }
@@ -631,6 +643,10 @@ pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32
 pub fn moving_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, tile_y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
     let visual: Visual = strip.visual.cast()?;
     strip_edges(gfx, strip, scroller, tile_y, view, total, soft, EdgeMode::Moving(&visual))
+}
+/// Soft scroll edges for a layer sitting at origin inside a moving `holder` inside `scroller`.
+pub fn holder_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, holder: &Visual, view: f32, total: f32, soft: f32) -> Result<()> {
+    strip_edges(gfx, strip, scroller, 0.0, view, total, soft, EdgeMode::Moving(holder))
 }
 /// Soft scroll edges for a layer moving in viewport coordinates inside `carrier` (outside `scroller`).
 pub fn viewport_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, carrier: &Visual, child_y: f32, view: f32, total: f32, soft: f32) -> Result<()> {

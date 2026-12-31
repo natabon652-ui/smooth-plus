@@ -112,6 +112,139 @@ pub fn file_hit(st: &State, query: &str, f: &smooth_platform::files::Hit) -> Hit
     ranked(st, query, format!("file:{}", f.path), h)
 }
 
+fn commands(st: &State) -> impl Iterator<Item = (&'static str, char, Act)> + '_ {
+    let commands: [(&'static str, char, Act); 15] = [
+        ("Notes", g::NOTE, Act::Open(What::Notes)),
+        ("New note", g::NOTE, Act::Memo(crate::notes::Action::New)),
+        ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
+        ("Lock", g::LOCK, st.session_act(Session::Lock)),
+        ("Sleep", g::MOON, st.session_act(Session::Sleep)),
+        ("Restart", g::RESTART, st.session_act(Session::Restart)),
+        ("Shut down", g::POWER, st.session_act(Session::ShutDown)),
+        ("Sign out", g::SIGN_OUT, st.session_act(Session::SignOut)),
+        ("Focus", g::FOCUS, Act::Focus),
+        ("Quick settings", g::SETTINGS, Act::Open(What::Quick(Quick::Main))),
+        ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
+        ("Clipboard", g::STASH, Act::Open(What::Clips)),
+        ("Colour picker", g::PICKER, Act::ColorPicker),
+        ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),
+        ("Weather", g::SUN, Act::Open(What::Weather)),
+    ];
+    commands.into_iter().filter(|(name, ..)| *name != "Weather" || st.weather.is_some())
+}
+
+fn is_web_key(key: &str) -> bool {
+    key.starts_with("web:") || key.starts_with("url:") || key.starts_with("shortcut:")
+}
+
+fn web_search(st: &State, q: &str) -> Hit {
+    let q = search::single_spaces(q);
+    let e = st.cfg.search.engine;
+    let mut h = hit(&q, &format!("{} {}", tr("Search with"), e.name()), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(e.url(&q)), 40);
+    h.key = Some(format!("web:{q}"));
+    h
+}
+
+fn shortcut_hit(q: &str, name: &str, rest: &str, url: String, score: i32) -> Hit {
+    let q = search::single_spaces(q);
+    let mut h = hit(&format!("{name}: {rest}"), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), score);
+    h.key = Some(format!("shortcut:{q}"));
+    h
+}
+
+fn url_hit(q: &str, url: String, score: i32) -> Hit {
+    let q = q.trim();
+    let mut h = hit(q, tr("Open in the browser"), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), score);
+    h.key = Some(format!("url:{q}"));
+    h
+}
+
+/// Resolve against today's apps, sets, command confirmations, language and search engine.
+fn resolve(st: &State, key: &str, folder: bool) -> Option<Hit> {
+    let (kind, id) = key.split_once(':')?;
+    let lower = id.to_lowercase();
+    let mut h = match kind {
+        "app" => {
+            let app = st.app(id).or_else(|| st.apps.iter().find(|a| a.id.to_lowercase() == lower))?;
+            return Some(ranked(st, "", format!("app:{}", app.id), app_hit(st, &app.id, 0)));
+        }
+        "set" => {
+            let name = st.cfg.sets.keys().find(|n| n.to_lowercase() == lower)?;
+            let h = hit(name, "", IconRef::Glyph(g::WINDOW), tr("App set"), Act::RunSet(name.clone()), 0);
+            return Some(ranked(st, "", format!("set:{name}"), h));
+        }
+        "file" if std::path::Path::new(id).is_absolute() => {
+            let name = std::path::Path::new(id).file_name()?.to_string_lossy().into_owned();
+            return Some(file_hit(st, "", &smooth_platform::files::Hit { name, path: id.into(), folder }));
+        }
+        "web" => return Some(web_search(st, id)),
+        "url" => {
+            let clean = id.trim();
+            let u = search::as_url(clean)?;
+            return Some(url_hit(clean, u, 0));
+        }
+        "shortcut" => {
+            let clean = search::single_spaces(id);
+            let (name, url) = search::shortcut(&clean)?;
+            let rest = clean.split_once(' ').map_or("", |(_, r)| r);
+            return Some(shortcut_hit(&clean, name, rest, url, 0));
+        }
+        "page" => {
+            let &(name, url, glyph) = PAGES.iter().find(|(_, url, _)| url.eq_ignore_ascii_case(id))?;
+            hit(tr(name), "", IconRef::Glyph(glyph), tr("Settings"), Act::Url(url.into()), 0)
+        }
+        "cmd" if id == "restore-session" && !st.history.previous_windows().is_empty() => {
+            hit(tr("Restore previous windows"), "", IconRef::Glyph(g::RESTART), tr("Command"), Act::RestoreSession, 0)
+        }
+        "cmd" => {
+            let (name, glyph, act) = commands(st).find(|(name, ..)| name.eq_ignore_ascii_case(id))?;
+            if matches!(name, "Notes" | "New note") {
+                return None;
+            }
+            return Some(ranked(st, "", format!("cmd:{name}"), hit(tr(name), "", IconRef::Glyph(glyph), tr("Command"), act, 0)));
+        }
+        _ => return None,
+    };
+    h.key = Some(key.into());
+    Some(h)
+}
+
+pub fn seed(st: &mut State) -> bool {
+    if !st.cfg.search.remember || st.search_history.recents.is_some() {
+        return false;
+    }
+    let mut history = std::mem::take(&mut st.search_history);
+    let changed = history.seed(|key| {
+        // The first app scan may still be in flight.
+        if st.apps.is_empty() && key.starts_with("app:") {
+            return Some(key.into());
+        }
+        resolve(st, key, false)?.key
+    });
+    st.search_history = history;
+    changed
+}
+
+pub fn recents(st: &State) -> Vec<Hit> {
+    if !st.cfg.search.remember {
+        return vec![];
+    }
+    st.search_history.recent().iter().filter_map(|r| resolve(st, &r.key, r.folder)).collect()
+}
+
+pub fn record(st: &mut State, h: &Hit) -> bool {
+    let Some(key) = h.key.as_deref() else { return false };
+    if !st.cfg.search.remember || matches!(key, "cmd:Notes" | "cmd:New note") {
+        return false;
+    }
+    let q = st.draft(Field::Search).to_owned();
+    let seeded = seed(st);
+    // Reopening a recent item only changes its position. Web addresses, shortcuts and queries never affect ranking.
+    let ranked = !is_web_key(key) && st.search_history.record(&q, key, st.now);
+    let folder = matches!(h.icon, IconRef::File(_)) && h.kind == tr("Folder");
+    st.search_history.remember(key, folder) || ranked || seeded
+}
+
 /// Everything that can be answered at once. Files arrive later, from `file_hit`.
 pub fn results(st: &State, query: &str) -> Vec<Hit> {
     let q = query.trim();
@@ -129,8 +262,10 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
         }
     }
-    if let Some((name, url)) = search::shortcut(q) {
-        v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
+    let norm = search::single_spaces(q);
+    if let Some((name, url)) = search::shortcut(&norm) {
+        let rest = norm.split_once(' ').map_or("", |(_, r)| r);
+        v.push(shortcut_hit(&norm, name, rest, url, 950));
     }
     if !st.history.previous_windows().is_empty() {
         let label = tr("Restore previous windows");
@@ -171,27 +306,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         let title: String = n.title().chars().take(120).collect();
         v.push(hit(&title, tr("Notes"), IconRef::Glyph(g::NOTE), tr("Notes"), Act::Memo(crate::notes::Action::Open(n.id)), 620));
     }
-    let commands: [(&'static str, char, Act); 15] = [
-        ("Notes", g::NOTE, Act::Open(What::Notes)),
-        ("New note", g::NOTE, Act::Memo(crate::notes::Action::New)),
-        ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
-        ("Lock", g::LOCK, st.session_act(Session::Lock)),
-        ("Sleep", g::MOON, st.session_act(Session::Sleep)),
-        ("Restart", g::RESTART, st.session_act(Session::Restart)),
-        ("Shut down", g::POWER, st.session_act(Session::ShutDown)),
-        ("Sign out", g::SIGN_OUT, st.session_act(Session::SignOut)),
-        ("Focus", g::FOCUS, Act::Focus),
-        ("Quick settings", g::SETTINGS, Act::Open(What::Quick(Quick::Main))),
-        ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
-        ("Clipboard", g::STASH, Act::Open(What::Clips)),
-        ("Colour picker", g::PICKER, Act::ColorPicker),
-        ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),
-        ("Weather", g::SUN, Act::Open(What::Weather)),
-    ];
-    for (name, glyph, act) in commands {
-        if name == "Weather" && st.weather.is_none() {
-            continue;
-        }
+    for (name, glyph, act) in commands(st) {
         if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
             v.push(ranked(st, q, format!("cmd:{name}"), hit(tr(name), smooth_core::NAME, IconRef::Glyph(glyph), tr("Command"), act, s - 30)));
         }
@@ -210,10 +325,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         }
     }
     if let Some(u) = search::as_url(q) {
-        v.push(hit(q, tr("Open in the browser"), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(u), 940));
+        v.push(url_hit(q, u, 940));
     }
-    let e = st.cfg.search.engine;
-    v.push(hit(q, &format!("{} {}", tr("Search with"), e.name()), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(e.url(q)), 40));
+    v.push(web_search(st, query));
     sort(&mut v);
     v
 }
@@ -239,6 +353,57 @@ mod tests {
         st.apps = ["Notepad", "Notion", "Steam", "Calculator"].iter().map(|n| smooth_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), ..Default::default() }).collect();
         st
     }
+    #[test]
+    fn seeded_apps_and_sets_use_live_spelling_and_disappear_when_gone() {
+        let mut st = state();
+        st.apps[0].id = "Company.Notepad!App".into();
+        st.cfg.sets.insert("Моя Работа".into(), Default::default());
+        for (i, key) in ["cmd:Task Manager", "page:ms-settings:display", "app:company.notepad!app", "set:моя работа", "app:gone"].iter().enumerate() {
+            st.search_history.record("abc", key, i as i64);
+        }
+        assert!(seed(&mut st));
+        let hits = recents(&st);
+        assert_eq!(hits.len(), 4);
+        assert!(matches!(&hits[0].act, Act::RunSet(name) if name == "Моя Работа"));
+        assert!(matches!(&hits[1].act, Act::Launch(id) if id == "Company.Notepad!App"));
+        assert!(hits[1].more.iter().any(|m| matches!(&m.2, Act::Admin(id) if id == "Company.Notepad!App")));
+        assert!(record(&mut st, &hits[1]));
+        assert_eq!(recents(&st)[0].title, "Notepad");
+        st.apps.remove(0);
+        st.cfg.sets.clear();
+        assert_eq!(recents(&st).len(), 2);
+    }
+
+    #[test]
+    fn only_remember_explicit_choices_and_repeat_web_search_with_current_engine() {
+        use smooth_core::config::Engine;
+        let mut st = state();
+        let id = st.notebook.add(1, 1);
+        st.notebook.get_mut(id).unwrap().text = "secretword".into();
+        for q in ["2+2", "timer 10", "secretword"] {
+            let h = results(&st, q).remove(0);
+            assert!(!record(&mut st, &h));
+        }
+        let q = "The Red Fox";
+        st.cfg.search.engine = Engine::Google;
+        let web = results(&st, q).into_iter().find(|h| h.kind == tr("Web")).unwrap();
+        let app = results(&st, "notepad").remove(0);
+        st.cfg.search.remember = false;
+        assert!(!record(&mut st, &web));
+        assert!(!record(&mut st, &app));
+        assert!(st.search_history.is_empty());
+        st.cfg.search.remember = true;
+        assert!(record(&mut st, &web));
+        assert!(st.search_history.targets.is_empty());
+        assert_eq!(st.search_history.remembered_targets(), 1);
+        st.cfg.search.engine = Engine::Bing;
+        let h = recents(&st).remove(0);
+        assert_eq!(h.title, q);
+        assert!(matches!(h.act, Act::Url(url) if url == Engine::Bing.url(q)));
+        st.cfg.search.remember = false;
+        assert!(recents(&st).is_empty());
+    }
+
     #[test]
     fn start_only_finds_settings_by_title() {
         let st = state();
@@ -355,5 +520,59 @@ mod tests {
         assert_eq!(results(&st, "code")[0].title, "Visual Studio Code");
         st.search_history.clear();
         assert_eq!(results(&st, "code")[0].title, "CodeBlocks");
+    }
+
+    #[test]
+    fn url_shortcut_and_trimmed_web_recent_entries_stay_accurate_and_unranked() {
+        let mut st = state();
+
+        // 5a: typed URL comes back as "Open in the browser" with the exact address, distinct from web:.
+        let url_hits = results(&st, "rust-lang.org");
+        let open_url = url_hits.iter().find(|h| h.sub == tr("Open in the browser")).unwrap().clone();
+        let search_url = url_hits.iter().find(|h| h.sub.starts_with(tr("Search with"))).unwrap().clone();
+        assert_eq!(open_url.key.as_deref(), Some("url:rust-lang.org"));
+        assert_eq!(search_url.key.as_deref(), Some("web:rust-lang.org"));
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("rust-lang.org"));
+        assert!(record(&mut st, &open_url));
+        assert!(record(&mut st, &search_url));
+
+        // 5a: shortcut "yt lofi beats" comes back as "YouTube: lofi beats", distinct from ordinary web:.
+        let sc_hits = results(&st, "yt   lofi   beats");
+        let yt = sc_hits.iter().find(|h| h.title == "YouTube: lofi beats").unwrap().clone();
+        let plain = sc_hits.iter().find(|h| h.title == "yt lofi beats").unwrap().clone();
+        assert_eq!(yt.key.as_deref(), Some("shortcut:yt lofi beats"));
+        assert_eq!(plain.key.as_deref(), Some("web:yt lofi beats"));
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("yt   lofi   beats"));
+        assert!(record(&mut st, &yt));
+        assert!(record(&mut st, &plain));
+        assert!(st.search_history.queries.is_empty() && st.search_history.targets.is_empty());
+
+        let listed = recents(&st);
+        let yt_back = listed.iter().find(|h| h.key.as_deref() == Some("shortcut:yt lofi beats")).unwrap();
+        assert_eq!(yt_back.title, "YouTube: lofi beats");
+        assert!(matches!((&yt_back.act, &yt.act), (Act::Url(a), Act::Url(b)) if a == b));
+        let plain_back = listed.iter().find(|h| h.key.as_deref() == Some("web:yt lofi beats")).unwrap();
+        assert_eq!(plain_back.title, "yt lofi beats");
+        assert!(matches!((&plain_back.act, &plain.act), (Act::Url(a), Act::Url(b)) if a == b));
+        let url_back = listed.iter().find(|h| h.key.as_deref() == Some("url:rust-lang.org")).unwrap();
+        assert_eq!(url_back.sub, tr("Open in the browser"));
+        assert!(matches!((&url_back.act, &open_url.act), (Act::Url(a), Act::Url(b)) if a == b));
+
+        // 5b: web queries are trimmed and single-spaced, so "cat " and "cat" are one entry.
+        st.search_history.clear();
+        let cat_a = results(&st, "cat ").into_iter().find(|h| h.key.as_deref() == Some("web:cat")).unwrap();
+        let cat_b = results(&st, "cat").into_iter().find(|h| h.key.as_deref() == Some("web:cat")).unwrap();
+        assert!(record(&mut st, &cat_a));
+        assert!(record(&mut st, &cat_b));
+        let listed = recents(&st);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key.as_deref(), Some("web:cat"));
+        assert_eq!(listed[0].title, "cat");
+
+        // All up to 30 stored recents are returned (no 8-row limit).
+        for i in 0..30 {
+            st.search_history.remember(&format!("web:q{i}"), false);
+        }
+        assert_eq!(recents(&st).len(), 30);
     }
 }

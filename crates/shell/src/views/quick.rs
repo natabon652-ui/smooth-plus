@@ -18,6 +18,7 @@ pub fn device_glyph(kind: smooth_core::devices::Kind) -> char {
     match kind {
         K::Gamepad => g::GAMEPAD,
         K::Mouse => g::MOUSE,
+        K::Keyboard => g::KEYBOARD,
         K::Headphones => g::HEADPHONES,
         K::Other => g::DEVICE,
     }
@@ -640,15 +641,61 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Bluetooth => {
-            for d in &st.net.devices {
-                let mut r = a.cut_top(48.0).inset(12.0, 2.0);
-                ui.p.icon(g::BLUETOOTH, r.cut_left(20.0), 15.0, if d.connected { c.accent } else { c.dim });
-                r.cut_left(12.0);
-                if let Some(b) = d.battery {
-                    ui.right(&format!("{b}%"), r.cut_right(44.0), 12.5, 600, c.dim);
+            use smooth_platform::net::BtLink;
+            for (idx, d) in st.net.devices.iter().enumerate() {
+                let row = a.cut_top(48.0).inset(0.0, 2.0);
+                let status = match d.link {
+                    Some(BtLink::Connecting(_)) => tr("Connecting…"),
+                    Some(BtLink::Disconnecting(_)) => tr("Disconnecting…"),
+                    Some(BtLink::Removing(_)) => tr("Removing…"),
+                    Some(BtLink::RemoveFailed) => tr("Could not remove"),
+                    Some(BtLink::Failed) if d.connected => tr("Could not disconnect"),
+                    Some(BtLink::Failed) if smooth_core::i18n::russian() => tr("Could not connect device"),
+                    Some(BtLink::Failed) => tr("Could not connect"),
+                    None if d.connected => tr("Connected"),
+                    None => tr("Paired"),
+                };
+                let warn = matches!(d.link, Some(BtLink::Failed | BtLink::RemoveFailed));
+                if !d.id.is_empty() {
+                    if d.audio {
+                        let act = if d.clickable() { Act::BluetoothAudio(d.id.clone(), !d.connected) } else { Act::None };
+                        let s = ui.spot(row, &d.name, 12.0, act);
+                        s.role = Role::Toggle(d.connected);
+                        s.detail = status.into();
+                        s.alt = Act::Open(What::Menu(Menu::Bluetooth(d.id.clone())));
+                        s.tip = Some(if !d.clickable() {
+                            status.into()
+                        } else if d.connected {
+                            tr("Disconnect").into()
+                        } else if d.link == Some(BtLink::Failed) {
+                            format!("{} · {}", tr("Connect"), tr("Take earbuds out of the case or power on. A phone may be using them."))
+                        } else {
+                            tr("Connect").into()
+                        });
+                    } else {
+                        let s = ui.spot(row, &d.name, 12.0, Act::None);
+                        s.glow = None;
+                        s.detail = status.into();
+                        s.alt = Act::Open(What::Menu(Menu::Bluetooth(d.id.clone())));
+                    }
                 }
-                ui.text(&d.name, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                ui.text(if d.connected { tr("Connected") } else { tr("Paired") }, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+                let key = if d.id.is_empty() {
+                    format!("bt-row:anon:{idx}:{}", d.name)
+                } else {
+                    format!("bt-row:{}", d.id)
+                };
+                ui.out.sprites.push(Sprite {
+                    key,
+                    r: row,
+                    draw: Drawn::BluetoothRow {
+                        name: d.name.clone(),
+                        status: status.into(),
+                        connected: d.connected,
+                        warn,
+                        battery: d.battery,
+                    },
+                    magnify: false,
+                });
             }
         }
         Quick::Sound => {
@@ -765,6 +812,17 @@ mod tests {
         assert_eq!(glyphs, [g::GAMEPAD, g::MOUSE, g::HEADPHONES, g::DEVICE]);
         let unique: std::collections::HashSet<char> = glyphs.into_iter().collect();
         assert_eq!(unique.len(), 4);
+    }
+
+    #[test]
+    fn device_glyph_also_distinguishes_keyboard() {
+        use smooth_core::devices::Kind as K;
+        assert_eq!(device_glyph(K::Keyboard), g::KEYBOARD);
+        let unique: std::collections::HashSet<char> = [K::Gamepad, K::Mouse, K::Keyboard, K::Headphones, K::Other]
+            .into_iter()
+            .map(device_glyph)
+            .collect();
+        assert_eq!(unique.len(), 5);
     }
 
     #[test]

@@ -14,6 +14,27 @@ pub struct Hit {
     pub folder: bool,
 }
 
+/// Recover spelling from the directory entry without following a shortcut or symlink.
+/// Only report a missing file when the root of its drive or share is available.
+pub fn recent_file(path: &str) -> Result<Option<Hit>> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW, FILE_ATTRIBUTE_DIRECTORY};
+    let p = Path::new(path);
+    let mut entry = WIN32_FIND_DATAW::default();
+    match unsafe { FindFirstFileW(&HSTRING::from(path), &mut entry) } {
+        Ok(handle) => {
+            let _ = unsafe { FindClose(handle) };
+            let n = entry.cFileName.iter().position(|&c| c == 0).unwrap_or(entry.cFileName.len());
+            let name = String::from_utf16_lossy(&entry.cFileName[..n]);
+            let path = p.with_file_name(&name).to_string_lossy().into_owned();
+            Ok(Some(Hit { name, path, folder: entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 }))
+        }
+        Err(e) if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].iter().any(|code| e.code() == code.to_hresult())
+            && p.ancestors().last().is_some_and(Path::is_dir) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// One file or subfolder inside a folder shown on the bar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {

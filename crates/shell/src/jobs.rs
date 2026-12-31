@@ -64,6 +64,7 @@ pub enum Msg {
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
+    RecentFiles(Vec<(String, Option<os::files::Hit>)>),
     Folder(String, bool, Vec<os::files::Entry>),
     Weather(Option<Weather>),
     Downloads(Vec<os::downloads::Download>),
@@ -370,6 +371,30 @@ pub fn folder(link: &Link, path: String) {
         let (exists, items) = os::files::list_dir(&path, 120);
         if FOLDER_TURN.load(SeqCst) == turn {
             link.send(Msg::Folder(path, exists, items));
+        }
+    });
+}
+
+static RECENT_TURN: AtomicU64 = AtomicU64::new(0);
+pub fn recent_files(link: &Link, history: &smooth_core::search::SearchHistory) {
+    let turn = RECENT_TURN.fetch_add(1, SeqCst) + 1;
+    let paths: Vec<_> = history.recent().iter().filter_map(|r| r.key.strip_prefix("file:").map(str::to_owned)).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let link = link.clone();
+    thread("recent-files", move || {
+        let mut checked = Vec::new();
+        for path in paths {
+            if RECENT_TURN.load(SeqCst) != turn {
+                return;
+            }
+            if let Ok(file) = os::files::recent_file(&path) {
+                checked.push((format!("file:{path}"), file));
+            }
+        }
+        if RECENT_TURN.load(SeqCst) == turn {
+            link.send(Msg::RecentFiles(checked));
         }
     });
 }

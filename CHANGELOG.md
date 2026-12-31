@@ -3,6 +3,34 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 1.3.3
+
+<!-- ru -->
+
+### Главное, что поменялось
+
+- Сопряжённые наушники и колонки Bluetooth теперь можно подключить и отключить прямо из панели: нажмите на устройство в списке Bluetooth.
+- Правая кнопка по устройству Bluetooth открывает меню: подключить или отключить, вывести звук на него, открыть свойства звука, удалить устройство. Перед удалением панель всегда спрашивает.
+- Нажмите на строку поиска в Пуске, и появится «Недавнее»: программы, файлы, сайты и запросы, которые вы открывали через поиск. Ненужное можно убрать крестиком, а всё сразу — кнопкой «Очистить».
+
+### Мелкие изменения и исправления
+
+- Строки в «Недавнем» и в списке Bluetooth плавно появляются, исчезают и сдвигаются на новое место.
+- Если Windows не переключила звук на выбранное устройство, панель пробует ещё раз и показывает то, которое работает на самом деле.
+
+<!-- en -->
+
+### Main changes
+
+- Paired Bluetooth headphones and speakers can now be connected and disconnected from the bar: click the device in the Bluetooth list.
+- Right-click a Bluetooth device for a menu: connect or disconnect it, play sound through it, open its sound properties or remove it. The bar always asks before removing a device.
+- Click the search box in Start to see “Recent”: apps, files, websites and searches you opened from search. Remove one with its cross, or everything with “Clear”.
+
+### Minor changes and fixes
+
+- Rows in “Recent” and in the Bluetooth list appear, disappear and move to their new place smoothly.
+- If Windows does not switch sound to the chosen device, the bar tries once more and shows the one that is really in use.
+
 ## 1.3.2
 
 <!-- ru -->

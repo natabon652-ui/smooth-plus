@@ -530,6 +530,10 @@ fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
 }
 
+pub fn showing_pins(st: &State) -> bool {
+    st.folder.is_none() && !st.letters && !st.search_recents && !searching(st)
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if searching(st) {
         let list = (st.results.len().min(ROWS) as f32 * ROW).max(CARD + 3.0 * LINE);
@@ -562,17 +566,35 @@ pub fn draw(ui: &mut Ui) {
     }
     let mut foot = a.cut_bottom(40.0);
     a.cut_bottom(10.0);
-    if let Some((_, apps)) = opened(st) {
-        ui.out.body = Some((a, 30.0 + apps.len().div_ceil(COLS).max(1) as f32 * TILE));
-    }
-    let list = grid_bottom(layout_count(st))
-        + added_height(st)
-        + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 }
-        + if listed(st).is_empty() { 0.0 } else { 34.0 + lettered(st).len() as f32 * LETTER + listed(st).len() as f32 * LINE_APP };
-    if opened(st).is_none() {
-        // The letters fit without scrolling.
-        ui.out.body = Some((a, if st.letters { a.h } else { list }));
-    }
+    let total = if st.search_recents {
+        let mut head = a.cut_top(HEAD).inset(6.0, 0.0);
+        let back = head.cut_left(34.0);
+        ui.center("\u{2190}", back, 17.0, 600, c.text);
+        ui.spot(back, tr("Back"), 10.0, Act::SearchBack);
+        let ru = smooth_core::i18n::russian();
+        let enabled = st.cfg.search.remember;
+        if enabled && !st.results.is_empty() {
+            let clear = if ru { tr("Clear recent searches") } else { "Clear" };
+            ui.button(head.cut_right(94.0), None, clear, Kind::Quiet, Act::ClearRecentSearches);
+        }
+        ui.text(if ru { tr("Recent searches") } else { tr("Recent") }, head, 14.0, 600, c.text);
+        a.cut_top(6.0);
+        if enabled && !st.results.is_empty() {
+            (st.results.len() as f32 * ROW).max(a.h)
+        } else {
+            a.h
+        }
+    } else if st.letters {
+        a.h
+    } else if let Some((_, apps)) = opened(st) {
+        HEAD + apps.len().div_ceil(COLS).max(1) as f32 * TILE
+    } else {
+        grid_bottom(layout_count(st))
+            + added_height(st)
+            + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 }
+            + if listed(st).is_empty() { 0.0 } else { 34.0 + lettered(st).len() as f32 * LETTER + listed(st).len() as f32 * LINE_APP }
+    };
+    ui.out.body = Some((a, total));
 
     let me = foot.cut_left(260.0);
     let pic = rect(me.x, me.cy() - 15.0, 30.0, 30.0);
@@ -709,6 +731,9 @@ fn row_icon(ui: &mut Ui, id: &str, pic: Rect) {
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
+    if st.search_recents {
+        return recents(ui, a);
+    }
     if st.letters {
         return letters(ui, a);
     }
@@ -833,6 +858,13 @@ pub fn result_row(act: &Act, role: Role) -> Option<usize> {
     }
 }
 
+pub fn pointed_recent_row(act: &Act, role: Role, results: &[Hit]) -> Option<usize> {
+    result_row(act, role).or_else(|| match act {
+        Act::ForgetSearch(key) => results.iter().position(|h| h.key.as_deref() == Some(key.as_str())),
+        _ => None,
+    })
+}
+
 #[test]
 fn only_search_rows_share_the_selection_highlight() {
     let act = Act::Result(2);
@@ -840,6 +872,134 @@ fn only_search_rows_share_the_selection_highlight() {
     assert_eq!(result_row(&act, Role::Radio(true)), Some(2));
     assert_eq!(result_row(&act, Role::Button), None);
     assert_eq!(result_row(&Act::None, Role::Radio(false)), None);
+}
+
+fn result_spot(ui: &mut Ui, h: &Hit, i: usize, q: Rect) {
+    let st = ui.st;
+    if i == st.selected {
+        ui.out.ring = Some((q, 13.0));
+    }
+    let s = ui.spot(q, &format!("{}. {}", h.title, h.kind), 13.0, Act::Result(i));
+    s.role = Role::Radio(i == st.selected);
+    s.alt = match (&h.act, &h.icon) {
+        (Act::Launch(id), _) => Act::Open(What::Menu(Menu::StartApp(id.clone()))),
+        (_, IconRef::File(p)) => Act::Open(What::Menu(Menu::File(p.clone()))),
+        _ => Act::None,
+    };
+}
+
+#[test]
+fn recent_rows_scroll_with_fixed_head_and_keep_panel_size() {
+    use windows::Win32::System::WinRT::*;
+    let _ = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })
+    };
+    struct LangGuard;
+    impl Drop for LangGuard {
+        fn drop(&mut self) {
+            smooth_core::i18n::set_russian_here(None);
+        }
+    }
+    let _lang = LangGuard;
+    smooth_core::i18n::set_russian_here(Some(false));
+
+    let gfx = smooth_compose::Gfx::new().unwrap();
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+    let mut st = State::new(Default::default(), look);
+    st.cfg.bar.start_pins = Some((0..18).map(|i| i.to_string()).collect());
+    st.apps.push(Default::default());
+    for i in 0..30 {
+        st.search_history.remember(&format!("web:q{i}"), false);
+    }
+    st.results = crate::search::recents(&st);
+    assert_eq!(st.results.len(), 30);
+    for (w, h) in [(1920.0, 1080.0), (800.0, 600.0), (800.0 / 1.5, 600.0 / 1.5)] {
+        let ctx = Ctx { apps: 4, monitor: 0, w, h, zoom: 1.0 };
+        st.search_recents = false;
+        let home = size(&st, ctx);
+        st.search_recents = true;
+        assert_eq!(size(&st, ctx), home);
+
+        let mut chrome = Out::default();
+        let _ = gfx.offscreen(home.0.ceil() as u32, home.1.ceil() as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            draw(&mut ui);
+            chrome = ui.out;
+        });
+        assert!(chrome.spots.iter().any(|s| matches!(s.act, Act::SearchBack)));
+        assert!(chrome.spots.iter().any(|s| matches!(s.act, Act::ClearRecentSearches) && s.label == "Clear"));
+        let (area, total) = chrome.body.expect("recents uses scrolling body");
+        assert!(area.y > PAD + 48.0 + HEAD);
+        assert_eq!(total, (30.0 * ROW).max(area.h));
+
+        let mut list = Out::default();
+        let _ = gfx.offscreen(area.w.ceil() as u32, total.ceil() as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            body(&mut ui);
+            list = ui.out;
+        });
+        assert_eq!(list.sprites.len(), 30);
+    }
+
+    // In Russian mode, the Clear button reads «Очистить», while weather "Clear" remains «Ясно».
+    smooth_core::i18n::set_russian_here(Some(true));
+    let ctx = Ctx { apps: 4, monitor: 0, w: 1920.0, h: 1080.0, zoom: 1.0 };
+    let (w, h) = size(&st, ctx);
+    let mut chrome = Out::default();
+    let _ = gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+        let mut ui = Ui::new(p, &st, ctx);
+        draw(&mut ui);
+        chrome = ui.out;
+    });
+    assert!(chrome.spots.iter().any(|s| matches!(s.act, Act::ClearRecentSearches) && s.label == "Очистить"));
+    assert_eq!(tr("Clear"), "Ясно");
+}
+
+fn recents(ui: &mut Ui, mut a: Rect) {
+    let st = ui.st;
+    let enabled = st.cfg.search.remember;
+    if !enabled {
+        let label = tr("Search settings");
+        let text = tr("Search history is off");
+        let button = if a.h < 120.0 {
+            ui.center(text, a.cut_top(36.0), 13.0, 600, ui.c.dim);
+            a.center(200.0, 34.0)
+        } else {
+            let mut prompt = a.center(a.w, 120.0);
+            ui.empty(prompt.cut_top(80.0), g::SEARCH, text, tr("Turn it on to see recent searches here."));
+            prompt.center(200.0, 34.0)
+        };
+        ui.button(button, None, label, Kind::Normal, Act::Open(What::Settings(Page::Search)));
+        return;
+    }
+    if st.results.is_empty() {
+        ui.empty(a, g::SEARCH, tr("Nothing here yet"), tr("What you open from search will appear here."));
+        return;
+    }
+    for (i, h) in st.results.iter().enumerate() {
+        let Some(key) = &h.key else { continue };
+        let q = a.cut_top(ROW).inset(0.0, 1.5);
+        result_spot(ui, h, i, q);
+        let remove = i == st.selected;
+        if remove {
+            let cross = q.inset(10.0, 0.0).cut_right(30.0).center(30.0, 30.0);
+            ui.icon_spot(cross, tr("Remove from the list"), 12.0, Act::ForgetSearch(key.clone())).detail = h.title.clone();
+        }
+        let (icon, glyph) = match &h.icon {
+            IconRef::App(id) => (st.start_icon(id), None),
+            IconRef::File(path) => (st.icon(path), None),
+            IconRef::Glyph(g) => (None, Some(*g)),
+        };
+        ui.out.sprites.push(Sprite {
+            key: format!("search:{key}"), r: q, magnify: false,
+            draw: Drawn::SearchRow { icon, glyph, title: h.title.clone(), kind: h.kind, remove },
+        });
+    }
 }
 
 fn results(ui: &mut Ui, mut a: Rect) {
@@ -864,16 +1024,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
     for (i, h) in st.results.iter().take(ROWS).enumerate() {
         let r = a.cut_top(ROW);
         let q = r.inset(0.0, 1.5);
-        if i == st.selected {
-            ui.out.ring = Some((q, 13.0));
-        }
-        let s = ui.spot(q, &format!("{}. {}", h.title, h.kind), 13.0, Act::Result(i));
-        s.role = Role::Radio(i == st.selected);
-        s.alt = match (&h.act, &h.icon) {
-            (Act::Launch(id), _) => Act::Open(What::Menu(Menu::StartApp(id.clone()))),
-            (_, IconRef::File(p)) => Act::Open(What::Menu(Menu::File(p.clone()))),
-            _ => Act::None,
-        };
+        result_spot(ui, h, i, q);
         let mut r = q.inset(10.0, 0.0);
         match &h.icon {
             IconRef::App(k) => ui.start_app(k, r.cut_left(30.0).center(28.0, 28.0)),

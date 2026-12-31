@@ -78,6 +78,8 @@ pub fn title(st: &State, w: &What) -> String {
         What::Welcome(_) => smooth_core::NAME.into(),
         What::Switcher => tr("Switch windows").into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
+        What::Menu(Menu::Bluetooth(id)) => st.net.devices.iter().find(|d| d.id == *id).map_or_else(|| tr("Menu").into(), |d| d.name.clone()),
+        What::Menu(Menu::BluetoothForget(id)) => menu::bluetooth_question(st, id),
         What::Menu(Menu::Theme(name)) => menu::theme_question(name),
         What::Menu(Menu::Set(name)) => menu::set_question(name),
         What::Menu(Menu::RestoreSession) => tr("Restore previous windows").into(),
@@ -133,6 +135,7 @@ pub fn topics(w: &What) -> u32 {
         What::Downloads => DOWNLOADS,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA | DISCORD | DISCORD_TIME,
         What::Carried(_) | What::Lifted => APPS | ICONS,
+        What::Menu(Menu::Bluetooth(_) | Menu::BluetoothForget(_)) => VIEW | NET | SOUND,
         What::Menu(_) => VIEW,
         What::Tip(_) | What::SettingsTip(..) => 0,
         What::AppVolume => SOUND | ICONS | VIEW,
@@ -142,9 +145,10 @@ pub fn topics(w: &What) -> u32 {
 
 /// What a surface is, in two parts: the panel around the list, and the list in it. The month
 /// in Home is in neither: opening it only makes the panel taller, painted in place.
+#[derive(PartialEq, Eq)]
 pub struct Key {
     shell: String,
-    content: String,
+    pub(crate) content: String,
 }
 
 /// How much of a surface a change replaces.
@@ -194,7 +198,7 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
-        What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), format!("{:?}{}", st.folder, st.letters)),
+        What::Start => (format!("start{}", st.draft(Field::Search).trim().is_empty()), format!("{:?}{}{}", st.folder, st.letters, st.search_recents)),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(_) if !st.draft(Field::FindSetting).is_empty() => ("settings".into(), "find".into()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
@@ -416,7 +420,7 @@ mod tests {
         ];
         st.top = (0..4).map(|i| Process { exe: format!(r"C:\Apps\App{i}.exe"), cpu: 0.12, memory: 400 << 20 }).collect();
         st.sound.device = "d1".into();
-        st.sound.devices = (1..=3).map(|i| AudioDevice { id: format!("d{i}"), name: format!("Output {i}"), headphones: i == 1 }).collect();
+        st.sound.devices = (1..=3).map(|i| AudioDevice { id: format!("d{i}"), name: format!("Output {i}"), headphones: i == 1, ..Default::default() }).collect();
         st.sound.sessions = (0..3).map(|i| AudioSession { exe: format!(r"C:\Apps\App{i}.exe"), volume: 0.6, muted: false, playing: true }).collect();
         st.weather = Some(Weather { temp: 18.0, feels: 17.0, wind: 8.0, humidity: 50.0, sky: Sky::Clear, day: true, hours: vec![], days: vec![] });
         st.transfers = (0..3).map(|i| Download { name: format!("file{i}.zip"), source: Some("Browser"), folder: r"C:\Downloads".into(), received: 50 << 20, total: Some(100 << 20) }).collect();

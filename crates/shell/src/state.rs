@@ -94,6 +94,8 @@ pub enum Menu {
     Folders(String),
     /// Asks first: many uninstallers do not.
     Uninstall(String),
+    Bluetooth(String),
+    BluetoothForget(String),
     /// Asks before Explorer is started again.
     Explorer,
     /// Asks before the bar itself ends.
@@ -421,10 +423,15 @@ pub enum Act {
     Submit(Field),
     Slide(Slide),
     Result(usize),
+    SearchBack,
+    ForgetSearch(String),
+    ClearRecentSearches,
     Session(Session),
     Wifi(bool),
     WifiScan,
     Bluetooth(bool),
+    BluetoothAudio(String, bool),
+    BluetoothRemove(String),
     Connect(String, bool),
     Disconnect,
     Output(String),
@@ -525,7 +532,7 @@ pub struct Hit {
     /// Further things to do: glyph, name, action.
     pub more: Vec<(char, &'static str, Act)>,
     pub score: i32,
-    /// Stable local key for remembering search picks (`None` for transient results like sums or web queries).
+    /// Stable local key for remembering search picks (`None` for transient results like sums or notes).
     pub key: Option<String>,
 }
 
@@ -902,6 +909,10 @@ pub struct State {
     pub pad: crate::notes::Pad,
     pub field: Option<Field>,
     pub results: Vec<Hit>,
+    /// Return here when the typed query is erased.
+    pub search_recents: bool,
+    /// Scroll offset preserved for plain pins while viewing recents or search results.
+    pub start_pins_scroll: Cell<f32>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     /// Clipboard link item currently showing its QR code in Win+V.
@@ -1154,6 +1165,8 @@ impl State {
             drafts: Default::default(),
             field: None,
             results: vec![],
+            search_recents: false,
+            start_pins_scroll: Cell::new(0.0),
             clips: vec![],
             qr_item: None,
             qr_cache: Default::default(),
@@ -1294,6 +1307,10 @@ impl State {
         let typed = |f: Field, t: &str| self.field == Some(f) && self.draft(f).trim() != t;
         *k != *c || typed(Field::Name, &c.general.name) || typed(Field::Font, &c.look.font) || typed(Field::Github, &c.feeds.github)
     }
+    pub fn showing_recents(&self) -> bool {
+        self.search_recents && self.draft(Field::Search).trim().is_empty()
+    }
+
     pub fn draft(&self, f: Field) -> &str {
         if f == Field::Note {
             return self.area.edit.text();

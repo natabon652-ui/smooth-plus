@@ -6,6 +6,7 @@ use std::collections::HashSet;
 pub enum Kind {
     Gamepad,
     Mouse,
+    Keyboard,
     Headphones,
     #[default]
     Other,
@@ -148,6 +149,9 @@ pub fn classify(name: &str, category: &str) -> Kind {
         if contains_any(&cat, &["mouse", "trackball", "pointing"]) {
             return Kind::Mouse;
         }
+        if contains_any(&cat, &["keyboard", "keypad"]) {
+            return Kind::Keyboard;
+        }
         if contains_any(&cat, &["headphone", "headset", "earbud", "earphone", "handsfree"]) {
             return Kind::Headphones;
         }
@@ -181,6 +185,9 @@ pub fn classify(name: &str, category: &str) -> Kind {
         ],
     ) {
         return Kind::Mouse;
+    }
+    if contains_any(&n, &["keyboard", "keypad", "клавиатур"]) {
+        return Kind::Keyboard;
     }
     Kind::Other
 }
@@ -493,6 +500,10 @@ mod tests {
         assert_eq!(classify("WH-1000XM5", ""), Kind::Headphones);
         assert_eq!(classify("Наушники Sony", ""), Kind::Headphones);
         assert_eq!(classify("Mystery Device", "Audio.Headphones"), Kind::Headphones);
+
+        assert_eq!(classify("Magic Keyboard", ""), Kind::Keyboard);
+        assert_eq!(classify("Беспроводная клавиатура", ""), Kind::Keyboard);
+        assert_eq!(classify("Mystery Device", "Input.Keyboard"), Kind::Keyboard);
 
         assert_eq!(classify("Keychron K2", ""), Kind::Other);
         assert_eq!(classify("JBL Flip 6", "Audio.Speaker"), Kind::Other);

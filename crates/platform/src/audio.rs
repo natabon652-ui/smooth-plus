@@ -7,17 +7,121 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::Duration;
 use windows::core::*;
-use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
+use windows::Win32::Devices::Properties::{DEVPKEY_Device_ContainerId, DEVPKEY_Device_FriendlyName, DEVPKEY_Device_InstanceId};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::*;
+use windows::Win32::System::Com::{StructuredStorage::PropVariantToGUID, *};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioRole {
+    Stereo,
+    #[default]
+    Other,
+    HandsFree,
+}
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Device {
     pub id: String,
     pub name: String,
     pub headphones: bool,
+    pub container: String,
+    pub role: AudioRole,
+}
+
+fn role_rank(role: AudioRole) -> u8 {
+    match role {
+        AudioRole::Stereo => 0,
+        AudioRole::Other => 1,
+        AudioRole::HandsFree => 2,
+    }
+}
+
+fn strip_bus_prefix(s: &str) -> &str {
+    let s = s.strip_prefix("{2}.").unwrap_or(s);
+    s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\??\")).unwrap_or(s)
+}
+
+fn bus_enumerator(s: &str) -> &str {
+    let s = strip_bus_prefix(s);
+    s.split(['#', '\\']).next().unwrap_or("")
+}
+
+pub(crate) fn classify_bt_audio_role(path: &str, instance: &str, form_factor: u32) -> AudioRole {
+    for raw in [path, instance] {
+        let bus = bus_enumerator(raw).to_ascii_uppercase();
+        if bus == "BTHHFENUM" {
+            return AudioRole::HandsFree;
+        }
+        let low = raw.to_ascii_lowercase();
+        if low.contains("bthhfpaudio")
+            || low.contains("{0000111e-")
+            || low.contains("{0000111f-")
+            || low.contains("{00001108-")
+            || low.contains("{00001112-")
+        {
+            return AudioRole::HandsFree;
+        }
+        if matches!(bus.as_str(), "BTHA2DP" | "BTHLEDEVICE" | "BTHLE")
+            || low.contains("{0000110b-")
+            || low.contains("{0000110a-")
+            || low.contains("{0000110d-")
+        {
+            return AudioRole::Stereo;
+        }
+    }
+    match form_factor as i32 {
+        5 | 6 => AudioRole::HandsFree,
+        1..=3 => AudioRole::Stereo,
+        _ => AudioRole::Other,
+    }
+}
+
+/// Picks the best active render endpoint matching a Bluetooth container id.
+/// Prefers stereo (A2DP) over other endpoints and Hands-Free, never matches by name.
+pub fn bt_endpoint<'a>(devices: &'a [Device], container: &str) -> Option<&'a Device> {
+    choose_bt_endpoint(devices.iter().map(|d| (true, true, d)), container)
+}
+
+fn choose_bt_endpoint<'a>(
+    endpoints: impl IntoIterator<Item = (bool, bool, &'a Device)>,
+    container: &str,
+) -> Option<&'a Device> {
+    if container.is_empty() {
+        return None;
+    }
+    endpoints
+        .into_iter()
+        .filter(|(render, active, d)| {
+            *render && *active && !d.container.is_empty() && d.container.eq_ignore_ascii_case(container)
+        })
+        .map(|(_, _, d)| d)
+        .min_by_key(|d| role_rank(d.role))
+}
+
+unsafe fn endpoint_bus_ids(d: &IMMDevice, e: &IMMDeviceEnumerator) -> (String, String) {
+    unsafe {
+        let Ok(topology) = d.Activate::<IDeviceTopology>(CLSCTX_ALL, None) else {
+            return (String::new(), String::new());
+        };
+        let path = topology
+            .GetConnector(0)
+            .and_then(|c| c.GetDeviceIdConnectedTo())
+            .map(take)
+            .unwrap_or_default();
+        if path.is_empty() {
+            return (String::new(), String::new());
+        }
+        let ik = DEVPKEY_Device_InstanceId;
+        let instance = e
+            .GetDevice(&HSTRING::from(&path))
+            .and_then(|filter| filter.OpenPropertyStore(STGM_READ))
+            .and_then(|store| store.GetValue(&PROPERTYKEY { fmtid: ik.fmtid, pid: ik.pid }))
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        (path, instance)
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
@@ -107,16 +211,54 @@ impl IMMNotificationClient_Impl for Listener_Impl {
 fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
+/// The outputs that belong to one and the same device.
+fn shared_containers(devices: &[Device]) -> Vec<usize> {
+    let same = |a: &Device, b: &Device| !a.container.is_empty() && a.container.eq_ignore_ascii_case(&b.container);
+    (0..devices.len()).filter(|&i| devices.iter().enumerate().any(|(j, d)| i != j && same(&devices[i], d))).collect()
+}
+/// Asks for an output and looks whether it has really become the one in use. Asks once more if it has not.
+fn switch_output(want: &str, mut ask: impl FnMut(), mut current: impl FnMut() -> String, mut wait: impl FnMut()) -> bool {
+    for _ in 0..2 {
+        ask();
+        for _ in 0..5 {
+            if current().eq_ignore_ascii_case(want) {
+                return true;
+            }
+            wait();
+        }
+    }
+    false
+}
 fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
     unsafe {
         let c = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let mut out = vec![];
+        let (mut out, mut forms) = (vec![], vec![]);
         for i in 0..c.GetCount()? {
             let d = c.Item(i)?;
             let p = d.OpenPropertyStore(STGM_READ)?;
             let key = PROPERTYKEY { fmtid: DEVPKEY_Device_FriendlyName.fmtid, pid: DEVPKEY_Device_FriendlyName.pid };
+            let ck = PROPERTYKEY { fmtid: DEVPKEY_Device_ContainerId.fmtid, pid: DEVPKEY_Device_ContainerId.pid };
             let form = p.GetValue(&PKEY_AudioEndpoint_FormFactor).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(1);
-            out.push(Device { id: take(d.GetId()?), name: p.GetValue(&key)?.to_string(), headphones: matches!(form as i32, 3 | 5) });
+            let container = p
+                .GetValue(&ck)
+                .ok()
+                .and_then(|v| PropVariantToGUID(&v).ok())
+                .map(|g| crate::net::bt_audio::container(Some(g)))
+                .unwrap_or_default();
+            forms.push((d.clone(), form));
+            out.push(Device {
+                id: take(d.GetId()?),
+                name: p.GetValue(&key)?.to_string(),
+                headphones: matches!(form as i32, 3 | 5),
+                container,
+                role: AudioRole::Other,
+            });
+        }
+        // Asking the driver may take long while headphones come and go, so only when there is something to choose from.
+        for i in shared_containers(&out) {
+            let (d, form) = &forms[i];
+            let (path, instance) = endpoint_bus_ids(d, e);
+            out[i].role = classify_bt_audio_role(&path, &instance, *form);
         }
         Ok(out)
     }
@@ -247,6 +389,7 @@ pub fn start(post: Post<Sound>, stepped: Post<Stepped>) -> Sender<Cmd> {
         let mut next = Cmd::Refresh;
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
+        let mut tell = false;
         loop {
             let current = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
             let id = current.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
@@ -310,11 +453,19 @@ pub fn start(post: Post<Sound>, stepped: Post<Stepped>) -> Sender<Cmd> {
             match &next {
                 Cmd::Device(id) => {
                     if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
-                        let id = HSTRING::from(id);
-                        for role in [eConsole, eMultimedia, eCommunications] {
-                            let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
-                        }
+                        let to = HSTRING::from(id);
+                        let ask = || {
+                            for role in [eConsole, eMultimedia, eCommunications] {
+                                let _ = p.SetDefaultEndpoint(PCWSTR(to.as_ptr()), role).ok();
+                            }
+                        };
+                        let current = || e.GetDefaultAudioEndpoint(eRender, eMultimedia).and_then(|d| d.GetId()).map(take).unwrap_or_default();
+                        switch_output(id, ask, current, || std::thread::sleep(Duration::from_millis(20)));
                     }
+                    // The panel shows the choice before Windows agrees: tell it what is true, even if nothing has changed.
+                    tell = true;
+                    next = Cmd::Refresh;
+                    continue;
                 }
                 Cmd::Watch(w) => {
                     watch = *w;
@@ -337,7 +488,7 @@ pub fn start(post: Post<Sound>, stepped: Post<Stepped>) -> Sender<Cmd> {
                 }
             }
             first = false;
-            if now != last {
+            if now != last || std::mem::take(&mut tell) {
                 last = now.clone();
                 post(now);
             }
@@ -533,5 +684,93 @@ mod tests {
         let other = coalesce(&mut next, Cmd::StepApp(app("Discord"), -2, 3));
         assert!(matches!(other, Some(Cmd::StepApp(a, -2, 3)) if a.id == "Discord"));
         assert!(matches!(&next, Cmd::StepApp(a, 6, 2) if a.id == "Spotify"));
+    }
+
+    #[test]
+    fn an_output_is_checked_after_it_was_chosen() {
+        use std::cell::Cell;
+        let run = |works_at: u32| {
+            let (asked, waits) = (Cell::new(0), Cell::new(0));
+            let ok = switch_output("{B}", || asked.set(asked.get() + 1), || if asked.get() >= works_at { "{b}".into() } else { "{a}".into() }, || waits.set(waits.get() + 1));
+            (ok, asked.get(), waits.get())
+        };
+        assert_eq!(run(1), (true, 1, 0));
+        assert_eq!(run(2), (true, 2, 5), "asked once more");
+        assert_eq!(run(9), (false, 2, 10), "gives up and does not hang");
+    }
+    #[test]
+    fn only_outputs_of_one_device_are_told_apart() {
+        let d = |c: &str| Device { container: c.into(), ..Default::default() };
+        assert_eq!(shared_containers(&[d("a"), d("b"), d("A"), d(""), d("")]), [0, 2]);
+        assert!(shared_containers(&[d("a"), d("b")]).is_empty());
+    }
+    #[test]
+    fn bt_endpoint_picks_active_render_and_prefers_stereo_over_hands_free() {
+        let ep = |id: &str, name: &str, container: &str, role| Device {
+            id: id.into(),
+            name: name.into(),
+            headphones: true,
+            container: container.into(),
+            role,
+        };
+        let target = "{11111111-1111-1111-1111-111111111111}";
+        let other = "{22222222-2222-2222-2222-222222222222}";
+
+        // Capture endpoints are never chosen even if stereo/matching container, and same name with other container is ignored.
+        let cap_only = [
+            (false, true, ep("cap-hfp", "Sony XM5", target, AudioRole::HandsFree)),
+            (false, true, ep("cap-a2dp", "Sony XM5", target, AudioRole::Stereo)),
+            (true, true, ep("other-a2dp", "Sony XM5", other, AudioRole::Stereo)),
+        ];
+        assert_eq!(choose_bt_endpoint(cap_only.iter().map(|(r, a, d)| (*r, *a, d)), target), None);
+
+        // Inactive (unplugged) stereo does not beat active hands-free.
+        let unplugged_a2dp = [
+            (true, false, ep("ren-a2dp", "Headphones", target, AudioRole::Stereo)),
+            (true, true, ep("ren-hfp", "Headset", target, AudioRole::HandsFree)),
+            (false, true, ep("cap-hfp", "Headset Mic", target, AudioRole::HandsFree)),
+        ];
+        assert_eq!(
+            choose_bt_endpoint(unplugged_a2dp.iter().map(|(r, a, d)| (*r, *a, d)), target).map(|d| d.id.as_str()),
+            Some("ren-hfp")
+        );
+
+        // When both active render HFP and A2DP exist, stereo (A2DP) wins even if HFP comes first.
+        let hfp = ep("ren-hfp", "Headphones (AG Audio)", target, AudioRole::HandsFree);
+        let generic = ep("ren-other", "Bluetooth Audio", target, AudioRole::Other);
+        let a2dp = ep("ren-a2dp", "Speaker (Different Name)", target, AudioRole::Stereo);
+        let capture = ep("cap-hfp", "Headset Microphone", target, AudioRole::HandsFree);
+        let mixed = [
+            (false, true, &capture),
+            (true, true, &hfp),
+            (true, true, &generic),
+            (true, true, &a2dp),
+        ];
+        assert_eq!(choose_bt_endpoint(mixed, &target.to_ascii_uppercase()).map(|d| d.id.as_str()), Some("ren-a2dp"));
+
+        // Public slice helper matches by container id only, ignoring friendly name and empty ids.
+        let slice = [
+            ep("other", "WH-1000XM5", other, AudioRole::Stereo),
+            ep("hfp", "Hands-Free", target, AudioRole::HandsFree),
+            ep("a2dp", "Stereo", target, AudioRole::Stereo),
+        ];
+        assert_eq!(bt_endpoint(&slice, target).map(|d| d.id.as_str()), Some("a2dp"));
+        assert_eq!(bt_endpoint(&slice, ""), None);
+        let wrong = [ep("hfp", "Same Name", other, AudioRole::Stereo)];
+        assert_eq!(bt_endpoint(&wrong, target), None);
+
+        // Bus classification prefers A2DP/HFP markers over form factor, and ignores device names.
+        assert_eq!(
+            classify_bt_audio_role(r"{2}.\\?\BTHHFENUM#BthHFPAudio#8&123", "", 3),
+            AudioRole::HandsFree
+        );
+        assert_eq!(
+            classify_bt_audio_role(r"{2}.\\?\BTHENUM#{0000110b-0000-1000-8000-00805f9b34fb}_VID&01#7&1", "", 5),
+            AudioRole::Stereo
+        );
+        assert_eq!(
+            classify_bt_audio_role("", r"BTHA2DP\0000110b\7&1", 5),
+            AudioRole::Stereo
+        );
     }
 }

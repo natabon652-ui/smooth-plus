@@ -24,12 +24,25 @@ pub fn normalize_query(q: &str) -> String {
     q.split_whitespace().map(|w| w.chars().map(fold).collect::<String>()).collect::<Vec<_>>().join(" ")
 }
 
+/// Collapse runs of whitespace to single spaces and trim outer whitespace.
+pub fn single_spaces(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pick {
     pub count: u32,
     /// Timestamp (seconds) of the last selection.
     pub at: i64,
+}
+
+/// Original spelling for launching again. Only web entries carry the typed query.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Recent {
+    pub key: String,
+    pub folder: bool,
 }
 
 /// Local-only memory of what the user picked in Search, used to rank favourites higher.
@@ -40,25 +53,83 @@ pub struct SearchHistory {
     pub queries: BTreeMap<String, BTreeMap<String, Pick>>,
     /// Overall selection frequency per target key.
     pub targets: BTreeMap<String, Pick>,
+    /// None means an older history. An explicitly emptied list must stay empty.
+    pub recents: Option<Vec<Recent>>,
 }
 
 impl SearchHistory {
+    const MAX_RECENT: usize = 30;
     const MAX_QUERIES: usize = 200;
     const MAX_PER_QUERY: usize = 12;
     const MAX_TARGETS: usize = 300;
     const MAX_QUERY_CHARS: usize = 80;
 
     pub fn is_empty(&self) -> bool {
-        self.queries.is_empty() && self.targets.is_empty()
+        self.queries.is_empty() && self.targets.is_empty() && self.recent().is_empty()
     }
 
     pub fn remembered_targets(&self) -> usize {
-        self.targets.len()
+        self.targets.len() + self.recent().iter().filter(|r| !self.targets.contains_key(&r.key.to_lowercase())).count()
+    }
+
+    pub fn recent(&self) -> &[Recent] {
+        self.recents.as_deref().unwrap_or_default()
+    }
+
+    pub fn seed(&mut self, resolve: impl Fn(&str) -> Option<String>) -> bool {
+        if self.recents.is_some() || self.targets.is_empty() {
+            return false;
+        }
+        let mut old: Vec<_> = self.targets.iter().collect();
+        old.sort_by_key(|(_, p)| std::cmp::Reverse(p.at));
+        self.recents = Some(old.into_iter().filter_map(|(k, _)| resolve(k))
+            .take(Self::MAX_RECENT).map(|key| Recent { key, folder: false }).collect());
+        true
+    }
+
+    fn canonical_recent_key(key: &str) -> Option<String> {
+        if let Some(q) = key.strip_prefix("web:") {
+            let clean = single_spaces(q);
+            return (!clean.is_empty() && clean.chars().count() <= Self::MAX_QUERY_CHARS).then(|| format!("web:{clean}"));
+        }
+        if let Some(q) = key.strip_prefix("shortcut:") {
+            let clean = single_spaces(q);
+            return (!clean.is_empty() && clean.chars().count() <= Self::MAX_QUERY_CHARS && shortcut(&clean).is_some())
+                .then(|| format!("shortcut:{clean}"));
+        }
+        if let Some(u) = key.strip_prefix("url:") {
+            let clean = u.trim();
+            return (!clean.is_empty() && clean.chars().count() <= 2048 && as_url(clean).is_some()).then(|| format!("url:{clean}"));
+        }
+        (!key.trim().is_empty()).then(|| key.to_owned())
+    }
+
+    pub fn remember(&mut self, key: &str, folder: bool) -> bool {
+        let Some(clean) = Self::canonical_recent_key(key) else {
+            return false;
+        };
+        self.forget(&clean);
+        let list = self.recents.get_or_insert_with(Vec::new);
+        list.insert(0, Recent { key: clean, folder });
+        list.truncate(Self::MAX_RECENT);
+        true
+    }
+
+    pub fn forget(&mut self, key: &str) {
+        let id = Self::canonical_recent_key(key).unwrap_or_else(|| key.to_owned()).to_lowercase();
+        if let Some(list) = &mut self.recents {
+            list.retain(|r| Self::canonical_recent_key(&r.key).unwrap_or_else(|| r.key.clone()).to_lowercase() != id);
+        }
+    }
+
+    pub fn clear_recent(&mut self) {
+        self.recents = Some(Vec::new());
     }
 
     pub fn clear(&mut self) {
         self.queries.clear();
         self.targets.clear();
+        self.clear_recent();
     }
 
     /// Record that the user chose `target` while searching `query`.
@@ -278,6 +349,67 @@ mod tests {
         assert_eq!(shortcut("yt lo fi").unwrap().1, "https://www.youtube.com/results?search_query=lo%20fi");
         assert_eq!(encode("zażółć"), "za%C5%BC%C3%B3%C5%82%C4%87");
     }
+    #[test]
+    fn web_url_and_shortcut_recents_canonicalize_and_stay_distinct() {
+        let mut h = SearchHistory::default();
+        assert!(h.remember("web:cat ", false));
+        assert!(h.remember("web:  cat", false));
+        assert_eq!(h.recent().iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["web:cat"]);
+        assert!(h.remember("web:big   cat  ", false));
+        assert_eq!(h.recent()[0].key, "web:big cat");
+        h.forget("web:big cat ");
+        assert_eq!(h.recent().iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["web:cat"]);
+
+        assert!(h.remember("shortcut:yt   lofi   beats ", false));
+        assert!(h.remember("web:yt lofi beats", false));
+        assert!(h.remember("url: rust-lang.org ", false));
+        assert!(h.remember("web:rust-lang.org", false));
+        let keys: Vec<&str> = h.recent().iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["web:rust-lang.org", "url:rust-lang.org", "web:yt lofi beats", "shortcut:yt lofi beats", "web:cat"]);
+        assert!(!h.remember("shortcut:invalid nothing", false));
+        assert!(!h.remember("url:notes.txt", false));
+    }
+    #[test]
+    fn recent_picks_keep_spelling_order_and_limits() {
+        let mut h = SearchHistory::default();
+        for i in 0..35 {
+            h.remember(&format!("app:{i}"), false);
+        }
+        assert_eq!(h.recent().len(), 30);
+        assert_eq!(h.recent().last().unwrap().key, "app:5");
+        h.remember("web:Кот", false);
+        h.remember("file:C:/Work", true);
+        h.remember("web:КОТ", false);
+        assert_eq!(h.recent()[0].key, "web:КОТ");
+        assert!(h.recent()[1].folder);
+        assert_eq!(h.recent()[2].key, "app:34");
+        assert!(!h.remember(&format!("web:{}", "я".repeat(81)), false));
+        h.forget("web:кот");
+        assert_eq!(h.remembered_targets(), 29);
+        assert!(!h.is_empty());
+        h.clear();
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn old_search_history_seeds_only_once_and_removal_preserves_ranking() {
+        let mut h: SearchHistory = serde_json::from_str(r#"{"queries":{"a":{"app:a":{"count":2,"at":1}}},
+            "targets":{"app:a":{"at":1},"app:b":{"at":3},"cmd:gone":{"at":4}}}"#).unwrap();
+        let rank = h.bonus("a", "app:a", 5);
+        assert!(h.seed(|k| k.starts_with("app:").then(|| k.to_owned())));
+        assert_eq!(h.recent()[0].key, "app:b");
+        assert_eq!(h.recent().len(), 2);
+        h.forget("app:A");
+        assert_eq!(h.bonus("a", "app:a", 5), rank);
+        h.clear_recent();
+        let mut back: SearchHistory = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+        assert!(!back.seed(|k| Some(k.into())));
+        assert!(back.recent().is_empty());
+        assert_eq!(back.bonus("a", "app:a", 5), rank);
+        back.clear();
+        assert!(back.is_empty());
+    }
+
     #[test]
     fn search_history_boosts_chosen_items_caps_size_and_clears() {
         let mut h = SearchHistory::default();

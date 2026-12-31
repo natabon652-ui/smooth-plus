@@ -597,6 +597,8 @@ pub struct App {
     pub taking: Option<crate::clips::Taking>,
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
+    /// After removing a recent search row, keep settling selection onto the row arriving under the pointer.
+    pub sync_recents_pointer: bool,
     apps_at: Option<Instant>,
     /// How long to wait before each further look at them, the next one last.
     apps_again: Vec<u64>,
@@ -661,7 +663,9 @@ impl App {
         st.screen = store::load(&file("screen.json"));
         let session_id = util::logon_session_id();
         st.history = store::load(&file("windows.json"));
-        st.search_history = store::load(&file("search-history.json"));
+        if !run.hands_off {
+            st.search_history = store::load(&file("search-history.json"));
+        }
         // Promote the last session's windows on reboot, without ever launching anything automatically.
         let history_rolled = st.history.begin_session(session_id, st.now);
         st.battery = power::battery();
@@ -770,6 +774,7 @@ impl App {
             sketch: None,
             taking: None,
             reveal: false,
+            sync_recents_pointer: false,
             apps_at: None,
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
@@ -890,19 +895,71 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     pub fn settle(&mut self) -> Option<Instant> {
-        if self.dirty != 0 {
-            self.aside();
-            let dirty = std::mem::take(&mut self.dirty);
-            self.refresh(dirty);
+        loop {
+            if self.dirty != 0 {
+                self.aside();
+                let dirty = std::mem::take(&mut self.dirty);
+                self.refresh(dirty);
+            }
+            let now = Instant::now();
+            self.sync_recents_pointer(now);
+            if self.dirty == 0 {
+                break;
+            }
         }
         let now = Instant::now();
-        let mut next = None::<Instant>;
+        let mut next = self.next_recents_pointer_at(now);
         for s in &mut self.screens {
             if let Some(t) = s.tick(now) {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         }
         self.timers.iter().map(|t| t.1).chain(next).min()
+    }
+
+    pub(crate) fn sync_recents_pointer(&mut self, now: Instant) {
+        if !self.sync_recents_pointer || self.panel() != Some(&What::Start) || !self.st.showing_recents() || self.shown.menu.is_some() {
+            self.sync_recents_pointer = false;
+            return;
+        }
+        let Some((w, x, y)) = self.pointer.filter(|_| matches!(self.grab, crate::input::Grab::None)) else {
+            self.sync_recents_pointer = false;
+            return;
+        };
+        let Some(n) = self.index(w) else { return };
+        let Some((front_n, slot)) = self.front() else { return };
+        if front_n != n {
+            return;
+        }
+        let row = self.screens[n]
+            .hit(&self.st, x, y)
+            .filter(|(s, _)| *s == slot)
+            .and_then(|(s, p)| Some((s, p?)))
+            .and_then(|(s, p)| self.screens[n].spot(s, p))
+            .and_then(|(spot, _)| crate::views::start::pointed_recent_row(&spot.act, spot.role, &self.st.results));
+        let target = row.unwrap_or(usize::MAX);
+        if target != self.st.selected {
+            self.st.selected = target;
+            self.dirty |= topic::SEARCH;
+        }
+        if self.screens[n].surface(slot).is_some_and(|s| s.page.recents_settled(now)) {
+            self.sync_recents_pointer = false;
+        }
+    }
+
+    fn next_recents_pointer_at(&self, now: Instant) -> Option<Instant> {
+        if !self.sync_recents_pointer || self.panel() != Some(&What::Start) || !self.st.showing_recents() || self.shown.menu.is_some() {
+            return None;
+        }
+        let (w, x, y) = self.pointer?;
+        let n = self.index(w)?;
+        let (front_n, slot) = self.front()?;
+        if front_n != n {
+            return None;
+        }
+        let s = self.screens[n].surface(slot)?;
+        let (lx, ly) = s.local(x, y)?;
+        s.page.next_recents_hit(now, lx, ly)
     }
 
     fn refresh(&mut self, dirty: u32) {
@@ -2040,13 +2097,22 @@ impl App {
                 self.shown.app_volume = Some(p);
                 self.dirty |= topic::SOUND | topic::VIEW;
             }
-            Msg::Net(n) => {
+            Msg::Net(mut n) => {
+                n.keep_pending_bt(&st.net);
                 if st.net != n {
                     let bt_changed = st.net.devices != n.devices || st.net.bluetooth != n.bluetooth;
                     let bt_off = n.bluetooth == Some(false);
                     let has_bt = !n.devices.is_empty();
                     st.net = n;
                     self.dirty |= topic::NET;
+                    let gone_bt_menu = matches!(
+                        self.shown.menu.as_ref().map(|p| &p.what),
+                        Some(What::Menu(Menu::Bluetooth(id) | Menu::BluetoothForget(id)))
+                            if st.net.bluetooth != Some(true) || !st.net.devices.iter().any(|d| d.id == *id)
+                    );
+                    if gone_bt_menu {
+                        self.close_menu();
+                    }
                     if self.st.cfg.bar.device_battery && bt_changed && (has_bt || bt_off) {
                         self.bt_devices = if bt_off { vec![] } else { os::devices::bt_devices(&self.st.net.devices) };
                         self.update_devices();
@@ -2249,6 +2315,31 @@ impl App {
             Msg::Recent(v) => {
                 st.recent = v;
                 self.dirty |= topic::SEARCH;
+            }
+            Msg::RecentFiles(checked) => {
+                if !st.cfg.search.remember || self.run.hands_off {
+                    return;
+                }
+                let Some(list) = &mut st.search_history.recents else { return };
+                let mut changed = false;
+                for (key, file) in checked {
+                    // A removed entry must never come back when a slow drive wakes up.
+                    let Some(i) = list.iter().position(|r| r.key == key) else { continue };
+                    if let Some(f) = file {
+                        let found = smooth_core::search::Recent { key: format!("file:{}", f.path), folder: f.folder };
+                        changed |= list[i] != found;
+                        list[i] = found;
+                    } else {
+                        list.remove(i);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if self.panel() == Some(&What::Start) && self.st.showing_recents() {
+                        self.sync_recents_pointer = true;
+                    }
+                    self.search_history_changed();
+                }
             }
             Msg::Files(q, v) => {
                 if st.draft(Field::Search).trim() == q {
@@ -2752,25 +2843,89 @@ impl App {
         }
         let q = self.st.draft(Field::Search).to_string();
         if q.trim().is_empty() {
+            if self.st.search_recents {
+                self.refresh_recents();
+            }
             return;
         }
         self.st.results = crate::search::refresh(&self.st, &q, &self.st.results);
         self.st.selected = self.st.selected.min(self.st.results.len().saturating_sub(1));
     }
-    /// Remember a search selection locally on this computer when enabled.
-    pub fn record_search_pick(&mut self, hit: &Hit) {
-        if !self.st.cfg.search.remember || self.run.hands_off {
+    pub fn click_search(&mut self, at: crate::acts::At) {
+        self.set_field(Some(Field::Search));
+        if !self.st.draft(Field::Search).trim().is_empty() {
             return;
         }
-        let Some(key) = hit.key.as_deref() else { return };
-        let q = self.st.draft(Field::Search).to_owned();
-        if self.st.search_history.record(&q, key, self.st.now) {
-            self.unsaved.search_history = true;
-            self.after(Tick::Save, 500);
+        self.show_focus(None);
+        if self.st.search_recents {
+            self.st.selected = usize::MAX;
+            self.dirty |= topic::SEARCH;
+            return;
+        }
+        self.opens(&at, true);
+        self.st.letters = false;
+        self.st.folder = None;
+        self.st.closing_folder.set(None);
+        self.st.jump.set(None);
+        self.sync_recents_pointer = false;
+        self.st.search_recents = true;
+        self.st.selected = usize::MAX;
+        if !self.run.hands_off && self.st.cfg.search.remember {
+            if crate::search::seed(&mut self.st) {
+                self.unsaved.search_history = true;
+                self.after(Tick::Save, 500);
+            }
+            jobs::recent_files(&self.link, &self.st.search_history);
+        }
+        self.refresh_recents();
+    }
+    pub fn leave_recents(&mut self) {
+        if self.st.search_recents {
+            self.st.search_recents = false;
+            self.sync_recents_pointer = false;
+            self.st.results.clear();
+            self.st.selected = 0;
+            self.show_focus(None);
+            self.dirty |= topic::SEARCH;
+        }
+    }
+    pub fn refresh_recents(&mut self) {
+        let old = self.st.results.get(self.st.selected).and_then(|h| h.key.as_ref());
+        let next = if self.run.hands_off { vec![] } else { crate::search::recents(&self.st) };
+        self.st.selected = old.and_then(|key| next.iter().position(|h| h.key.as_ref() == Some(key))).unwrap_or(usize::MAX);
+        self.st.results = next;
+        self.dirty |= topic::SEARCH;
+    }
+    fn search_history_changed(&mut self) {
+        self.unsaved.search_history = true;
+        self.after(Tick::Save, 500);
+        if self.panel() == Some(&What::Start) && self.st.showing_recents() {
+            self.refresh_recents();
+        }
+    }
+    pub fn forget_search(&mut self, key: Option<&str>) {
+        if self.run.hands_off || !self.st.cfg.search.remember {
+            return;
+        }
+        match key {
+            Some(key) => self.st.search_history.forget(key),
+            None => self.st.search_history.clear_recent(),
+        }
+        self.sync_recents_pointer = key.is_some() && self.st.showing_recents();
+        self.show_focus(None);
+        self.search_history_changed();
+    }
+    /// Remember a search selection locally on this computer when enabled.
+    pub fn record_search_pick(&mut self, hit: &Hit) {
+        if !self.run.hands_off && crate::search::record(&mut self.st, hit) {
+            self.search_history_changed();
         }
     }
     /// Wipe the local search selection history from memory and disk.
     pub fn clear_search_history(&mut self) {
+        if self.run.hands_off {
+            return;
+        }
         self.st.search_history.clear();
         self.unsaved.search_history = true;
         self.save();
@@ -3914,6 +4069,7 @@ impl App {
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 self.st.drafts.remove(&Field::FolderName);
                 (self.st.results, self.st.selected) = (vec![], 0);
+                self.st.search_recents = false;
                 self.st.folder = None;
                 self.st.renaming_folder = None;
                 self.st.folder_error = None;
@@ -3930,6 +4086,8 @@ impl App {
                 self.st.cargo_instant.set(false);
                 self.st.letters = false;
                 self.st.jump.set(None);
+                self.st.start_pins_scroll.set(0.0);
+                self.sync_recents_pointer = false;
                 self.set_field(Some(Field::Search));
                 self.refresh_apps();
                 if self.st.cfg.search.recent {
@@ -4844,6 +5002,9 @@ impl App {
         if was.sets != now.sets {
             self.sync_hotkeys();
         }
+        if self.st.showing_recents() && (was.search != now.search || was.sets != now.sets || was.general.language != now.general.language) {
+            self.refresh_search();
+        }
         if g(&was) != g(&now) {
             self.take_over();
             self.look_around();
@@ -5666,6 +5827,7 @@ mod tests {
             sketch: None,
             taking: None,
             reveal: false,
+            sync_recents_pointer: false,
             apps_at: None,
             apps_again: vec![],
             memory: Memory::default(),
@@ -6196,6 +6358,124 @@ mod tests {
         assert!(app.st.shot.is_none());
         assert!(!app.waiting(Tick::Land));
         assert!(app.st.stash.get(id).is_some());
+    }
+
+    #[test]
+    fn start_recents_require_a_click_and_a_selection_and_escape_in_two_steps() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+        let (mut app, _, _queue) = test_app();
+        app.apps_at = Some(Instant::now());
+        app.st.cfg.search.recent = false;
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        app.prepare(&What::Start);
+        assert_eq!(app.st.field, Some(Field::Search));
+        assert!(!app.st.search_recents);
+        let h = crate::search::results(&app.st, "some web query").remove(0);
+        app.record_search_pick(&h);
+        assert!(app.st.search_history.is_empty()); // hands_off
+        app.run.hands_off = false;
+        app.st.search_history.remember("web:one", false);
+        app.st.search_history.remember("web:two", false);
+        app.st.drafts.insert(Field::Search, TextBox::new("x"));
+        app.edited(Field::Search);
+        app.input(Ev::Key(VK_ESCAPE.0));
+        assert!(!app.st.search_recents && app.st.results.is_empty());
+        app.st.letters = true;
+        app.act(Act::Field(Field::Search), app.keyboard());
+        assert!(app.st.showing_recents() && !app.st.letters);
+        assert_eq!(app.st.results.len(), 2);
+        assert!(app.st.results.get(app.st.selected).is_none());
+        for h in &mut app.st.results {
+            h.act = Act::None;
+        }
+        app.input(Ev::Key(VK_RETURN.0));
+        assert!(!app.unsaved.search_history);
+        assert!(app.shown.panel.is_some());
+        app.input(Ev::Key(VK_DOWN.0));
+        assert_eq!(app.st.selected, 0);
+        app.input(Ev::Key(VK_UP.0));
+        assert_eq!(app.st.selected, 1);
+        app.input(Ev::Key(VK_RETURN.0));
+        assert_eq!(app.st.results[0].title, "one");
+        assert!(app.unsaved.search_history);
+        app.st.drafts.insert(Field::Search, TextBox::new("2+2"));
+        app.edited(Field::Search);
+        assert_eq!(app.st.results[0].title, "4");
+        app.input(Ev::Key(VK_ESCAPE.0));
+        assert!(app.st.showing_recents());
+        assert_eq!(app.st.results[0].title, "one");
+        assert!(app.st.results.get(app.st.selected).is_none());
+        app.input(Ev::Key(VK_ESCAPE.0));
+        assert!(!app.st.search_recents && app.shown.panel.is_some());
+        app.input(Ev::Key(VK_ESCAPE.0));
+        assert!(app.shown.panel.is_none());
+        app.st.search_recents = true;
+        app.prepare(&What::Start);
+        assert!(!app.st.search_recents);
+    }
+
+    #[test]
+    fn checked_files_keep_their_names_and_never_undo_removal() {
+        let (mut app, _, _queue) = test_app();
+        app.run.hands_off = false;
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        app.st.search_recents = true;
+        let (gone, kept, removed) = (r"file:C:\gone.txt", r"file:C:\work", r"file:C:\removed");
+        for key in [gone, kept, removed] {
+            app.st.search_history.remember(key, false);
+        }
+        app.forget_search(Some(removed));
+        let folder = os::files::Hit { path: r"C:\Work".into(), name: "Work".into(), folder: true };
+        app.message(Msg::RecentFiles(vec![(removed.into(), Some(folder.clone())), (gone.into(), None), (kept.into(), Some(folder))]));
+        assert_eq!(app.st.results.len(), 1);
+        assert_eq!(app.st.results[0].title, "Work");
+        assert_eq!(app.st.results[0].kind, tr("Folder"));
+        app.forget_search(None);
+        assert!(app.st.results.is_empty());
+        assert!(app.unsaved.search_history);
+    }
+
+    #[test]
+    fn recents_support_30_rows_arrows_and_preserve_pins_scroll() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_UP};
+        let (mut app, _, _queue) = test_app();
+        app.run.hands_off = false;
+        app.shown.panel = Some(Panel::new(What::Start, 1, Rect::default()));
+        app.prepare(&What::Start);
+        assert_eq!(app.st.start_pins_scroll.get(), 0.0);
+
+        for i in 0..30 {
+            app.st.search_history.remember(&format!("web:item{i}"), false);
+        }
+        // Pins scrolled down before opening recents.
+        app.st.start_pins_scroll.set(240.0);
+        app.act(Act::Field(Field::Search), app.keyboard());
+        assert!(app.st.showing_recents());
+        assert_eq!(app.st.results.len(), 30);
+        assert_eq!(app.st.jump.get(), None);
+        assert_eq!(app.st.start_pins_scroll.get(), 240.0);
+
+        // Arrow Down / Up reach beyond 8 rows (all 30) and request smooth reveal.
+        app.input(Ev::Key(VK_UP.0));
+        assert_eq!(app.st.selected, 29);
+        assert!(app.reveal);
+        app.reveal = false;
+        for _ in 0..10 {
+            app.input(Ev::Key(VK_DOWN.0));
+        }
+        assert_eq!(app.st.selected, 9);
+        assert!(app.reveal);
+
+        // Returning to pins leaves recents without disturbing saved pins scroll.
+        app.input(Ev::Key(VK_ESCAPE.0));
+        assert!(!app.st.search_recents);
+        assert_eq!(app.st.start_pins_scroll.get(), 240.0);
+
+        // Opening recents again resets jump to top while pins scroll stays intact.
+        app.st.jump.set(Some(99.0));
+        app.act(Act::Field(Field::Search), app.keyboard());
+        assert_eq!(app.st.jump.get(), None);
+        assert_eq!(app.st.start_pins_scroll.get(), 240.0);
     }
 
     #[test]

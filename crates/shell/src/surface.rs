@@ -2,10 +2,10 @@
 //! moves is handed to the compositor.
 use crate::moving::{Apart, Edges, Moving, Next};
 use crate::state::{Act, Field, Page as SettingsPage, Pill, State, What};
-use crate::ui::{badge_end, badge_is_dot, draw_sprite_in, mark_badge_rect, mark_bar_rect, mark_progress_color, mark_track_color, Ctx, Drawn, IconMark, Out, Spot, Sprite, Ui};
+use crate::ui::{badge_end, badge_is_dot, draw_search_cross, draw_sprite_in, mark_badge_rect, mark_bar_rect, mark_progress_color, mark_track_color, Ctx, Drawn, IconMark, Out, Spot, Sprite, Ui};
 use crate::views::{self, settings};
 use smooth_compose::glass::{fade, go, put, scale, span, zoom};
-use smooth_compose::parts::{carried_edges, glide, mask_edges, moving_edges, nearby, soft_edges, viewport_edges, BarMode, Caret, CountdownRing, Frame, Lens, Mark, Marquee, ProgressBar, Record, RingWant, SpinWant, Wave};
+use smooth_compose::parts::{carried_edges, glide, holder_edges, mask_edges, moving_edges, nearby, soft_edges, viewport_edges, BarMode, Caret, CountdownRing, Frame, Lens, Mark, Marquee, ProgressBar, Record, RingWant, SpinWant, Wave};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::{Color, Palette};
@@ -88,7 +88,7 @@ impl Place {
     // and for the separate Paste button in the preview.
     pub(crate) fn hover_radius(self, act: &Act, glow: Option<f32>) -> Option<f32> {
         match (self, act) {
-            (Place::Body(_), Act::Paste(_) | Act::PasteEmoji(_) | Act::Memo(crate::notes::Action::Row(_))) => None,
+            (Place::Body(_), Act::Paste(_) | Act::PasteEmoji(_) | Act::Memo(crate::notes::Action::Row(_)) | Act::ForgetSearch(_)) => None,
             _ => glow,
         }
     }
@@ -101,7 +101,7 @@ fn result_labels(out: &Out) -> impl Iterator<Item = &str> {
 #[test]
 fn pointed_clip_has_only_selection_but_its_icons_keep_hover() {
     let entry = Place::Body(0);
-    for act in [Act::Paste(1), Act::PasteEmoji(0)] {
+    for act in [Act::Paste(1), Act::PasteEmoji(0), Act::ForgetSearch("web:x".into())] {
         assert_eq!(entry.hover_radius(&act, Some(12.0)), None);
     }
     for act in [Act::StashPin(1), Act::StashDelete(1)] {
@@ -1069,6 +1069,143 @@ fn card_split_animates_colors_and_games_with_skins_scrolling_and_reversals() -> 
     Ok(())
 }
 
+/// Scroll offset needed so `r` clears the soft top/bottom edges of `area_h`.
+pub(crate) fn reveal_scroll_target(r: Rect, area_h: f32, limit: f32, scroll: f32) -> f32 {
+    const EDGE: f32 = 24.0;
+    let to = if r.y < 60.0 && r.bottom() + EDGE <= area_h {
+        0.0
+    } else if r.y - EDGE < scroll {
+        r.y - EDGE
+    } else if r.bottom() + EDGE > scroll + area_h {
+        r.bottom() + EDGE - area_h
+    } else {
+        scroll
+    };
+    to.clamp(0.0, limit)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AnimatedRow {
+    pub key: String,
+    pub y: Animated,
+    pub h: f32,
+}
+
+/// Live spring-driven row positions and scroll limit for a dynamically shortened list.
+/// Hit testing uses live positions so clicks and stationary pointers see what is really on screen.
+#[derive(Clone, Debug)]
+pub(crate) struct AnimatedList {
+    pub scroll: Animated,
+    pub area_h: f32,
+    pub total: f32,
+    pub rows: Vec<AnimatedRow>,
+}
+
+impl Default for AnimatedList {
+    fn default() -> Self {
+        Self { scroll: Animated::new(0.0), area_h: 0.0, total: 0.0, rows: vec![] }
+    }
+}
+
+impl AnimatedList {
+    pub(crate) fn new(area_h: f32, total: f32) -> Self {
+        Self { scroll: Animated::new(0.0), area_h, total, rows: vec![] }
+    }
+
+    pub(crate) fn limit(&self) -> f32 {
+        (self.total - self.area_h).max(0.0)
+    }
+
+    pub(crate) fn scroll_to(&mut self, to: f32, spring: Option<Spring>, now: Instant) -> f32 {
+        let clamped = to.clamp(0.0, self.limit());
+        self.scroll.go(now, clamped, spring);
+        clamped
+    }
+
+    pub(crate) fn resize(&mut self, area_h: f32, total: f32, spring: Option<Spring>, now: Instant) -> f32 {
+        self.area_h = area_h;
+        self.total = total;
+        let to = self.scroll.target();
+        self.scroll_to(to, spring, now)
+    }
+
+    pub(crate) fn sync(&mut self, targets: &[(String, f32, f32)], spring: Option<Spring>, now: Instant) {
+        let mut next = Vec::with_capacity(targets.len());
+        for (key, target_y, h) in targets {
+            let mut y = self
+                .rows
+                .iter()
+                .find(|r| &r.key == key)
+                .map_or_else(|| Animated::new(*target_y), |r| r.y);
+            if y.target() != *target_y || (spring.is_none() && !y.settled(now)) {
+                y.go(now, *target_y, spring);
+            }
+            next.push(AnimatedRow { key: key.clone(), y, h: *h });
+        }
+        self.rows = next;
+    }
+
+    pub(crate) fn row_y(&self, key: &str, now: Instant) -> Option<f32> {
+        self.rows.iter().find(|r| r.key == key).map(|r| r.y.value(now))
+    }
+
+    pub(crate) fn row_index_at(&self, by_view: f32, now: Instant) -> Option<usize> {
+        if by_view < 0.0 || by_view >= self.area_h {
+            return None;
+        }
+        let by = by_view + self.scroll.value(now);
+        self.rows.iter().position(|r| {
+            let y = r.y.value(now);
+            by >= y && by < y + r.h
+        })
+    }
+
+    pub(crate) fn settled(&self, now: Instant) -> bool {
+        self.scroll.settled(now) && self.rows.iter().all(|r| r.y.settled(now))
+    }
+
+    pub(crate) fn live_spot_rect(&self, s: &Spot, sprites: &[Sprite], now: Instant) -> Rect {
+        match &s.act {
+            Act::Result(_) if matches!(s.role, crate::ui::Role::Radio(_)) => {
+                if let Some(sp) = sprites.iter().find(|sp| matches!(sp.draw, Drawn::SearchRow { .. }) && (sp.r.y - s.r.y).abs() < 0.5) {
+                    if let Some(y) = self.row_y(&sp.key, now) {
+                        return Rect { y, ..s.r };
+                    }
+                }
+            }
+            Act::ForgetSearch(k) => {
+                let row_key = format!("search:{k}");
+                if let (Some(live_y), Some(target_y)) = (self.row_y(&row_key, now), sprites.iter().find(|sp| sp.key == row_key).map(|sp| sp.r.y)) {
+                    return s.r.offset(0.0, live_y - target_y);
+                }
+            }
+            _ => {}
+        }
+        s.r
+    }
+
+    /// Next instant when the row under `by_view` changes (or when all springs finish settling).
+    pub(crate) fn next_hit_change(&self, now: Instant, by_view: f32) -> Option<Instant> {
+        if self.settled(now) {
+            return None;
+        }
+        let end = self.scroll.ends().into_iter().chain(self.rows.iter().filter_map(|r| r.y.ends())).max()?;
+        if end <= now {
+            return None;
+        }
+        let here = self.row_index_at(by_view, now);
+        let span = end.saturating_duration_since(now).min(Duration::from_secs(3));
+        let steps = ((span.as_millis() / 8) as u64).clamp(1, 375);
+        for i in 1..=steps {
+            let t = now + Duration::from_millis((i * span.as_millis() as u64) / steps);
+            if self.row_index_at(by_view, t) != here {
+                return Some(t);
+            }
+        }
+        Some(end)
+    }
+}
+
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
 struct Body {
     clip: ContainerVisual,
@@ -1080,12 +1217,18 @@ struct Body {
     arrow: Option<Layer>,
     hover: Frame,
     ring: Option<Frame>,
+    ring_key: Option<String>,
     focus: Option<Frame>,
     caret: Option<Caret>,
     thumb: Mark,
+    thumb_shown: bool,
     area: Rect,
     total: f32,
     scroll: f32,
+    list: AnimatedList,
+    clearing_from_scroll: Option<f32>,
+    reveal_until: Option<Instant>,
+    edges_total: Option<f32>,
     /// Where it was (physical pixels) when the chosen row was last shown.
     ring_scroll: f32,
     out: Out,
@@ -1143,13 +1286,13 @@ impl Body {
         thumb.visual.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb.visual)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), rest_strips: BTreeMap::new(), bare_band: None, split: None, arrow: None, hover, ring: None, focus: None, caret: None, thumb, area, total, ring_scroll: 0.0, scroll: 0.0, out: Out::default(), chips: HashMap::new(), landing: None, leaving_pin: None, pal: cx.pal(), skin: None, moving: Moving::default(), turned: false, held: None, raised: None, wide: false, gone: vec![] })
+        Ok(Body { clip, scroller, strips: BTreeMap::new(), rest_strips: BTreeMap::new(), bare_band: None, split: None, arrow: None, hover, ring: None, ring_key: None, focus: None, caret: None, thumb, thumb_shown: false, area, total, scroll: 0.0, list: AnimatedList::new(area.h, total), clearing_from_scroll: None, reveal_until: None, edges_total: None, ring_scroll: 0.0, out: Out::default(), chips: HashMap::new(), landing: None, leaving_pin: None, pal: cx.pal(), skin: None, moving: Moving::default(), turned: false, held: None, raised: None, wide: false, gone: vec![] })
     }
 
     // ShapeVisual clips its own geometry. A split reuses the old list, whose
     // height otherwise leaves just a sliver of hover below the fold header.
     fn size_row_frames(&self, height: f32) -> Result<()> {
-        for frame in [Some(&self.hover), self.focus.as_ref()].into_iter().flatten() {
+        for frame in [Some(&self.hover), self.ring.as_ref(), self.focus.as_ref()].into_iter().flatten() {
             let mut size = frame.visual.Size()?;
             size.Y = height;
             frame.visual.SetSize(size)?;
@@ -1337,13 +1480,25 @@ impl Body {
         glass: Option<&Glass>,
     ) -> Result<Option<(Rect, views::start::PinFlightPlan, Duration)>> {
         let k = cx.scale;
+        let now = Instant::now();
         if *w == What::Notes { cx.st.pad.scroll.set(self.scroll); }
+        if *w == What::Start && views::start::showing_pins(cx.st) {
+            cx.st.start_pins_scroll.set(self.scroll);
+        }
+        let anim_scroll = self.seen_scroll(now);
+        let min_s = self.scroll.min(anim_scroll);
+        let max_s = self.scroll.max(anim_scroll);
         let last = ((self.total / TILE).ceil() as i32 - 1).max(0);
-        let from = (((self.scroll - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
-        let to = (((self.scroll + self.area.h + TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
+        let from = (((min_s - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
+        let to = (((max_s + self.area.h + TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
         let kids = self.scroller.Children()?;
         let was_editing = *w == What::Start && self.out.edits.iter().any(|e| e.0 == Field::FolderName);
-        let time = if again && (std::mem::take(&mut self.turned) || cx.st.gentle) && pin_out.is_none() && !was_editing {
+        let clearing_recents = again
+            && *w == What::Start
+            && cx.st.showing_recents()
+            && (cx.st.results.is_empty() || !cx.st.cfg.search.remember)
+            && self.chips.values().any(|c| matches!(c.sprite.draw, Drawn::SearchRow { .. }));
+        let time = if again && !clearing_recents && (std::mem::take(&mut self.turned) || cx.st.gentle) && pin_out.is_none() && !was_editing {
             cx.color_time()
         } else { Duration::ZERO };
         self.strips.retain(|i, l| {
@@ -1370,6 +1525,13 @@ impl Body {
                 }
             }
         }
+        if clearing_recents {
+            self.reveal_until = (!cx.motion.reduced).then(|| now + cx.motion.content_out() + cx.motion.content_in());
+        } else if !again {
+            // Keep existing reveal schedule during scroll; cancel only if recents are no longer empty or reduced.
+        } else if !cx.st.showing_recents() || !cx.st.results.is_empty() || cx.motion.reduced || self.reveal_until.is_some_and(|t| now >= t) {
+            self.reveal_until = None;
+        }
         for i in from..=to {
             if self.strips.contains_key(&i) && !again {
                 continue;
@@ -1389,6 +1551,11 @@ impl Body {
                     *out = ui.out;
                 })
             })?;
+            if clearing_recents {
+                reveal_delayed(&l.visual, cx.motion.content_in(), cx.motion.content_out())?;
+            } else if self.reveal_until.is_none() {
+                put(&l.visual, h!("Opacity"), 1.0)?;
+            }
             let top = (y * k).round();
             if card_y.is_some() {
                 let rest_fresh = !self.rest_strips.contains_key(&i);
@@ -1465,6 +1632,67 @@ impl Body {
                 self.bare_band = None;
             }
         }
+        if *w == What::Start {
+            let appearing = if again { cx.st.pin_appear.take() } else { None };
+            let folders = if again { cx.st.ungrouping.take() } else { vec![] };
+            let land = if again { cx.st.pin_land.take() } else { None };
+            let flight = self.chips_with(cx, pin_out, appearing.as_deref(), &folders, land.as_ref(), clearing_recents)?;
+            // Wait to update `ring` after `list.rows` is synced so `live_r` matches this frame.
+            match self.out.ring {
+                Some((r, q)) => {
+                    if self.ring.is_none() {
+                        let f = Frame::new(cx.gfx, (self.area.w * k, self.total.max(self.area.h) * k), 0.0, soft_ring(&cx.pal()))?;
+                        kids.InsertBelow(&f.visual, &self.hover.visual)?;
+                        self.ring = Some(f);
+                    }
+                    let f = self.ring.as_ref().unwrap();
+                    let radius = cx.gfx.shared.corner(r.w, r.h, q) * k;
+                    let sel_key = cx.st.results.get(cx.st.selected).and_then(|h| h.key.as_ref()).cloned();
+                    let same_row = self.ring_key.is_some() && self.ring_key == sel_key;
+                    let live_r = sel_key
+                        .as_deref()
+                        .and_then(|key| self.list.row_y(&format!("search:{key}"), now))
+                        .map_or(r, |y| Rect { y, ..r });
+                    let r_px = px(r, k);
+                    if same_row && f.at().is_some() {
+                        let sp = cx.motion.aside().map(|s| Spring::new(s.omega, 1.0));
+                        f.go(r_px, radius, sp, Duration::ZERO)?;
+                    } else if f.at().is_none() && (live_r.y - r.y).abs() > 0.5 && cx.motion.aside().is_some() {
+                        let sp = Spring::new(cx.motion.aside().unwrap().omega, 1.0);
+                        f.glide_from(px(live_r, k), radius, r_px, radius, sp)?;
+                        fade(&f.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                    } else {
+                        f.follow_row(r_px, radius, cx.motion.follow(), cx.motion.content_in())?;
+                    }
+                    self.ring_key = sel_key;
+                }
+                None => {
+                    self.ring_key = None;
+                    if let Some(f) = &self.ring {
+                        f.hide(cx.motion.content_out())?;
+                    }
+                }
+            }
+            match (self.out.caret, &self.caret) {
+                (Some(r), Some(c)) => c.place(px(r, k))?,
+                (Some(r), None) => {
+                    let c = Caret::new(cx.gfx, cx.pal().accent)?;
+                    kids.InsertAtTop(&c.visual)?;
+                    c.place(px(r, k))?;
+                    self.caret = Some(c);
+                }
+                (None, _) => {
+                    if let Some(c) = self.caret.take() {
+                        kids.Remove(&c.visual)?;
+                    }
+                }
+            }
+            if let Some(g) = glass { self.paint_arrow(cx, g)?; }
+            let edges = Edges { scroller: &self.scroller, view: self.area.h * k, total: self.total * k, soft: 26.0 * k };
+            let apart = glass.zip(self.split.as_ref()).map(|(glass, s)| Apart { glass, was: s.was, seam: s.seam });
+            self.moving.sync(cx, &self.scroller, Next::Below(&self.hover.visual.cast()?), &self.out.parts, Some(edges), apart, &mut self.gone)?;
+            return Ok(flight);
+        }
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
@@ -1492,6 +1720,7 @@ impl Body {
                 }
             }
             None => {
+                self.ring_key = None;
                 if let Some(f) = self.ring.take() {
                     kids.Remove(&f.visual)?;
                 }
@@ -1515,19 +1744,25 @@ impl Body {
         let edges = Edges { scroller: &self.scroller, view: self.area.h * k, total: self.total * k, soft: 26.0 * k };
         let apart = glass.zip(self.split.as_ref()).map(|(glass, s)| Apart { glass, was: s.was, seam: s.seam });
         self.moving.sync(cx, &self.scroller, Next::Below(&self.hover.visual.cast()?), &self.out.parts, Some(edges), apart, &mut self.gone)?;
-        let appearing = if again && *w == What::Start { cx.st.pin_appear.take() } else { None };
-        let folders = if again && *w == What::Start { cx.st.ungrouping.take() } else { vec![] };
-        let land = if again && *w == What::Start { cx.st.pin_land.take() } else { None };
-        self.chips_with(cx, pin_out, appearing.as_deref(), &folders, land.as_ref())
+        self.chips_with(cx, pin_out, None, &[], None, false)
     }
     /// Match the moving sprites in the scrolled body (settings islands, Start tiles) with the ones the view declared.
-    fn chips_with(&mut self, cx: &Cx, pin_out: Option<&views::start::PinOut>, appearing: Option<&str>, folders: &[String], land: Option<&views::start::PinLand>) -> Result<Option<(Rect, views::start::PinFlightPlan, Duration)>> {
+    fn chips_with(&mut self, cx: &Cx, pin_out: Option<&views::start::PinOut>, appearing: Option<&str>, folders: &[String], land: Option<&views::start::PinLand>, clearing_recents: bool) -> Result<Option<(Rect, views::start::PinFlightPlan, Duration)>> {
+        let now = Instant::now();
         if self.out.sprites.is_empty() && self.chips.is_empty() {
+            if !self.list.rows.is_empty() {
+                self.list.sync(&[], None, now);
+            }
             return Ok(None);
         }
         let k = cx.scale;
         let kids = self.scroller.Children()?;
         let first = self.chips.is_empty();
+        let row_spring = cx.motion.aside().map(|s| Spring::new(s.omega, 1.0));
+        let mut row_targets: Vec<(String, f32, f32)> = Vec::new();
+        let edges_want = (self.limit() > 0.0 || !self.list.scroll.settled(now)).then_some(self.total);
+        let edges_changed = self.edges_total != edges_want;
+        self.edges_total = edges_want;
         if land.is_some() || pin_out.is_some() || cx.st.lifted.is_some() || !folders.is_empty() || cx.motion.reduced {
             self.finish_landing()?;
             self.landing = None;
@@ -1566,7 +1801,7 @@ impl Body {
             }
         }
         for (idx, s) in self.out.sprites.iter().enumerate() {
-            if !matches!(&s.draw, Drawn::Chip(..) | Drawn::PinTile { .. } | Drawn::FolderTile { .. }) {
+            if !matches!(&s.draw, Drawn::Chip(..) | Drawn::PinTile { .. } | Drawn::FolderTile { .. } | Drawn::SearchRow { .. } | Drawn::BluetoothRow { .. }) {
                 continue;
             }
             let r = px(s.r, k);
@@ -1735,6 +1970,57 @@ impl Body {
                         c.soft = true;
                     }
                 }
+                Drawn::SearchRow { icon, glyph, title, kind, remove } => {
+                    row_targets.push((s.key.clone(), s.r.y, s.r.h));
+                    let same_content = matches!(
+                        &c.sprite.draw,
+                        Drawn::SearchRow { icon: a, glyph: ga, title: ta, kind: ka, .. }
+                            if match (a, icon) {
+                                (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                                (None, None) => true,
+                                _ => false,
+                            } && ga == glyph && ta == title && ka == kind
+                    );
+                    let was_remove = !fresh && matches!(c.sprite.draw, Drawn::SearchRow { remove: true, .. });
+                    let stale = c.plain.stale() || c.lit.stale();
+                    if fresh || self.pal != pal || !same_content || size_changed || stale {
+                        c.plain.paint(s.r.w, s.r.h, k, |p| {
+                            let a = p.area();
+                            draw_sprite_in(
+                                p,
+                                &pal,
+                                None,
+                                &Drawn::SearchRow { icon: icon.clone(), glyph: *glyph, title: title.clone(), kind: kind, remove: false },
+                                a,
+                            )
+                        })?;
+                        c.lit.paint(s.r.w, s.r.h, k, |p| {
+                            let a = p.area();
+                            draw_search_cross(p, &pal, a)
+                        })?;
+                        c.inner.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                        c.inner.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
+                    }
+                    let cross_to = if *remove { 1.0 } else { 0.0 };
+                    if fresh {
+                        c.lit.visual.SetOpacity(cross_to)?;
+                        put(&c.lit.visual, h!("Opacity"), cross_to)?;
+                    } else if was_remove != *remove {
+                        let cross_time = if *remove { cx.motion.content_in() } else { cx.motion.content_out() };
+                        fade(&c.lit.visual, None, cross_to, cross_time, Duration::ZERO)?;
+                    }
+                    if let Some(total_px) = edges_want {
+                        if !c.soft || edges_changed {
+                            holder_edges(cx.gfx, &c.plain, &self.scroller.cast()?, &c.holder.cast()?, self.area.h * k, total_px * k, 26.0 * k)?;
+                            holder_edges(cx.gfx, &c.lit, &self.scroller.cast()?, &c.holder.cast()?, self.area.h * k, total_px * k, 26.0 * k)?;
+                            c.soft = true;
+                        }
+                    } else if c.soft {
+                        c.plain.visual.SetBrush(c.plain.brush())?;
+                        c.lit.visual.SetBrush(c.lit.brush())?;
+                        c.soft = false;
+                    }
+                }
                 _ => {
                     if matches!(s.draw, Drawn::FolderTile { editing: true, .. })
                         && self.hover.at() == Some(px(s.r.inset(4.0, 3.0), k)) {
@@ -1848,7 +2134,13 @@ impl Body {
                     go(&c.holder, h!("Offset.X"), Some(prev_r.x), r.x, cx.motion.aside(), Duration::ZERO)?;
                     go(&c.holder, h!("Offset.Y"), Some(prev_r.y), r.y, cx.motion.aside(), Duration::ZERO)?;
                 } else {
-                    let on = if is_chip { cx.motion.follow() } else { cx.motion.aside() };
+                    let on = if is_chip {
+                        cx.motion.follow()
+                    } else if matches!(&s.draw, Drawn::SearchRow { .. }) {
+                        row_spring
+                    } else {
+                        cx.motion.aside()
+                    };
                     glide(&c.holder, r.x, r.y, on.filter(|_| !fresh && !is_flight_target))?;
                 }
             }
@@ -1870,6 +2162,8 @@ impl Body {
                 } else if landing.is_some_and(|l| l.from_app.is_some()) {
                     fade(&c.holder, Some(1.0), 1.0, Duration::ZERO, Duration::ZERO)?;
                     scale(&c.inner, Some(0.86), 1.0, cx.motion.follow(), Duration::ZERO)?;
+                } else if matches!(&s.draw, Drawn::BluetoothRow { .. }) {
+                    fade(&c.holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                 } else {
                     fade(&c.holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                     scale(&c.inner, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
@@ -1889,9 +2183,45 @@ impl Body {
         self.pal = cx.pal();
         self.skin = self.out.skin.as_deref().cloned();
         let out = cx.motion.popover();
+        let row_out = cx.motion.content_out();
+        let clear_scroll = self.clearing_from_scroll.take().unwrap_or(0.0);
         // One tile taken off Start shrinks into its own place while the others close up.
         let alone = old.len() == 1;
         for c in old.into_values() {
+            if matches!(&c.sprite.draw, Drawn::SearchRow { .. }) {
+                if clearing_recents && !row_out.is_zero() {
+                    let live_y = self.list.row_y(&c.sprite.key, now).unwrap_or(c.sprite.r.y);
+                    let vy = (live_y - clear_scroll) * k;
+                    if vy + c.sprite.r.h * k > 0.0 && vy < self.area.h * k {
+                        kids.Remove(&c.holder)?;
+                        self.clip.Children()?.InsertBelow(&c.holder, &self.thumb.visual)?;
+                        c.plain.visual.SetBrush(c.plain.brush())?;
+                        c.lit.visual.SetBrush(c.lit.brush())?;
+                        glide(&c.holder, (c.sprite.r.x * k).round(), vy.round(), None)?;
+                        fade(&c.holder, None, 0.0, row_out, Duration::ZERO)?;
+                        self.gone.push((self.clip.clone(), c.holder.cast()?, now + row_out));
+                    } else {
+                        kids.Remove(&c.holder)?;
+                    }
+                    continue;
+                }
+                if row_out.is_zero() {
+                    kids.Remove(&c.holder)?;
+                } else {
+                    fade(&c.holder, None, 0.0, row_out, Duration::ZERO)?;
+                    self.gone.push((self.scroller.clone(), c.holder.cast()?, now + row_out));
+                }
+                continue;
+            }
+            if matches!(&c.sprite.draw, Drawn::BluetoothRow { .. }) {
+                if row_out.is_zero() {
+                    kids.Remove(&c.holder)?;
+                } else {
+                    fade(&c.holder, None, 0.0, row_out, Duration::ZERO)?;
+                    self.gone.push((self.scroller.clone(), c.holder.cast()?, now + row_out));
+                }
+                continue;
+            }
             if c.sprite.key.strip_prefix("start-pin:").is_some_and(|id| {
                 land.is_some_and(|l| l.app == id) || pin_out.is_some_and(|po| po.app == id) || cx.st.lifted.as_deref() == Some(id)
                     || cx.st.pin_melt.as_ref().is_some_and(|m| m.app == id)
@@ -1913,6 +2243,7 @@ impl Body {
             fade(&c.holder, None, 0.0, out, Duration::ZERO)?;
             self.gone.push((self.scroller.clone(), c.holder.cast()?, Instant::now() + out));
         }
+        self.list.sync(&row_targets, row_spring.filter(|_| !first), now);
         Ok(flight_target.map(|(_, tile_r, plan, handoff)| (tile_r, plan, handoff)))
     }
     /// The page became longer or shorter: take what moves over from the list before, so it does not start anew,
@@ -1942,7 +2273,40 @@ impl Body {
             c.soft = false;
         }
         (self.chips, self.held, self.raised) = (std::mem::take(&mut old.chips), old.held.take(), old.raised.take());
+        self.list = std::mem::take(&mut old.list);
+        self.list.resize(self.area.h, self.total, None, Instant::now());
+        if let Some(f) = old.ring.take() {
+            old.scroller.Children()?.Remove(&f.visual)?;
+            self.scroller.Children()?.InsertBelow(&f.visual, &self.hover.visual)?;
+            self.ring = Some(f);
+            self.ring_key = old.ring_key.take();
+        }
         Ok(())
+    }
+    /// Smoothly adjust the scroll bounds, thumb, and scroller in place when the list grows or shrinks.
+    fn resize_total(&mut self, cx: &Cx, total: f32, clearing_recents: bool) -> Result<()> {
+        let k = cx.scale;
+        let now = Instant::now();
+        let prev_total = self.total;
+        self.size_row_frames(prev_total.max(total).max(self.area.h) * k)?;
+        self.total = total;
+        if clearing_recents {
+            self.clearing_from_scroll = Some(self.list.scroll.value(now));
+            self.scroll = 0.0;
+            self.list.resize(self.area.h, total, None, now);
+            self.list.scroll_to(0.0, None, now);
+            glide(&self.scroller, 0.0, 0.0, None)?;
+            let spring = cx.motion.aside().map(|s| Spring::new(s.omega, 1.0));
+            return self.mark_with(k, cx.motion, spring);
+        }
+        let spring = cx.motion.aside().map(|s| Spring::new(s.omega, 1.0));
+        let prev_scroll = self.scroll;
+        let target = self.list.resize(self.area.h, total, spring, now);
+        self.scroll = target;
+        if target != prev_scroll {
+            glide(&self.scroller, 0.0, -(target * k).round(), spring)?;
+        }
+        self.mark_with(k, cx.motion, spring)
     }
     /// The island under the pointer rises to meet it, as those on the bar do.
     fn raise(&mut self, cx: &Cx, key: Option<String>) -> Result<()> {
@@ -1960,20 +2324,20 @@ impl Body {
     /// Scroll no further than it takes to see all of `r`.
     fn show(&mut self, cx: &Cx, w: &What, r: Rect) -> Result<()> {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
-        // Clear of the edges, where everything fades. At the top the heading above it comes along.
-        const EDGE: f32 = 24.0;
-        if r.y < 60.0 {
-            self.go(cx, w, 0.0, spring)
-        } else if r.y - EDGE < self.scroll {
-            self.go(cx, w, r.y - EDGE, spring)
-        } else if r.bottom() + EDGE > self.scroll + self.area.h {
-            self.go(cx, w, r.bottom() + EDGE - self.area.h, spring)
+        let to = reveal_scroll_target(r, self.area.h, self.limit(), self.scroll);
+        if to != self.scroll {
+            self.go(cx, w, to, spring)
         } else {
             Ok(())
         }
     }
     fn limit(&self) -> f32 {
         (self.total - self.area.h).max(0.0)
+    }
+    /// Where the list is seen right now. Only recent searches follow the moving rows;
+    /// other lists (also while a fold splits them) go by where they are heading.
+    fn seen_scroll(&self, now: Instant) -> f32 {
+        if self.list.rows.is_empty() { self.scroll } else { self.list.scroll.value(now) }
     }
     /// Put the mark beside the list where the scrolling has got to.
     fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
@@ -1988,15 +2352,47 @@ impl Body {
         thumb.SetOpacity(if self.limit() > 0.0 { 1.0 } else { 0.0 })?;
         glide(thumb, ((self.area.w + MARK_GAP) * k).round(), y * k, spring)
     }
+    fn mark_with(&mut self, k: f32, motion: Motion, spring: Option<Spring>) -> Result<()> {
+        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
+        let y = (self.area.h - h) * self.scroll / self.limit().max(1.0);
+        let w = (MARK * k).round();
+        let show = self.limit() > 0.0;
+        let was_shown = std::mem::replace(&mut self.thumb_shown, show);
+        let thumb = &self.thumb.visual;
+        match spring {
+            Some(sp) => {
+                self.thumb.prepare(w, h * k)?;
+                go(thumb, h!("Size.Y"), None, h * k, Some(sp), Duration::ZERO)?;
+            }
+            None => {
+                self.thumb.size(w, h * k)?;
+                put(thumb, h!("Size.Y"), h * k)?;
+            }
+        }
+        thumb.SetCenterPoint(Vector3 { X: w / 2.0, Y: h * k / 2.0, Z: 0.0 })?;
+        if spring.is_none() || (!was_shown && !show) {
+            let alpha = if show { 1.0 } else { 0.0 };
+            thumb.SetOpacity(alpha)?;
+            put(thumb, h!("Opacity"), alpha)?;
+        } else if was_shown != show {
+            let time = if show { motion.content_in() } else { motion.content_out() };
+            fade(thumb, None, if show { 1.0 } else { 0.0 }, time, Duration::ZERO)?;
+        }
+        glide(thumb, ((self.area.w + MARK_GAP) * k).round(), y * k, spring)
+    }
     fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
         let to = to.clamp(0.0, self.limit());
         if to == self.scroll {
             return Ok(());
         }
         self.scroll = to;
+        self.list.scroll_to(to, spring, Instant::now());
+        if *w == What::Start && views::start::showing_pins(cx.st) {
+            cx.st.start_pins_scroll.set(to);
+        }
         self.paint(cx, w, false)?;
         glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
-        self.mark(cx.scale, spring)
+        if *w == What::Start { self.mark_with(cx.scale, cx.motion, spring) } else { self.mark(cx.scale, spring) }
     }
     /// Scroll during a split while keeping the scroll mark's size and opacity tied to the moving edge.
     fn go_with_split(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>, glass: &Glass) -> Result<()> {
@@ -2018,9 +2414,12 @@ impl Body {
     fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
         self.hover.hide(Duration::ZERO)?;
         self.scroll = at.clamp(0.0, self.limit());
+        let now = Instant::now();
+        self.list.resize(self.area.h, self.total, None, now);
+        self.list.scroll_to(self.scroll, None, now);
         self.paint(cx, w, false)?;
         glide(&self.scroller, 0.0, -(self.scroll * cx.scale).round(), None)?;
-        self.mark(cx.scale, None)
+        if *w == What::Start { self.mark_with(cx.scale, cx.motion, None) } else { self.mark(cx.scale, None) }
     }
 }
 
@@ -2809,6 +3208,8 @@ pub struct Page {
     search_query: String,
     size: Rect,
     body: Option<Body>,
+    body_key: Option<String>,
+    retired_bodies: Vec<(String, Body, Instant)>,
     hover: Option<Frame>,
     hover_carry: Option<HoverCarry>,
     /// Where the list was (physical pixels) when the pointer was last looked at.
@@ -2900,6 +3301,8 @@ impl Page {
             search_query: String::new(),
             size: Rect::default(),
             body: None,
+            body_key: None,
+            retired_bodies: vec![],
             hover: None,
             hover_carry: None,
             hover_scroll: 0.0,
@@ -3254,10 +3657,26 @@ impl Page {
             Some((area, total)) => {
                 let previous_scroll = self.scrolled();
                 let mut swapped_old: Option<Body> = None;
+                let mut swapped_old_key: Option<String> = None;
                 let mut swapped_open: Option<((f32, f32), bool)> = None;
                 let mut closing_folder: Option<String> = None;
                 let mut body_moved = false;
-                if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
+                let mut reclaimed = false;
+                let new_body_key = (*w == What::Start).then(|| views::key(cx.st, w).content);
+                let now = Instant::now();
+                let clearing_recents = !swap
+                    && *w == What::Start
+                    && cx.st.showing_recents()
+                    && (cx.st.results.is_empty() || !cx.st.cfg.search.remember)
+                    && self.body.as_ref().is_some_and(|b| b.chips.values().any(|c| matches!(c.sprite.draw, Drawn::SearchRow { .. })));
+                let keep_recents_body = !swap
+                    && *w == What::Start
+                    && cx.st.showing_recents()
+                    && self.body.as_ref().is_some_and(|b| b.area == area && b.total != total);
+                if keep_recents_body {
+                    let b = self.body.as_mut().unwrap();
+                    b.resize_total(cx, total, clearing_recents)?;
+                } else if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
                     if swap {
                         self.cancel_pin_flight();
                         self.hover_carry = None;
@@ -3265,15 +3684,40 @@ impl Page {
                             b.finish_landing()?;
                         }
                     }
+                    let old_body_key = self.body_key.take();
                     let was = self.body.take();
                     body_moved = !swap && was.as_ref().is_some_and(|old| old.area != area);
                     let host = self.sheet.as_ref().map_or(&self.root, |s| &s.root);
-                    let mut b = Body::new(cx, host, area, total)?;
+                    let reuse = if swap {
+                        new_body_key.as_ref().and_then(|key| {
+                            self.retired_bodies
+                                .iter()
+                                .rposition(|(rk, rb, _)| rk == key && rb.area == area && rb.total == total)
+                                .map(|idx| self.retired_bodies.remove(idx).1)
+                        })
+                    } else {
+                        None
+                    };
+                    let mut b = match reuse {
+                        Some(mut rb) => {
+                            reclaimed = true;
+                            let _ = host.Children()?.Remove(&rb.clip);
+                            host.Children()?.InsertAtTop(&rb.clip)?;
+                            rb.leaving_pin = None;
+                            rb
+                        }
+                        None => Body::new(cx, host, area, total)?,
+                    };
+                    self.body_key = new_body_key.clone();
                     if let Some(a) = self.apart.as_ref().filter(|a| px(area, k).y >= a.seam) {
                         glass.hang(&b.clip, px(area, k).y, a.seam)?;
                     }
                     if swap {
-                        b.scroll = 0.0;
+                        if !reclaimed {
+                            b.scroll = 0.0;
+                            b.list.resize(area.h, total, None, now);
+                            b.list.scroll_to(0.0, None, now);
+                        }
                         let into = cx.motion.content_in();
                         if matches!(w, What::Start | What::Widget(Island::Sound)) && !into.is_zero() {
                             closing_folder = if *w == What::Start && cx.st.folder.is_none() {
@@ -3285,7 +3729,13 @@ impl Page {
                                 None
                             };
                             // A folder, the letters or the outputs open up from where they were clicked, and go back in there.
-                            swapped_open = Some(cx.st.opens.take().unwrap_or(((area.cx(), area.cy()), closing_folder.is_none())));
+                            let default_deeper = if *w == What::Start {
+                                cx.st.folder.is_some() || cx.st.letters || cx.st.search_recents
+                            } else {
+                                closing_folder.is_none()
+                            };
+                            swapped_open = Some(cx.st.opens.take().unwrap_or(((area.cx(), area.cy()), default_deeper)));
+                            swapped_old_key = old_body_key;
                             swapped_old = was;
                         } else {
                             if *w == What::Start {
@@ -3293,7 +3743,7 @@ impl Page {
                                 cx.st.opens.set(None);
                             }
                             if self.passage.is_none() {
-                                fade(&b.clip, Some(0.0), 1.0, into, Duration::ZERO)?;
+                                fade(&b.clip, if reclaimed { None } else { Some(0.0) }, 1.0, into, Duration::ZERO)?;
                             }
                             if let Some(old) = was {
                                 self.retire(cx, old)?;
@@ -3307,6 +3757,8 @@ impl Page {
                         self.gone.append(&mut old.gone);
                         host.Children()?.Remove(&old.clip)?;
                         b.scroll = at.clamp(0.0, b.limit());
+                        b.list.resize(b.area.h, b.total, None, now);
+                        b.list.scroll_to(b.scroll, None, now);
                         glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
                     } else if cx.st.gentle {
                         // What lay there goes at the same pace.
@@ -3314,18 +3766,24 @@ impl Page {
                     }
                     let resume = if *w == What::Notes {
                         Some(cx.st.pad.scroll.get())
+                    } else if *w == What::Start && views::start::showing_pins(cx.st) {
+                        cx.st.jump.take().or(Some(cx.st.start_pins_scroll.get()))
                     } else if matches!(w, What::Settings(crate::state::Page::Islands)) && cx.st.settings_view.restore_cards.take() {
                         Some(cx.st.settings_view.cards_scroll)
                     } else {
                         cx.st.jump.take()
                     };
                     if let Some(y) = resume {
-                        b.scroll = y.min(b.limit()).max(0.0);
+                        b.scroll = y.clamp(0.0, b.limit());
+                        b.list.resize(b.area.h, b.total, None, now);
+                        b.list.scroll_to(b.scroll, None, now);
                         glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
                     }
                     // It must be in its place before it is seen for the first time.
-                    b.mark(k, None)?;
+                    if *w == What::Start { b.mark_with(k, cx.motion, None)?; } else { b.mark(k, None)?; }
                     self.body = Some(b);
+                } else {
+                    self.body_key = new_body_key;
                 }
                 let mut pin_out = if *w == What::Start && cx.st.folder.is_none() {
                     cx.st.pin_out.take()
@@ -3360,8 +3818,10 @@ impl Page {
                     b.hover.hide(Duration::ZERO)?;
                     cancel_carry = true;
                     b.scroll = (r.cy() - b.area.h * 0.5).clamp(0.0, b.limit());
+                    b.list.resize(b.area.h, b.total, None, now);
+                    b.list.scroll_to(b.scroll, None, now);
                     glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
-                    b.mark(k, None)?;
+                    if *w == What::Start { b.mark_with(k, cx.motion, None)?; } else { b.mark(k, None)?; }
                 }
                 let flight_ready = b.paint_with(cx, w, true, pin_out.as_ref(), Some(glass))?;
                 if matches!(w, What::Settings(_)) && cx.st.find.reveal.take() {
@@ -3429,11 +3889,12 @@ impl Page {
                         },
                     };
                     let (small, large) = (0.84, 1.06);
-                    fade(&b.clip, Some(0.0), 1.0, into * 2, Duration::ZERO)?;
+                    fade(&b.clip, (!reclaimed).then_some(0.0), 1.0, into * 2, Duration::ZERO)?;
                     // Only what is in the view grows, so that nothing gets over its edges.
                     b.scroller.SetCenterPoint(Vector3 { Y: from.Y + (b.scroll * k).round(), ..from })?;
-                    scale(&b.scroller, Some(if deeper { small } else { large }), 1.0, cx.motion.panel(), Duration::ZERO)?;
-                    if let Some(old) = swapped_old {
+                    scale(&b.scroller, (!reclaimed).then_some(if deeper { small } else { large }), 1.0, cx.motion.panel(), Duration::ZERO)?;
+                    if let Some(mut old) = swapped_old {
+                        self.gone.append(&mut old.gone);
                         if closing_folder.is_some() {
                             if let Some(c) = pin_out.as_ref().and_then(|po| old.chips.get(&format!("start-pin:{}", po.app))) {
                                 put(&c.holder, h!("Opacity"), 0.0)?;
@@ -3449,9 +3910,20 @@ impl Page {
                         } else {
                             let out = cx.motion.popover();
                             old.scroller.SetCenterPoint(Vector3 { Y: from.Y + (old.scroll * k).round(), ..from })?;
-                            zoom(&old.scroller, None, if deeper { large } else { small }, out)?;
+                            let retreat = cx.motion.retreat();
+                            if retreat.is_some() {
+                                scale(&old.scroller, None, if deeper { large } else { small }, retreat, Duration::ZERO)?;
+                            } else {
+                                zoom(&old.scroller, None, if deeper { large } else { small }, out)?;
+                            }
                             fade(&old.clip, None, 0.0, out, Duration::ZERO)?;
-                            self.gone.push((self.root.clone(), old.clip.cast()?, Instant::now() + out));
+                            if let Some(old_k) = swapped_old_key {
+                                self.retired_bodies.retain(|(rk, _, _)| rk != &old_k);
+                                let _ = old.hover.hide(Duration::ZERO);
+                                self.retired_bodies.push((old_k, old, Instant::now() + out));
+                            } else {
+                                self.gone.push((self.root.clone(), old.clip.cast()?, Instant::now() + out));
+                            }
                         }
                     }
                 }
@@ -3524,6 +3996,7 @@ impl Page {
                 }
             }
             None => {
+                self.body_key = None;
                 self.cancel_pin_flight();
                 self.cancel_hover_carry()?;
                 if let Some(b) = self.body.take() {
@@ -4179,15 +4652,16 @@ impl Page {
             nav.count
         } else { 0 };
         if let Some(b) = self.body.as_ref().filter(|b| b.area.contains(x, y)) {
-            let (bx, by) = (x - b.area.x, y - b.area.y + b.scroll);
-            return b.out.spots.iter().rposition(|s| s.r.contains(bx, by)).map(Place::Body);
+            let now = Instant::now();
+            let (bx, by) = (x - b.area.x, y - b.area.y + b.seen_scroll(now));
+            return b.out.spots.iter().rposition(|s| b.list.live_spot_rect(s, &b.out.sprites, now).contains(bx, by)).map(Place::Body);
         }
         self.out.spots[skip..].iter().rposition(|s| s.r.contains(x, y)).map(|i| Place::Chrome(skip + i))
     }
     /// Point in scrolled body coordinates plus the body's width, when inside the body viewport.
     pub fn body_point(&self, x: f32, y: f32) -> Option<(f32, f32, f32)> {
         let b = self.body.as_ref().filter(|b| b.area.contains(x, y))?;
-        Some((x - b.area.x, y - b.area.y + b.scroll, b.area.w))
+        Some((x - b.area.x, y - b.area.y + b.seen_scroll(Instant::now()), b.area.w))
     }
     pub fn spot(&self, p: Place) -> Option<&Spot> {
         match p {
@@ -4201,12 +4675,26 @@ impl Page {
     }
     /// Where a spot is on the page, scrolling included.
     pub fn place(&self, p: Place) -> Option<Rect> {
-        let r = self.spot(p)?.r;
+        let spot = self.spot(p)?;
+        let r = spot.r;
         Some(match (p, &self.body) {
-            (Place::Body(_), Some(b)) => r.offset(b.area.x, b.area.y - b.scroll),
+            (Place::Body(_), Some(b)) => {
+                let now = Instant::now();
+                b.list.live_spot_rect(spot, &b.out.sprites, now).offset(b.area.x, b.area.y - b.seen_scroll(now))
+            }
             _ if self.nav_spot(p) => rect(self.nav_left() + r.x, r.y, self.nav_width() - 2.0 * r.x, r.h),
             _ => r,
         })
+    }
+    pub fn recents_settled(&self, now: Instant) -> bool {
+        self.body.as_ref().is_none_or(|b| b.list.settled(now))
+    }
+    pub fn next_recents_hit(&self, now: Instant, x: f32, y: f32) -> Option<Instant> {
+        let b = self.body.as_ref()?;
+        if b.area.contains(x, y) {
+            return b.list.next_hit_change(now, y - b.area.y);
+        }
+        b.list.scroll.ends().into_iter().chain(b.list.rows.iter().filter_map(|r| r.y.ends())).max().filter(|&t| t > now)
     }
     /// Whether something in the scrolled part can be seen.
     pub fn in_view(&self, r: Rect) -> bool {
@@ -4508,6 +4996,14 @@ impl Page {
         Ok(true)
     }
 
+    fn enter_start(&self, cx: &Cx) -> Result<()> {
+        let into = cx.motion.content_in();
+        for v in [&self.root, &self.above] {
+            fade(v, Some(0.0), 1.0, into, Duration::ZERO)?;
+            scale(v, None, 1.0, None, Duration::ZERO)?;
+        }
+        Ok(())
+    }
     fn enter(&self, cx: &Cx, glass: &Glass, wait_for_exit: bool) -> Result<()> {
         let (out, into) = (cx.motion.content_out(), cx.motion.content_in());
         if into.is_zero() {
@@ -4580,6 +5076,12 @@ impl Page {
             }
             now < *t
         });
+        self.retired_bodies.retain(|(_, b, t)| {
+            if now >= *t {
+                let _ = b.clip.Parent().and_then(|p| p.Children()).and_then(|c| c.Remove(&b.clip));
+            }
+            now < *t
+        });
         if self.pin_flight.as_ref().is_some_and(|f| now >= f.until) {
             if let Some(f) = self.pin_flight.take() {
                 self.drop_part(&f.clip);
@@ -4589,6 +5091,7 @@ impl Page {
             let _ = self.finish_hover_carry();
         }
         let mut next = self.gone.iter().map(|g| g.2)
+            .chain(self.retired_bodies.iter().map(|b| b.2))
             .chain(self.pin_flight.as_ref().map(|f| f.until))
             .chain(self.hover_carry.as_ref().map(|c| c.until))
             .min();
@@ -4631,7 +5134,7 @@ pub struct Surface {
     pub swapped: bool,
     pub glass: Glass,
     pub page: Page,
-    old: Vec<(Page, Instant)>,
+    old: Vec<(views::Key, Page, Instant)>,
     /// Where it is or is heading, in units of the interface.
     pub rect: Rect,
     /// How large what is on it is drawn: islands go by the size of the bar.
@@ -4829,27 +5332,55 @@ impl Surface {
             self.swapped = true;
             self.page.paint(inner, &self.glass, what, r, true)?;
         } else if change == views::Change::Page {
-            self.key = key;
-            let ring = self.page.ring.as_ref().and_then(|f| f.at());
-            let mut next = Page::new(inner, &self.glass)?;
-            next.record_angle = self.page.record_angle();
-            // The selection frame crosses over from the old page.
-            if let Some(at) = ring {
-                let k = inner.scale;
-                let f = Frame::new(cx.gfx, (to.w, to.h), (2.0 * k).round(), inner.pal().accent)?;
-                f.go(at, 12.0 * k, None, Duration::ZERO)?;
-                next.root.Children()?.InsertAtTop(&f.visual)?;
-                next.size = to;
-                self.glass.pin(&next.root, next.size.w, next.size.h)?;
-                self.glass.pin(&next.above, next.size.w, next.size.h)?;
-                next.ring = Some(f);
-            }
-            next.paint(inner, &self.glass, what, r, false)?;
-            next.enter(inner, &self.glass, self.page.record.is_some() != next.record.is_some())?;
+            let was_key = std::mem::replace(&mut self.key, key);
             let out = cx.motion.content_out();
-            let was = std::mem::replace(&mut self.page, next);
-            was.leave(out)?;
-            self.old.push((was, Instant::now() + out));
+            if *what == What::Start {
+                if let Some(pos) = self.old.iter().rposition(|(k, _, _)| *k == self.key) {
+                    let (_, mut next, _) = self.old.remove(pos);
+                    for parent_and_child in [(&self.glass.content, &next.root), (&self.glass.above, &next.above)] {
+                        let kids = parent_and_child.0.Children()?;
+                        let _ = kids.Remove(parent_and_child.1);
+                        kids.InsertAtTop(parent_and_child.1)?;
+                    }
+                    next.busy_animated.set(!inner.motion.reduced);
+                    next.paint(inner, &self.glass, what, r, false)?;
+                    let into = inner.motion.content_in();
+                    for v in [&next.root, &next.above] {
+                        fade(v, None, 1.0, into, Duration::ZERO)?;
+                        scale(v, None, 1.0, inner.motion.panel(), Duration::ZERO)?;
+                    }
+                    let was = std::mem::replace(&mut self.page, next);
+                    was.leave(out)?;
+                    self.old.push((was_key, was, Instant::now() + out));
+                } else {
+                    let mut next = Page::new(inner, &self.glass)?;
+                    next.paint(inner, &self.glass, what, r, false)?;
+                    next.enter_start(inner)?;
+                    let was = std::mem::replace(&mut self.page, next);
+                    was.leave(out)?;
+                    self.old.push((was_key, was, Instant::now() + out));
+                }
+            } else {
+                let ring = self.page.ring.as_ref().and_then(|f| f.at());
+                let mut next = Page::new(inner, &self.glass)?;
+                next.record_angle = self.page.record_angle();
+                // The selection frame crosses over from the old page.
+                if let Some(at) = ring {
+                    let k = inner.scale;
+                    let f = Frame::new(cx.gfx, (to.w, to.h), (2.0 * k).round(), inner.pal().accent)?;
+                    f.go(at, 12.0 * k, None, Duration::ZERO)?;
+                    next.root.Children()?.InsertAtTop(&f.visual)?;
+                    next.size = to;
+                    self.glass.pin(&next.root, next.size.w, next.size.h)?;
+                    self.glass.pin(&next.above, next.size.w, next.size.h)?;
+                    next.ring = Some(f);
+                }
+                next.paint(inner, &self.glass, what, r, false)?;
+                next.enter(inner, &self.glass, self.page.record.is_some() != next.record.is_some())?;
+                let was = std::mem::replace(&mut self.page, next);
+                was.leave(out)?;
+                self.old.push((was_key, was, Instant::now() + out));
+            }
         } else if was != self.zoom {
             self.rect = r;
             self.anew(inner)?;
@@ -4866,7 +5397,7 @@ impl Surface {
     }
     /// The same page made from nothing, in place of the one that is there. `cx` is that of the page.
     fn anew(&mut self, cx: &Cx) -> Result<()> {
-        for (p, _) in self.old.drain(..) {
+        for (_, p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }
         let mut next = Page::new(cx, &self.glass)?;
@@ -4918,7 +5449,7 @@ impl Surface {
     }
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         let glass = &self.glass;
-        self.old.retain(|(p, t)| {
+        self.old.retain(|(_, p, t)| {
             if now >= *t {
                 p.remove(glass);
             }
@@ -4933,6 +5464,113 @@ impl Surface {
             }
         }
         let b = self.page.tick(now);
-        self.old.iter().map(|o| o.1).chain(a).chain(b).chain(rest).min()
+        self.old.iter().map(|o| o.2).chain(a).chain(b).chain(rest).min()
     }
+}
+
+#[test]
+fn recents_row_under_pointer_and_scroll_limit_after_removal() {
+    let t0 = Instant::now();
+    let m = Motion::default();
+    let spring = m.aside().map(|s| Spring::new(s.omega, 1.0));
+    let mut list = AnimatedList::new(200.0, 600.0);
+    let targets = |n: usize| -> Vec<(String, f32, f32)> {
+        (0..n).map(|i| (format!("search:k{i}"), i as f32 * 50.0 + 1.5, 47.0)).collect()
+    };
+    list.sync(&targets(12), None, t0);
+    assert_eq!(list.limit(), 400.0);
+
+    // Middle removal: row 2 glides up into row 1's spot and comes under stationary pointer at y=75.
+    assert_eq!(list.row_index_at(75.0, t0), Some(1));
+    let mut next: Vec<_> = (0..12).filter(|&i| i != 1).enumerate().map(|(pos, orig)| (format!("search:k{orig}"), pos as f32 * 50.0 + 1.5, 47.0)).collect();
+    list.resize(200.0, 550.0, spring, t0);
+    list.sync(&next, spring, t0);
+    assert_eq!(list.limit(), 350.0);
+    // At t=0 row 2 has not reached y=75 yet; once it crosses, row 1 (former k2) is under the pointer.
+    assert_eq!(list.row_index_at(75.0, t0), None);
+    let cross = list.next_hit_change(t0, 75.0).expect("row crosses under pointer");
+    assert_eq!(list.row_index_at(75.0, cross), Some(1));
+    let settled = t0 + Duration::from_secs(2);
+    assert_eq!(list.row_index_at(75.0, settled), Some(1));
+
+    // Removing the bottom row while scrolled to the bottom clamps scroll smoothly and brings previous row under bottom pointer.
+    let mut bottom = AnimatedList::new(200.0, 500.0); // 10 rows, limit = 300
+    bottom.sync(&targets(10), None, t0);
+    bottom.scroll_to(300.0, None, t0);
+    assert_eq!(bottom.row_index_at(175.0, t0), Some(9));
+    let nine: Vec<_> = (0..9).map(|i| (format!("search:k{i}"), i as f32 * 50.0 + 1.5, 47.0)).collect();
+    let new_limit = bottom.resize(200.0, 450.0, spring, t0);
+    assert_eq!(new_limit, 250.0);
+    bottom.sync(&nine, spring, t0);
+    // Still at ~300 at t0 (no jump), glides smoothly to 250 and brings row 8 under y=175.
+    assert!((bottom.scroll.value(t0) - 300.0).abs() < 1e-2);
+    assert!(bottom.scroll.value(t0 + Duration::from_millis(80)) < 300.0 && bottom.scroll.value(t0 + Duration::from_millis(80)) > 250.0);
+    assert_eq!(bottom.row_index_at(175.0, settled), Some(8));
+    assert_eq!(bottom.scroll.value(settled), 250.0);
+
+    // Unscrollable bottom removal: pointer below shortened list sees None.
+    let mut short = AnimatedList::new(300.0, 300.0);
+    short.sync(&targets(3), None, t0);
+    assert_eq!(short.row_index_at(125.0, t0), Some(2));
+    short.sync(&targets(2), spring, t0);
+    assert_eq!(short.row_index_at(125.0, settled), None);
+    let _ = &mut next;
+}
+
+#[test]
+fn recents_scroll_to_selection_and_rapid_removals_stay_smooth() {
+    let t0 = Instant::now();
+    let m = Motion::default();
+    let spring = m.aside().map(|s| Spring::new(s.omega, 1.0));
+    let mut list = AnimatedList::new(300.0, 1500.0); // 30 rows
+    let rows: Vec<_> = (0..30).map(|i| (format!("search:k{i}"), i as f32 * 50.0 + 1.5, 47.0)).collect();
+    list.sync(&rows, None, t0);
+
+    // Selection wraps to row 29 (bottom): reveal brings bottom into view clearing 24px edge.
+    let row29 = rect(0.0, 29.0 * 50.0 + 1.5, 500.0, 47.0);
+    let to_bottom = reveal_scroll_target(row29, 300.0, list.limit(), 0.0);
+    assert_eq!(to_bottom, 1200.0);
+    let row15 = rect(0.0, 15.0 * 50.0 + 1.5, 500.0, 47.0);
+    let up_to_15 = reveal_scroll_target(row15, 300.0, list.limit(), 1200.0);
+    assert_eq!(up_to_15, 751.5 - 24.0);
+    let back_to_row1 = reveal_scroll_target(rect(0.0, 51.5, 500.0, 47.0), 300.0, list.limit(), up_to_15);
+    assert_eq!(back_to_row1, 0.0);
+
+    // Rapid removals mid-flight preserve live position & hit-test against moving rows.
+    let mut rapid: Vec<usize> = (0..10).collect();
+    list = AnimatedList::new(300.0, 500.0);
+    let map_ids = |ids: &[usize]| -> Vec<(String, f32, f32)> {
+        ids.iter().enumerate().map(|(pos, id)| (format!("search:k{id}"), pos as f32 * 50.0 + 1.5, 47.0)).collect()
+    };
+    list.sync(&map_ids(&rapid), None, t0);
+    rapid.remove(0);
+    list.sync(&map_ids(&rapid), spring, t0);
+
+    let t1 = t0 + Duration::from_millis(45);
+    let pos_k3_before = list.row_y("search:k3", t1).unwrap();
+    // Clicks hit where the row visually is right now, not the shifted target index.
+    let hit_idx = list.row_index_at(pos_k3_before + 10.0, t1).unwrap();
+    assert_eq!(rapid[hit_idx], 3);
+    rapid.remove(0);
+    list.sync(&map_ids(&rapid), spring, t1);
+    let pos_k3_after = list.row_y("search:k3", t1).unwrap();
+    assert!((pos_k3_before - pos_k3_after).abs() < 1e-3);
+
+    let t2 = t1 + Duration::from_millis(45);
+    let pos_k3_t2 = list.row_y("search:k3", t2).unwrap();
+    assert!(pos_k3_t2 < pos_k3_after);
+    rapid.remove(0);
+    list.sync(&map_ids(&rapid), spring, t2);
+    assert!((pos_k3_t2 - list.row_y("search:k3", t2).unwrap()).abs() < 1e-3);
+
+    let settled = t2 + Duration::from_secs(2);
+    assert_eq!(list.row_y("search:k3", settled), Some(1.5));
+
+    // Reduced motion jumps immediately.
+    let mut inst = AnimatedList::new(200.0, 500.0);
+    inst.sync(&map_ids(&[0, 1, 2, 3, 4]), None, t0);
+    inst.resize(200.0, 450.0, Motion { reduced: true, ..m }.aside(), t0);
+    inst.sync(&map_ids(&[1, 2, 3, 4]), Motion { reduced: true, ..m }.aside(), t0);
+    assert!(inst.settled(t0));
+    assert_eq!(inst.row_y("search:k2", t0), Some(51.5));
 }

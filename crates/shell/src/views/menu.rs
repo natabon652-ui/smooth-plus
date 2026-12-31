@@ -42,6 +42,13 @@ pub fn question(st: &State, id: &str) -> String {
     };
     tr("Uninstall {}?").replace("{}", &name)
 }
+pub fn bluetooth_question(st: &State, id: &str) -> String {
+    let name = st.net.devices.iter().find(|d| d.id == id).map_or(id, |d| d.name.as_str());
+    tr("Remove {}?").replace("{}", name)
+}
+pub(crate) fn bluetooth_sound_properties_url(endpoint_id: &str) -> String {
+    format!("ms-settings:sound-properties?endpointId={}", smooth_core::search::encode(endpoint_id))
+}
 pub fn theme_question(name: &str) -> String {
     tr("Delete the theme {}?").replace("{}", name)
 }
@@ -206,6 +213,81 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             // The question comes first, right under the pointer, so a second click hits nothing.
             let first = Item { glyph: QUESTION, label: question(st, id), act: Act::None, bad: false, arrow: false, disabled: false, tip: None };
             vec![Some(first), None, bad(g::DELETE, tr("Uninstall"), Act::Uninstall(id.clone())), i(g::CLOSE, tr("Cancel"), Act::None)]
+        }
+        Menu::Bluetooth(id) => {
+            use smooth_platform::net::BtLink;
+            let Some(d) = (!id.is_empty()).then(|| st.net.devices.iter().find(|d| d.id == *id)).flatten() else {
+                return vec![];
+            };
+            let gray = |glyph, label: &str| {
+                Some(Item { glyph, label: label.into(), act: Act::None, bad: false, arrow: false, disabled: true, tip: None })
+            };
+            let mut v = vec![];
+            if d.audio {
+                v.push(match d.link {
+                    Some(BtLink::Connecting(_)) => gray(g::BLUETOOTH, tr("Connecting…")),
+                    Some(BtLink::Disconnecting(_)) => gray(g::BLUETOOTH, tr("Disconnecting…")),
+                    Some(BtLink::Removing(_)) => gray(g::BLUETOOTH, if d.connected { tr("Disconnect") } else { tr("Connect") }),
+                    None | Some(BtLink::Failed | BtLink::RemoveFailed) => i(
+                        g::BLUETOOTH,
+                        if d.connected { tr("Disconnect") } else { tr("Connect") },
+                        Act::BluetoothAudio(d.id.clone(), !d.connected),
+                    ),
+                });
+                if d.connected {
+                    if let Some(ep) = smooth_platform::audio::bt_endpoint(&st.sound.devices, &d.id) {
+                        let here = !st.sound.device.is_empty() && st.sound.device.eq_ignore_ascii_case(&ep.id);
+                        let glyph = if ep.headphones { g::HEADPHONES } else { g::SPEAKER };
+                        if here {
+                            v.push(gray(g::CHECK, tr("Sound plays here")));
+                        } else if d.removing() {
+                            v.push(gray(glyph, tr("Play sound here")));
+                        } else {
+                            v.push(i(glyph, tr("Play sound here"), Act::Output(ep.id.clone())));
+                        }
+                        if d.removing() {
+                            v.push(gray(g::SETTINGS, tr("Sound properties")));
+                        } else {
+                            v.push(i(g::SETTINGS, tr("Sound properties"), Act::Url(bluetooth_sound_properties_url(&ep.id))));
+                        }
+                    }
+                }
+            }
+            if v.last().is_some_and(|l| l.is_some()) {
+                v.push(None);
+            }
+            if d.removing() {
+                v.push(gray(g::DELETE, tr("Removing…")));
+            } else {
+                v.push(bad(g::DELETE, tr("Remove device"), Act::Open(What::Menu(Menu::BluetoothForget(d.id.clone())))));
+            }
+            v
+        }
+        Menu::BluetoothForget(id) => {
+            let Some(d) = (!id.is_empty()).then(|| st.net.devices.iter().find(|d| d.id == *id)).flatten() else {
+                return vec![];
+            };
+            let says = |glyph, label: String| Some(Item { glyph, label, act: Act::None, bad: false, arrow: false, disabled: false, tip: None });
+            let stops_now = d.connected && matches!(d.kind, smooth_core::devices::Kind::Keyboard | smooth_core::devices::Kind::Mouse);
+            let note = if stops_now {
+                tr("It will stop working at once; you will have to pair it again")
+            } else {
+                tr("You will have to pair it again to use it")
+            };
+            let yes_label = if smooth_core::i18n::russian() { tr("Delete") } else { tr("Remove") };
+            let yes = if d.removing() {
+                Some(Item { glyph: g::DELETE, label: tr("Removing…").into(), act: Act::None, bad: false, arrow: false, disabled: true, tip: None })
+            } else {
+                bad(g::DELETE, yes_label, Act::BluetoothRemove(d.id.clone()))
+            };
+            // The question comes first, right under the pointer, so a second click hits nothing.
+            vec![
+                says(QUESTION, bluetooth_question(st, id)),
+                says(NOTE, note.into()),
+                None,
+                yes,
+                i(g::CLOSE, tr("Cancel"), Act::None),
+            ]
         }
         Menu::Explorer | Menu::Quit | Menu::Unsaved => {
             // Here too the pointer is on the question first.
@@ -983,5 +1065,130 @@ mod tests {
         assert!(long_qr.disabled);
         assert!(matches!(long_qr.act, Act::None));
         assert_eq!(long_qr.tip.as_deref(), Some(tr("Link is too long")));
+    }
+
+    #[test]
+    fn bluetooth_menu_items_match_kind_and_state_and_always_ask_before_removal() {
+        use smooth_core::devices::Kind as K;
+        use smooth_core::i18n::set_russian_here;
+        use smooth_platform::audio::{AudioRole, Device as AudioDevice};
+        use smooth_platform::net::{Bluetooth, BtLink};
+        struct LangGuard;
+        impl Drop for LangGuard {
+            fn drop(&mut self) {
+                set_russian_here(None);
+            }
+        }
+        let _lang = LangGuard;
+        set_russian_here(Some(false));
+
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, russian: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        let a2dp_id = "{0.0.0.00000000}.{aaaa1111-2222-3333-4444-555566667777}";
+        let hfp_id = "{0.0.0.00000000}.{bbbb1111-2222-3333-4444-555566667777}";
+        let dev_id = "{11111111-2222-3333-4444-555566667777}";
+        let other_id = "{99999999-2222-3333-4444-555566667777}";
+        st.net.devices = vec![
+            Bluetooth { id: dev_id.into(), name: "WH-1000XM5".into(), audio: true, connected: true, kind: K::Headphones, ..Default::default() },
+            Bluetooth { id: "idle-audio".into(), name: "AirPods".into(), audio: true, connected: false, kind: K::Headphones, ..Default::default() },
+            Bluetooth { id: "busy-audio".into(), name: "Buds".into(), audio: true, connected: false, link: Some(BtLink::Connecting(1)), kind: K::Headphones, ..Default::default() },
+            Bluetooth { id: "disc-audio".into(), name: "JBL".into(), audio: true, connected: true, link: Some(BtLink::Disconnecting(2)), kind: K::Other, ..Default::default() },
+            Bluetooth { id: "no-ep-audio".into(), name: "Speaker".into(), audio: true, connected: true, kind: K::Other, ..Default::default() },
+            Bluetooth { id: "kbd-on".into(), name: "Magic Keyboard".into(), audio: false, connected: true, kind: K::Keyboard, ..Default::default() },
+            Bluetooth { id: "mouse-off".into(), name: "MX Master".into(), audio: false, connected: false, kind: K::Mouse, ..Default::default() },
+            Bluetooth { id: "phone".into(), name: "Pixel".into(), audio: false, connected: false, kind: K::Other, ..Default::default() },
+            Bluetooth { id: String::new(), name: "Nameless".into(), audio: false, connected: false, kind: K::Other, ..Default::default() },
+        ];
+        // Active render endpoints: Hands-Free appears first, Stereo (A2DP) second; same-name different container must be ignored for no-ep-audio.
+        st.sound.devices = vec![
+            AudioDevice { id: hfp_id.into(), name: "WH-1000XM5 Hands-Free".into(), headphones: true, container: dev_id.into(), role: AudioRole::HandsFree },
+            AudioDevice { id: a2dp_id.into(), name: "WH-1000XM5 Stereo".into(), headphones: true, container: dev_id.into(), role: AudioRole::Stereo },
+            AudioDevice { id: "wrong".into(), name: "Speaker".into(), headphones: false, container: other_id.into(), role: AudioRole::Stereo },
+        ];
+        st.sound.device = "other-output".into();
+
+        // Connected audio with active render endpoint (not current output): all 4 sections + percent-encoded URL braces.
+        let m = items(&st, 0, &Menu::Bluetooth(dev_id.into()));
+        let rows: Vec<_> = m.iter().flatten().collect();
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(rows[0], it if it.label == tr("Disconnect") && !it.disabled && matches!(&it.act, Act::BluetoothAudio(x, false) if x == dev_id)));
+        assert!(matches!(rows[1], it if it.label == tr("Play sound here") && !it.disabled && matches!(&it.act, Act::Output(ep) if ep == a2dp_id)));
+        assert!(matches!(rows[2], it if it.label == tr("Sound properties") && matches!(&it.act, Act::Url(u) if u.contains("%7B") && u.contains("%7D") && !u.contains('{') && u == &bluetooth_sound_properties_url(a2dp_id))));
+        assert!(m[3].is_none(), "separator before Remove device");
+        assert!(matches!(rows[3], it if it.bad && it.label == tr("Remove device") && matches!(&it.act, Act::Open(What::Menu(Menu::BluetoothForget(x))) if x == dev_id)));
+
+        // Already the active output -> check mark, disabled, "Sound plays here".
+        st.sound.device = a2dp_id.into();
+        let active: Vec<_> = items(&st, 0, &Menu::Bluetooth(dev_id.into())).into_iter().flatten().collect();
+        assert!(matches!(&active[1], it if it.glyph == g::CHECK && it.disabled && it.label == tr("Sound plays here") && matches!(&it.act, Act::None)));
+
+        // Disconnected audio: Connect + sep + Remove device.
+        let disc = items(&st, 0, &Menu::Bluetooth("idle-audio".into()));
+        let d_rows: Vec<_> = disc.iter().flatten().collect();
+        assert_eq!(d_rows.len(), 2);
+        assert!(disc[1].is_none());
+        assert!(matches!(&d_rows[0].act, Act::BluetoothAudio(x, true) if x == "idle-audio"));
+        assert!(matches!(&d_rows[1].act, Act::Open(What::Menu(Menu::BluetoothForget(x))) if x == "idle-audio"));
+
+        // Busy connecting/disconnecting: item is disabled and reads "Connecting…" / "Disconnecting…".
+        let conn: Vec<_> = items(&st, 0, &Menu::Bluetooth("busy-audio".into())).into_iter().flatten().collect();
+        assert!(conn[0].disabled && conn[0].label == tr("Connecting…") && matches!(&conn[0].act, Act::None));
+        let disconn: Vec<_> = items(&st, 0, &Menu::Bluetooth("disc-audio".into())).into_iter().flatten().collect();
+        assert!(disconn[0].disabled && disconn[0].label == tr("Disconnecting…") && matches!(&disconn[0].act, Act::None));
+
+        // Connected audio with NO matching container endpoint: no Play sound here, no Sound properties, no match by name.
+        let no_ep: Vec<_> = items(&st, 0, &Menu::Bluetooth("no-ep-audio".into())).into_iter().flatten().collect();
+        assert_eq!(no_ep.len(), 2);
+
+        // Non-audio devices (keyboard, mouse, phone): only Remove device, no leading separator.
+        for non_audio in ["kbd-on", "mouse-off", "phone"] {
+            let list = items(&st, 0, &Menu::Bluetooth(non_audio.into()));
+            assert_eq!(list.len(), 1, "{non_audio}");
+            let it = list[0].as_ref().unwrap();
+            assert!(it.bad && it.label == tr("Remove device"));
+            assert!(matches!(&it.act, Act::Open(What::Menu(Menu::BluetoothForget(x))) if x == non_audio));
+        }
+
+        // Empty id yields no menu items.
+        assert!(items(&st, 0, &Menu::Bluetooth(String::new())).is_empty());
+
+        // Nothing in Menu::Bluetooth ever fires Act::BluetoothRemove directly; confirmation comes first.
+        for d in &st.net.devices {
+            let menu_rows = items(&st, 0, &Menu::Bluetooth(d.id.clone()));
+            assert!(menu_rows.iter().flatten().all(|it| !matches!(&it.act, Act::BluetoothRemove(_))));
+        }
+
+        // Menu::BluetoothForget: question first under pointer, warning note for connected keyboard/mouse vs normal note, only Remove fires Act::BluetoothRemove.
+        let forget_hp = items(&st, 0, &Menu::BluetoothForget(dev_id.into()));
+        assert!(matches!(&forget_hp[0], Some(it) if it.glyph == QUESTION && matches!(&it.act, Act::None) && it.label.contains("WH-1000XM5")));
+        assert!(matches!(&forget_hp[1], Some(it) if it.glyph == NOTE && matches!(&it.act, Act::None) && it.label == tr("You will have to pair it again to use it")));
+        assert!(forget_hp[2].is_none());
+        let yes_hp = forget_hp[3].as_ref().unwrap();
+        assert!(yes_hp.bad && matches!(&yes_hp.act, Act::BluetoothRemove(x) if x == dev_id));
+        let cancel_hp = forget_hp[4].as_ref().unwrap();
+        assert_eq!(cancel_hp.glyph, g::CLOSE);
+        assert!(matches!(&cancel_hp.act, Act::None));
+        assert_eq!(forget_hp.iter().flatten().filter(|it| matches!(&it.act, Act::BluetoothRemove(_))).count(), 1);
+
+        let forget_kbd = items(&st, 0, &Menu::BluetoothForget("kbd-on".into()));
+        assert_eq!(forget_kbd[1].as_ref().unwrap().label, tr("It will stop working at once; you will have to pair it again"));
+        let forget_mouse_off = items(&st, 0, &Menu::BluetoothForget("mouse-off".into()));
+        assert_eq!(forget_mouse_off[1].as_ref().unwrap().label, tr("You will have to pair it again to use it"));
+
+        for key in [
+            "Play sound here",
+            "Sound plays here",
+            "Sound properties",
+            "Remove device",
+            "Removing…",
+            "Could not remove",
+            "Remove {}?",
+            "You will have to pair it again to use it",
+            "It will stop working at once; you will have to pair it again",
+        ] {
+            assert!(smooth_core::i18n::known(key), "missing translation for {key}");
+            let ru = smooth_core::i18n::ru(key).unwrap();
+            assert!(!ru.to_lowercase().contains("пилюл") && !ru.to_lowercase().contains("копилк"), "forbidden word in {ru}");
+        }
     }
 }

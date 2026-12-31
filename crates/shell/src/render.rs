@@ -840,6 +840,26 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Home
         }
         "start" => What::Start,
+        "start-recents" | "start-recents-empty" => {
+            st.field = Some(Field::Search);
+            st.search_recents = true;
+            st.search_history.clear();
+            if name == "start-recents" {
+                for key in [
+                    "page:ms-settings:display",
+                    "cmd:Task Manager",
+                    "web:Windows 11 keyboard shortcuts",
+                    r"file:C:\Users\Ada\Documents",
+                    r"file:C:\Users\Ada\Documents\North Coast — photographs, maps and a very long list of places to visit this summer.pdf",
+                    "app:Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+                ] {
+                    st.search_history.remember(key, key.ends_with("Documents"));
+                }
+            }
+            st.results = crate::search::recents(st);
+            st.selected = usize::MAX;
+            What::Start
+        }
         "search" => {
             st.drafts.insert(Field::Search, TextBox::new("no"));
             st.field = Some(Field::Search);
@@ -1042,6 +1062,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "menu-notes-clear" => What::Menu(Menu::NotesClear),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
+        "menu-bluetooth" => {
+            if let Some(d) = st.sound.devices.first_mut() {
+                d.container = "a".into();
+            }
+            st.sound.device = "b".into();
+            What::Menu(Menu::Bluetooth("a".into()))
+        }
+        "menu-bluetooth-forget" => What::Menu(Menu::BluetoothForget("a".into())),
         "tip" => What::Tip("Visual Studio Code".into()),
         "app-volume" | "app-volume-muted" => {
             let muted = name.ends_with("muted");
@@ -1748,7 +1776,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         can_repeat: true,
         sources: 2,
     });
-    let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
+    let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h, ..Default::default() };
     let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
     st.sound = os::audio::Sound {
         volume: 0.62,
@@ -1758,7 +1786,11 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new(), ..Default::default() };
-    let bt = |n: &str, connected, battery| os::net::Bluetooth {
+    use os::net::BtLink;
+    let bt = |id: &str, n: &str, connected, battery, audio, link| os::net::Bluetooth {
+        id: id.into(),
+        audio,
+        link,
         name: n.into(),
         connected,
         battery,
@@ -1775,7 +1807,15 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         blocked: false,
         scanning: false,
         failed: Some("Harbour Guest".into()),
-        devices: vec![bt("Headphones", true, Some(80)), bt("Keyboard", false, None)],
+        bt_seq: 2,
+        devices: vec![
+            bt("a", "Headphones", true, Some(80), true, None),
+            bt("b", "Studio Wireless Headphones Limited Edition Midnight Blue", true, Some(100), true, Some(BtLink::Disconnecting(1))),
+            bt("c", "Desk speaker", false, None, true, None),
+            bt("d", "Galaxy Buds", false, None, true, Some(BtLink::Connecting(2))),
+            bt("e", "AirPods Pro", false, None, true, Some(BtLink::Failed)),
+            bt("f", "Keyboard", false, None, false, None),
+        ],
     };
     st.wifi_ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
@@ -1907,6 +1947,84 @@ fn sky_icons_draw_inside_their_boxes() -> Result<()> {
             }
             assert!(ink.into_iter().flatten().all(|drawn| drawn));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn bluetooth_rows_only_operate_idle_audio_devices() -> Result<()> {
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = Gfx::new()?;
+    let st = demo(true, None, None);
+    let ctx = Ctx { apps: 0, monitor: st.monitor, w: 1920., h: 1080., zoom: 1. };
+    gfx.offscreen(384, 440, 1., |p| {
+        let area = p.area();
+        let out = view_with_spots(p, &st, ctx, &What::Quick(Quick::Bluetooth), area, false, true);
+        let row = |i: usize| out.spots.iter().find(|s| s.label == st.net.devices[i].name);
+        let on = row(0).unwrap();
+        assert!(matches!(&on.act, Act::BluetoothAudio(id, false) if id == "a"));
+        assert_eq!((on.role, on.glow, on.tip.as_deref()), (Role::Toggle(true), Some(12.), Some(tr("Disconnect"))));
+        assert!(matches!(&row(2).unwrap().act, Act::BluetoothAudio(id, true) if id == "c"));
+        assert_eq!(row(2).unwrap().tip.as_deref(), Some(tr("Connect")));
+        assert!(matches!(row(1).unwrap().act, Act::None));
+        assert!(matches!(row(3).unwrap().act, Act::None));
+        let failed = row(4).unwrap();
+        assert!(matches!(&failed.act, Act::BluetoothAudio(id, true) if id == "e"));
+        assert!(failed.tip.as_deref().unwrap().starts_with(tr("Connect")));
+        assert!(matches!(&on.alt, Act::Open(What::Menu(Menu::Bluetooth(id))) if id == "a"));
+        let non_audio = row(5).unwrap();
+        assert!(matches!(non_audio.act, Act::None));
+        assert!(non_audio.glow.is_none());
+        assert!(non_audio.tip.is_none());
+        assert!(matches!(&non_audio.alt, Act::Open(What::Menu(Menu::Bluetooth(id))) if id == "f"));
+    })?;
+    Ok(())
+}
+
+#[test]
+fn bluetooth_body_sprites_and_render_menus_reflect_remove_and_output_state() -> Result<()> {
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = Gfx::new()?;
+    let mut st = demo(true, None, None);
+    let ctx = Ctx { apps: 0, monitor: st.monitor, w: 1920., h: 1080., zoom: 1. };
+
+    st.net.devices[0].link = Some(os::net::BtLink::Removing(7));
+    st.net.devices[5].link = Some(os::net::BtLink::RemoveFailed);
+    gfx.offscreen(384, 440, 1., |p| {
+        let mut ui = Ui::new(p, &st, ctx);
+        views::body(&mut ui, &What::Quick(Quick::Bluetooth));
+        assert!(ui.out.sprites.iter().any(|s| s.key == "bt-row:a"
+            && matches!(&s.draw, Drawn::BluetoothRow { status, warn: false, .. } if status == tr("Removing…"))));
+        assert!(ui.out.sprites.iter().any(|s| s.key == "bt-row:f"
+            && matches!(&s.draw, Drawn::BluetoothRow { status, warn: true, .. } if status == tr("Could not remove"))));
+        // Busy Removing device disables left-click action while keeping the sprite identity stable.
+        let on = ui.out.spots.iter().find(|s| s.label == st.net.devices[0].name).unwrap();
+        assert!(matches!(on.act, Act::None));
+    })?;
+
+    for name in ["menu-bluetooth", "menu-bluetooth-forget"] {
+        let mut s = demo(true, None, None);
+        let list = pick(&mut s, name).expect(name);
+        let sh = &gfx.shared;
+        let (w, h) = views::size(&s, sh, ctx, &list[0]);
+        assert!(w > 120.0 && h > 40.0, "{name}: {w}x{h}");
+        gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1., |p| {
+            let out = view_with_spots(p, &s, ctx, &list[0], p.area(), false, false);
+            if name == "menu-bluetooth" {
+                assert!(out.spots.iter().any(|sp| matches!(&sp.act, Act::Output(ep) if ep == "a")));
+                assert!(out.spots.iter().any(|sp| matches!(&sp.act, Act::Url(u) if u.starts_with("ms-settings:sound-properties?endpointId="))));
+                assert!(out.spots.iter().any(|sp| matches!(&sp.act, Act::Open(What::Menu(Menu::BluetoothForget(id))) if id == "a")));
+                assert!(out.spots.iter().all(|sp| !matches!(&sp.act, Act::BluetoothRemove(_))));
+            } else {
+                assert!(out.spots.iter().any(|sp| matches!(&sp.act, Act::BluetoothRemove(id) if id == "a")));
+            }
+        })?;
     }
     Ok(())
 }
