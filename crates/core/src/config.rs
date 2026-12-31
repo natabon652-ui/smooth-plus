@@ -580,6 +580,8 @@ pub struct Look {
     pub tint: f32,
     /// `#rrggbb`; empty follows the wallpaper.
     pub accent: String,
+    /// Last custom colour, kept when selecting a preset.
+    pub own_accent: String,
     pub colour_glass: bool,
     pub font: String,
     pub style: MotionStyle,
@@ -799,6 +801,30 @@ impl MotionStyle {
     }
 }
 impl Look {
+    pub const ACCENTS: [&'static str; 10] = ["", "windows", "#7aa2f7", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#facc15", "#4ade80", "#2dd4bf"];
+
+    pub fn custom_accent(&self) -> Option<Color> {
+        let c = Color::parse(&self.accent)?;
+        (!Self::ACCENTS.contains(&c.hex().as_str())).then_some(c)
+    }
+
+    pub fn own_colour(&self, current: Color) -> Color {
+        self.custom_accent().or_else(|| Color::parse(&self.own_accent)).unwrap_or(current)
+    }
+
+    pub fn use_colour(&mut self, colour: Color) {
+        self.accent = colour.hex();
+        self.own_accent.clone_from(&self.accent);
+    }
+
+    pub fn use_preset(&mut self, preset: &str) {
+        // A custom colour may come from an older config or a saved theme.
+        if let Some(colour) = self.custom_accent() {
+            self.own_accent = colour.hex();
+        }
+        preset.clone_into(&mut self.accent);
+    }
+
     pub fn accent_locked(&self) -> bool {
         self.design == Design::Chameleon && !self.colour_glass
     }
@@ -971,6 +997,7 @@ impl Default for Look {
             glass: Glass::Live,
             tint: 0.62,
             accent: String::new(),
+            own_accent: String::new(),
             colour_glass: false,
             font: String::new(),
             style: MotionStyle::Springy,
@@ -1357,6 +1384,9 @@ impl Config {
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
+        if !self.look.own_accent.strip_prefix('#').is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+            self.look.own_accent.clear();
+        }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
         self.home.alarm_snooze = self.home.alarm_snooze.clamp(1, 60);
@@ -1453,6 +1483,30 @@ mod tests {
         let (restored, _) = crate::backup::read(&file).unwrap();
         assert_eq!(restored.feeds, cfg.feeds);
         assert!(!restored.feeds.recognizes_shots());
+    }
+
+    #[test]
+    fn old_accent_survives_presets_and_themes_do_not_store_the_editor_colour() {
+        let mut cfg = Config::parse("[look]\naccent = '#AC1234'\ntint = 0.75");
+        assert_eq!(cfg.look.tint, 0.75);
+        assert_eq!(cfg.look.own_accent, "");
+        assert_eq!(cfg.look.custom_accent().unwrap().hex(), "#ac1234");
+        cfg.look.use_preset("#7AA2F7");
+        assert!(cfg.look.custom_accent().is_none());
+        assert!(cfg.save_theme("Blue"));
+        let mut cfg = Config::parse(&toml::to_string(&cfg).unwrap());
+        let c = cfg.look.own_colour(Color::BLACK);
+        assert_eq!(c.hex(), "#ac1234");
+        cfg.look.use_colour(c);
+        assert_eq!(cfg.look.accent, "#ac1234");
+        cfg.look.use_colour(Color::WHITE);
+        cfg.themes["Blue"].apply(&mut cfg.look);
+        assert_eq!(cfg.look.own_accent, "#ffffff");
+        for bad in ["#abc", "#zzzzzz", "##123456", "windows"] {
+            cfg.look.own_accent = bad.into();
+            cfg.repair();
+            assert!(cfg.look.own_accent.is_empty());
+        }
     }
 
     #[test]

@@ -3,6 +3,34 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 1.3.5
+
+<!-- ru -->
+
+### Главное, что поменялось
+
+- Можно выбрать любой свой цвет: «Внешний вид» → «Цвета и форма» → «Акцент» → «Свой цвет». Откроется палитра: на радужной полосе выберите цвет, на квадрате — насколько он сочный и светлый.
+- Цвет можно взять с экрана: нажмите «Взять с экрана» и щёлкните по любому месту. Если знаете код цвета, его можно вписать.
+
+### Мелкие изменения и исправления
+
+- Вместо букв A и W в «Акценте» теперь понятные подписи: «Из обоев» и «Как в Windows».
+- Свой цвет запоминается: выберите готовый, а потом вернитесь к своему одним нажатием.
+- Если свой цвет слишком тёмный или слишком светлый, кнопки и переключатели подстраиваются, чтобы их было видно.
+
+<!-- en -->
+
+### Main changes
+
+- You can choose any colour of your own: “Appearance” → “Colors and shape” → “Accent” → “Custom colour”. A palette opens: pick the colour on the rainbow strip, and how rich and light it is on the square.
+- A colour can be taken from the screen: press “Pick from screen” and click anywhere. If you know the code of a colour, you can type it in.
+
+### Minor changes and fixes
+
+- The letters A and W in “Accent” are now clear labels: “From wallpaper” and “As in Windows”.
+- Your own colour is remembered: choose a ready-made one, then come back to yours with one click.
+- If your colour is too dark or too light, buttons and switches adapt so that they stay visible.
+
 ## 1.3.4
 
 <!-- ru -->

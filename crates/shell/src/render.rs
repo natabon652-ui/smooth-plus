@@ -30,6 +30,7 @@ use windows::Win32::System::WinRT::*;
 /// `what out.png [light] [ru] [edge=left] [zoom=1.2] [gap=8] [round=1] [music=small|cover|dots] [record] [album-glass] [scale=1.5] [design=liquid] [skin=frosted] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
 /// picture is used as it is, so that several views can be put back into one scene.
 /// Add `colour=1` to colour the glass with the accent.
+/// For settings-colors, `own-colour` expands the custom accent editor.
 /// For settings-bar, `taskbar-gap` shows the Windows taskbar hint and defaults to `hide=always`.
 /// Add `tip` to show a hover hint in settings.
 /// Use `hide=always|covered|never` to choose the hide mode explicitly.
@@ -42,7 +43,9 @@ pub fn run(args: &[String]) -> Result<()> {
         smooth_core::i18n::set_russian(has("ru"));
         let gfx = Gfx::new()?;
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
-        let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        let colours = args.first().is_some_and(|s| s == "settings-colors");
+        let accent = val("accent").and_then(Color::parse);
+        let mut st = demo(!has("light"), val("wall"), accent.filter(|_| !colours));
         if has("friend-layout") {
             st.cfg.bar = crate::first_settings().bar;
         }
@@ -58,7 +61,7 @@ pub fn run(args: &[String]) -> Result<()> {
             _ => st.cfg.bar.hide,
         };
         // An accent without a bitmap can also model a monochrome wallpaper.
-        if args.first().is_some_and(|s| s.starts_with("settings-")) && val("wall").is_none() && val("accent").is_some() {
+        if !colours && args.first().is_some_and(|s| s.starts_with("settings-")) && val("wall").is_none() && val("accent").is_some() {
             st.wall = [st.accent; 2];
         }
         if let Some(mode) = val("discord") {
@@ -298,6 +301,17 @@ pub fn run(args: &[String]) -> Result<()> {
         st.cfg.look.design = val("design").and_then(|d| Design::ALL.into_iter().find(|x| format!("{x:?}").to_lowercase() == d)).unwrap_or_default();
         if let Some(skin) = val("skin").and_then(smooth_core::config::SettingsSkin::parse) {
             st.cfg.look.settings_skin = skin;
+        }
+        if colours {
+            if let Some(c) = accent {
+                st.cfg.look.accent = c.hex();
+            }
+            if has("own-colour") && !st.cfg.look.accent_locked() {
+                let look = &st.cfg.look;
+                let hsv = crate::colour::Hsv::open(look, st.accent_of(look));
+                st.cfg.look.use_colour(hsv.colour());
+                st.show_colour(hsv);
+            }
         }
         st.pal = st.palette_of(&st.cfg.look);
         if has("themes-demo") {
@@ -1423,6 +1437,11 @@ fn view_with_spots(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, dro
             p.clip(r);
             let mut scroll = st.jump.get().unwrap_or(0.0);
             if matches!(w, What::Settings(_)) {
+                if matches!(w, What::Settings(Page::Colors)) && st.settings_view.own_colour.is_some() && st.jump.get().is_none() {
+                    if let Some(&(_, _, end)) = out.folds.iter().find(|f| f.0 == "own-colour") {
+                        scroll = (end + views::settings::LIST_BOTTOM - r.h).max(0.0);
+                    }
+                }
                 if let Some(row) = out.found { scroll = row.cy() - r.h * 0.5; }
                 scroll = scroll.clamp(0.0, (h - r.h).max(0.0));
             }

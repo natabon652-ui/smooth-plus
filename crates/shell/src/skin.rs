@@ -141,6 +141,7 @@ pub struct Skin {
     pub switch_on: Color,
     pub switch_inset: f32,
     pub switch_thumb: Color,
+    pub switch_thumb_on: Option<Color>,
 
     // Slider
     pub slider_style: SliderStyle,
@@ -436,6 +437,7 @@ fn frosted(
         switch_on: acc,
         switch_inset: 0.0,
         switch_thumb: Color::WHITE,
+        switch_thumb_on: None,
         slider_style: SliderStyle::TrackKnob,
         slider_track_h: 4.0,
         slider_knob_w: 28.0,
@@ -855,14 +857,15 @@ impl Skin {
     }
 
     pub fn sample_switch(&self, p: &Painter, sw: Rect) {
+        let fill = self.switch_thumb_on.unwrap_or(self.switch_thumb);
         if self.backdrop == BackdropKind::Frosted {
             p.fill(sw, 4.0, self.window.accent);
-            p.fill(rect(sw.right() - 9.5, sw.cy() - 3.0, 8.5, 6.0), 3.0, self.switch_thumb);
+            p.fill(rect(sw.right() - 9.5, sw.cy() - 3.0, 8.5, 6.0), 3.0, fill);
         } else {
             self.switch_base(p, sw, true);
             let (_, w, h, _) = self.switch_metrics(sw);
             let thumb = rect(sw.right() - w - 1.0, sw.cy() - h*0.5, w, h);
-            p.fill(thumb, h*0.5, self.switch_thumb);
+            p.fill(thumb, h*0.5, fill);
             self.craters(p, thumb);
         }
     }

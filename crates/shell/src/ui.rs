@@ -110,6 +110,7 @@ pub enum Role {
     Toggle(bool),
     Radio(bool),
     Slider,
+    ColourField,
     Field,
 }
 
@@ -188,7 +189,8 @@ impl Part {
             return 2;
         }
         match self.is {
-            Is::Level { .. } | Is::Line { .. } => 1,
+            Is::Colour { field: Some(_), .. } => 2,
+            Is::Level { .. } | Is::Line { .. } | Is::Colour { .. } | Is::Swatch { .. } | Is::ColourCode { .. } => 1,
             Is::Switch(_) => 3,
             Is::Choice(..) => 2,
         }
@@ -196,6 +198,10 @@ impl Part {
 }
 #[derive(Clone, PartialEq)]
 pub enum Is {
+    /// Centre relative to the field or hue strip, in DIPs.
+    Colour { x: f32, y: f32, colour: Color, held: bool, field: Option<(Color, f32)> },
+    Swatch { colour: Color, radius: f32, rim: Color },
+    ColourCode { text: String, shift: f32, size: f32, ink: Color },
     /// How full a thick slider is, and what it says.
     Level { value: f32, glyph: char, says: String, mark: Option<f32> },
     /// The same for a thin one, which may have a knob.
@@ -492,6 +498,29 @@ impl<'a, 'p> Ui<'a, 'p> {
         let value = if off { 0.0 } else { value.clamp(0.0, 1.0) };
         let default = if self.skin.is_some() { crate::views::settings::slider_default(&slide, self.st.cfg.bar.scale) } else { None };
         let mark = default.as_ref().map(|d| d.0);
+        let mut skin = self.skin.clone();
+        if let (Slide::Colour(channel), Some(hsv)) = (&slide, self.st.settings_view.own_colour) {
+            use crate::colour::{Channel, Hsv};
+            let (radius, colour, field) = match channel {
+                Channel::Field => (14.0, hsv.colour(), Some((hsv.pure(), self.p.shared().corner(r.w, r.h, 14.0)))),
+                Channel::Hue => {
+                    let track = r.center(r.w, 14.0);
+                    self.p.fill_gradient(track, 7.0, &Hsv::rainbow(), true);
+                    self.p.stroke(track, 7.0, 1.0, Color::WHITE.alpha(0.35));
+                    (7.0, hsv.pure(), None)
+                }
+            };
+            let (x, y) = hsv.point(*channel, rect(0.0, 0.0, r.w, r.h));
+            let held = self.st.finger.and_then(|f| f.colour).is_some_and(|(c, _)| c == *channel);
+            self.out.parts.push(Part { skin: None, key: label.into(), r, is: Is::Colour { x, y, colour, held, field } });
+            let role = if *channel == Channel::Field { Role::ColourField } else { Role::Slider };
+            let s = self.spot(r, label, radius, Act::Slide(slide));
+            s.role = role;
+            s.glow = None;
+            s.value = value;
+            s.detail = says.into();
+            return;
+        }
         if let Some(s) = &self.skin {
             if s.slider_style == crate::skin::SliderStyle::Dotted {
                 dotted_track(self.p, r, false, s.slider_track);
@@ -512,7 +541,6 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         // Light on the empty part. The full one has it in dark, and lies on this.
         self.right(says, says_at(r), 12.5, 600, self.c.text);
-        let mut skin = self.skin.clone();
         if let Some(s) = skin.as_mut().filter(|s| off && s.slider_style == crate::skin::SliderStyle::ThickBar) {
             let s = Rc::make_mut(s);
             s.slider_fill = Some(s.slider_track.mix(self.c.accent, 0.55));
@@ -597,7 +625,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         let secret = f == Field::WifiPassword;
         let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
         let shown = mask(t.text.clone());
-        if shown.is_empty() {
+        if shown.is_empty() && f != Field::ColourCode {
             self.text(placeholder, a, size, 400, self.c.faint);
         }
         let x = |at: usize| self.p.measure(&mask(t.before(at)), size, 400);
@@ -619,7 +647,11 @@ impl<'a, 'p> Ui<'a, 'p> {
                 self.p.fill(rect(a.x + left, a.cy() - h / 2.0, right - left, h), 4.0, self.c.accent.alpha(0.35));
             }
         }
-        if !shown.is_empty() {
+        if f == Field::ColourCode {
+            // Selection stays under the text and the caret above it, as for other fields.
+            let (text, ink) = if shown.is_empty() { (placeholder.to_string(), self.c.faint) } else { (shown, self.c.text) };
+            self.out.parts.push(Part { skin: None, key: "colour-code".into(), r: a.inset(-1.0, 0.0), is: Is::ColourCode { text, shift, size, ink } });
+        } else if !shown.is_empty() {
             self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
         }
         self.p.unclip();
@@ -774,7 +806,8 @@ pub fn draw_piece(p: &Painter, c: &Palette, part: &Part, n: usize, a: Rect) {
                 let (_, thumb_w, thumb_h, _) = s.switch_metrics(part.r);
                 let thumb = a.center(thumb_w, thumb_h);
                 let r = s.cap(s.switch_thumb_r, thumb.h);
-                draw_knob(p, thumb, r, s, s.switch_thumb);
+                let fill = if n == 2 { s.switch_thumb_on.unwrap_or(s.switch_thumb) } else { s.switch_thumb };
+                draw_knob(p, thumb, r, s, fill);
                 s.craters(p, thumb);
                 return;
             }
@@ -828,6 +861,26 @@ pub fn draw_piece(p: &Painter, c: &Palette, part: &Part, n: usize, a: Rect) {
         }
     }
     match (&part.is, n) {
+        (Is::Colour { field: Some((hue, radius)), .. }, 1) => p.exactly(|p| {
+            p.colour_field(a, *radius, *hue);
+            p.stroke(a, *radius, 1.0, Color::WHITE.alpha(0.35));
+        }),
+        (Is::Swatch { colour, radius, rim }, _) => p.exactly(|p| {
+            p.fill(a, *radius, *colour);
+            p.stroke(a, *radius, 1.0, *rim);
+        }),
+        (Is::ColourCode { text, shift, size, ink }, _) => {
+            let r = rect(a.x + 1.0 - shift, a.y, a.w + shift + 998.0, a.h);
+            p.text(text, r, Ui::style(*size, 400, *ink, Align::Left));
+        }
+        (Is::Colour { colour, .. }, _) => {
+            let radius = a.w * 11.0 / 30.0;
+            let black = Color::BLACK;
+            p.fill_light(a, a.w / 2.0, a, &[(0.0, black.alpha(0.6)), (0.73, black.alpha(0.55)),
+                (0.81, black.alpha(0.26)), (1.0, black.alpha(0.0))]);
+            p.circle(a.cx(), a.cy(), radius, Color::WHITE);
+            p.circle(a.cx(), a.cy(), radius * 0.76, *colour);
+        }
         (Is::Level { .. }, 0) => p.fill(a, a.h / 2.0, c.accent),
         // It lies on the full part, and is seen as far as that goes.
         (Is::Level { glyph, says, .. }, _) => {
@@ -865,6 +918,18 @@ pub fn draw_part(p: &mut Painter, c: &Palette, part: &Part) {
     use crate::moving::{end, middle, piece_size};
     let r = part.r;
     match &part.is {
+        Is::Swatch { .. } => draw_piece(p, c, part, 0, r),
+        Is::ColourCode { .. } => {
+            p.clip(r);
+            draw_piece(p, c, part, 0, r);
+            p.unclip();
+        }
+        Is::Colour { x, y, held, field, .. } => {
+            if field.is_some() { draw_piece(p, c, part, 1, r); }
+            let (w, _, _) = piece_size(part, 0);
+            let size = if *held { w * 1.15 } else { w };
+            draw_piece(p, c, part, 0, rect(r.x + x - size / 2.0, r.y + y - size / 2.0, size, size));
+        }
         Is::Level { glyph, says, mark, .. } => {
             let full = end(part);
             draw_piece(p, c, part, 0, full);

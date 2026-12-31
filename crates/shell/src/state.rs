@@ -268,6 +268,7 @@ pub enum Field {
     Limits,
     Name,
     Font,
+    ColourCode,
     ThemeName,
     SetName,
     SetAppFilter,
@@ -285,6 +286,7 @@ pub enum Slide {
     App(String),
     Seek,
     Tint,
+    Colour(crate::colour::Channel),
     IconSize,
     /// How large the bar is, how far its islands are apart and how round everything is.
     Scale,
@@ -510,6 +512,9 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    OwnColour,
+    CloseColour(&'static str),
+    PickAccent,
     Quit,
     EnableFull,
     RestartExplorer,
@@ -983,12 +988,22 @@ pub struct State {
 #[derive(Clone, Copy, Debug)]
 pub struct Finger {
     x: f32,
+    pub colour: Option<(crate::colour::Channel, f32)>,
     until: Instant,
 }
 impl Finger {
     const SLACK: f32 = 3.0;
     pub fn down(x: f32, now: Instant) -> Self {
-        Finger { x, until: now + Duration::from_millis(260) }
+        Finger { x, colour: None, until: now + Duration::from_millis(260) }
+    }
+    pub fn drag(&mut self, x: f32, y: f32, now: Instant) {
+        if let Some((channel, start_y)) = self.colour {
+            if x != self.x || (channel == crate::colour::Channel::Field && y != start_y) {
+                self.until = self.until.min(now);
+            }
+        } else {
+            self.moved(x, now);
+        }
     }
     pub fn moved(&mut self, x: f32, now: Instant) {
         if (x - self.x).abs() > Self::SLACK {
@@ -1306,6 +1321,9 @@ impl State {
         let c = &self.cfg;
         let typed = |f: Field, t: &str| self.field == Some(f) && self.draft(f).trim() != t;
         *k != *c || typed(Field::Name, &c.general.name) || typed(Field::Font, &c.look.font) || typed(Field::Github, &c.feeds.github)
+            || self.finger.is_some_and(|f| f.colour.is_some()) && self.draft(Field::ColourCode) != c.look.accent
+            || self.field == Some(Field::ColourCode) && crate::colour::code(self.draft(Field::ColourCode))
+                .is_some_and(|colour| Some(colour) != Color::parse(&c.look.accent))
     }
     pub fn showing_recents(&self) -> bool {
         self.search_recents && self.draft(Field::Search).trim().is_empty()
@@ -1495,14 +1513,25 @@ impl State {
         };
         accent.filter(|_| !look.accent_locked()).unwrap_or(self.accent)
     }
+    pub fn own_colour(&self) -> Color {
+        let look = &self.cfg.look;
+        look.own_colour(self.accent_of(look))
+    }
+
+    pub fn show_colour(&mut self, hsv: crate::colour::Hsv) {
+        self.settings_view.own_colour = Some(hsv);
+        self.drafts.insert(Field::ColourCode, TextBox::new(&hsv.colour().hex()));
+    }
+
     pub fn palette_of(&self, look: &smooth_core::config::Look) -> Palette {
         let dark = self.dark_for(look);
         let accent = self.accent_of(look);
-        if look.colour_glass {
+        let palette = if look.colour_glass {
             Palette::coloured(look.design, dark, accent, look.tint)
         } else {
             Palette::of(look.design, dark, accent, self.wall, look.tint)
-        }
+        };
+        crate::colour::controls(look, palette)
     }
     /// The album cover colour to tint the music island with, when that setting is on,
     /// a track with a cover is shown on the island itself, and no panel is unfolded around it.
@@ -1519,20 +1548,26 @@ impl State {
     /// Settings window skin on `monitor`, scaling radii by `look.round`.
     pub fn skin_for(&self, monitor: isize) -> crate::skin::Skin {
         let look = self.look_on(monitor);
-        let dark = self.dark_for(&look);
-        let accent = self.accent_of(&look);
+        // `look.shadow` is about the islands and panels; knobs and plates need theirs to be seen.
+        self.settings_skin(&look, look.settings_skin, true)
+    }
+
+    pub fn settings_skin(&self, look: &smooth_core::config::Look, kind: smooth_core::config::SettingsSkin, shadow: bool) -> crate::skin::Skin {
+        use smooth_core::config::SettingsSkin::{Frosted, Round};
+        use smooth_core::color::rgb;
+        let dark = self.dark_for(look);
+        let custom = matches!(kind, Frosted | Round) && !look.accent_locked() && look.custom_accent().is_some();
+        let mut accent = self.accent_of(look);
+        if custom {
+            // Correct neutrals before the skin's hue-preserving colour boost.
+            accent = crate::colour::control_colour(accent, dark, rgb(if dark { 0x505258 } else { 0xdcdce1 }));
+        }
         let translucent = self.look.transparency && look.glass != smooth_core::config::Glass::Solid;
-        crate::skin::of(
-            look.settings_skin,
-            dark,
-            accent,
-            self.wall,
-            look.tint,
-            translucent,
-            look.round,
-            // `look.shadow` is about the islands and panels; knobs and plates need theirs to be seen.
-            true,
-        )
+        let mut skin = crate::skin::of(kind, dark, accent, self.wall, look.tint, translucent, look.round, shadow);
+        if custom && skin.switch_thumb.contrast(skin.switch_on) < 3.0 {
+            skin.switch_thumb_on = Some(skin.window.on_accent);
+        }
+        skin
     }
 
     pub(crate) fn dark_for(&self, look: &smooth_core::config::Look) -> bool {
@@ -1576,7 +1611,8 @@ impl State {
                 let mut look = self.look_on(monitor);
                 // Album glass keeps its own colours, including Chameleon's original accent.
                 look.colour_glass = false;
-                return Palette::album_glass(look.design, self.accent_of(&look), self.wall, look.tint, col);
+                let palette = Palette::album_glass(look.design, self.accent_of(&look), self.wall, look.tint, col);
+                return crate::colour::controls(&look, palette);
             }
         }
         base
@@ -1981,6 +2017,57 @@ mod tests {
                     look.colour_glass = true;
                     assert!(!look.accent_locked());
                     assert_eq!(st.palette_of(&look), Palette::coloured(design, dark, colour, look.tint));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_accent_contrast_and_unchanged_preset_palettes() {
+        use smooth_core::config::{Design, Look, SettingsSkin, Theme};
+        let sys = os::util::SystemLook { dark: false, transparency: true, animations: true, h24: true, russian: false, accent: Some(0x171717) };
+        let st = State::new(Config::default(), sys);
+        let mut look = st.cfg.look.clone();
+        look.own_accent = "#000000".into();
+        for design in Design::ALL {
+            look.design = design;
+            for theme in [Theme::Light, Theme::Dark] {
+                look.theme = theme;
+                let dark = st.dark_for(&look);
+                for tint in [0.3, 0.62, 0.95] {
+                    look.tint = tint;
+                    for glass in [false, true] {
+                        look.colour_glass = glass;
+                        for source in Look::ACCENTS.into_iter().chain(["#000000", "#03051a", "#777777", "#808080", "#ffffff"]) {
+                            look.accent = source.into();
+                            let accent = st.accent_of(&look);
+                            let old = if glass {
+                                Palette::coloured(design, dark, accent, tint)
+                            } else {
+                                Palette::of(design, dark, accent, st.wall, tint)
+                            };
+                            let pal = st.palette_of(&look);
+                            let custom = !look.accent_locked() && !Look::ACCENTS.contains(&source);
+                            if custom {
+                                assert_eq!((pal.tint, pal.solid, pal.finish), (old.tint, old.solid, old.finish));
+                                assert!(pal.accent.contrast(pal.on_accent) >= 4.5, "{source} {design:?}");
+                                assert!(pal.accent.contrast(pal.solid) >= 3.0, "{source} {design:?}");
+                            } else {
+                                assert_eq!(pal, old);
+                            }
+                            for kind in SettingsSkin::ALL {
+                                let skin = st.settings_skin(&look, kind, true);
+                                if custom && matches!(kind, SettingsSkin::Frosted | SettingsSkin::Round) {
+                                    let p = skin.window;
+                                    assert!(p.accent.contrast(p.solid) >= 3.0);
+                                    assert!(p.accent.contrast(p.on_accent) >= 4.5);
+                                    assert!(skin.switch_thumb_on.unwrap_or(skin.switch_thumb).contrast(skin.switch_on) >= 3.0);
+                                } else {
+                                    assert_eq!(skin, crate::skin::of(kind, dark, accent, st.wall, tint, true, look.round, true));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

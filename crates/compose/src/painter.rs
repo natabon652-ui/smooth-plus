@@ -373,6 +373,35 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
         }
     }
+    /// Apply the rounded edge once, after compositing the two HSV gradients.
+    pub fn colour_field(&self, a: Rect, radius: f32, hue: Color) {
+        if !self.sees(a) { return; }
+        let q = self.corner(a, radius);
+        let shape = D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q };
+        let white = [(0.0, Color::WHITE), (1.0, hue)];
+        let black = [(0.0, Color::BLACK.alpha(0.0)), (1.0, Color::BLACK)];
+        unsafe {
+            let mask = self.gfx.factory.CreateRoundedRectangleGeometry(&shape).and_then(|g| g.cast::<ID2D1Geometry>());
+            if let Ok(mask) = mask {
+                let mut layer = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: r(a.inset(-1.0, -1.0)),
+                    geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    ..Default::default()
+                };
+                self.dc.PushLayer(&layer, None);
+                let area = a.inset(-1.0, -1.0);
+                self.fill_gradient_along(area, 0.0, &white, (a.x, a.y), (a.right(), a.y));
+                self.fill_gradient_along(area, 0.0, &black, (a.x, a.y), (a.x, a.bottom()));
+                self.dc.PopLayer();
+                std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+            } else {
+                self.fill_gradient(a, radius, &white, true);
+                self.fill_gradient(a, radius, &black, false);
+            }
+        }
+    }
     /// A gradient between two points, in parts of the size of `a`.
     pub fn fill_slope<const N: usize>(&self, a: Rect, radius: f32, s: &Slope<N>) {
         let q = radius.min(a.w / 2.0).min(a.h / 2.0);

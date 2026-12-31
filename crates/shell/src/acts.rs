@@ -36,6 +36,7 @@ impl App {
     }
 
     pub fn act(&mut self, a: Act, at: At) {
+        if at.slot == Slot::Desk { self.finish_colour_drag(); }
         if !matches!(a, Act::None | Act::Slide(_)) {
             self.acted = Some(Instant::now());
         }
@@ -797,7 +798,33 @@ impl App {
             }
             Act::ColorPicker => {
                 self.close(false);
-                crate::pick::colour(&self.link);
+                crate::pick::colour(&self.link, crate::pick::Target::Clipboard);
+            }
+            Act::PickAccent => self.pick_accent(),
+            Act::OwnColour => {
+                self.set_field(None);
+                if self.st.settings_view.own_colour.take().is_none() && !self.st.cfg.look.accent_locked() {
+                    let look = &self.st.cfg.look;
+                    let hsv = crate::colour::Hsv::open(look, self.st.accent_of(look));
+                    self.st.show_colour(hsv);
+                    // Opening a colour from a legacy file alone is not an edit.
+                    if self.st.cfg.look.custom_accent().is_none() {
+                        self.try_out(|c| c.look.use_colour(hsv.colour()));
+                    }
+                    self.st.settings_view.reveal_fold.set(Some((Page::Colors, "own-colour")));
+                } else {
+                    self.st.settings_view.reveal_fold.set(None);
+                }
+                self.st.gentle = true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::CloseColour(preset) => {
+                self.set_field(None);
+                self.st.settings_view.reveal_fold.set(None);
+                self.st.settings_view.own_colour = None;
+                self.try_out(|c| c.look.use_preset(preset));
+                self.st.gentle = true;
+                self.dirty |= topic::VIEW;
             }
             Act::Quit => self.quit(),
             // The first time, the two questions of the welcome come before anything changes in Windows.
@@ -1132,7 +1159,7 @@ impl App {
             Field::FolderName => {
                 let _ = self.finish_folder_rename();
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Name | Field::Font | Field::Github | Field::ColourCode => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -1142,6 +1169,11 @@ impl App {
         match f {
             Field::Name => self.try_out_grouped(Some(UndoGroup::Field(f)), |c| c.general.name = t),
             Field::Font => self.try_out_grouped(Some(UndoGroup::Field(f)), |c| c.look.font = t),
+            Field::ColourCode => {
+                if let Some(colour) = crate::colour::code(&t) {
+                    self.apply_colour(colour, Some(UndoGroup::Field(f)));
+                }
+            }
             Field::Github => {
                 // A pasted address of the profile is fine too.
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
@@ -1230,10 +1262,28 @@ impl App {
         }
     }
 
+    fn apply_colour(&mut self, colour: smooth_core::color::Color, group: Option<UndoGroup>) {
+        let Some(hsv) = self.st.settings_view.own_colour else { return };
+        // Leaving the field untouched must not snap the handles to rounded RGB.
+        if hsv.colour().hex() != colour.hex() {
+            self.st.show_colour(hsv.from_colour(colour));
+            self.try_out_grouped(group, |c| c.look.use_colour(colour));
+        } else {
+            self.st.show_colour(hsv);
+        }
+    }
+
     /// The colour under the pointer, and the click that takes it.
-    pub fn picked(&mut self, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
+    pub fn picked(&mut self, target: crate::pick::Target, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
         self.shown.picker = None;
         self.dirty |= topic::VIEW;
+        if matches!(target, crate::pick::Target::Accent) && p.is_none_or(|(_, _, _, taken)| taken) {
+            self.end_accent_pick();
+            if let Some((colour, ..)) = p {
+                self.apply_colour(colour, None);
+            }
+            return;
+        }
         let Some((c, x, y, taken)) = p else { return };
         let hex = c.hex();
         if taken {

@@ -16,6 +16,11 @@ use windows::UI::Composition::*;
 use windows_numerics::Vector3;
 use windows_numerics::Vector2;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIELD_PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The list they are in, in pixels: at its edges they fade like all the rest.
 pub struct Edges<'a> {
     pub scroller: &'a ContainerVisual,
@@ -70,6 +75,7 @@ fn piece(p: &Part, n: usize) -> (f32, f32, f32) {
         };
     }
     match (&p.is, n) {
+        (Is::Colour { y, .. }, 0) => (30.0, 30.0, y - 15.0),
         (Is::Line { .. }, 1) => (16.0, 16.0, r.h / 2.0 - 8.0),
         (Is::Switch(_), 1 | 2) => {
             if let Some(s) = &p.skin {
@@ -93,6 +99,8 @@ pub(crate) fn piece_size(p: &Part, n: usize) -> (f32, f32, f32) {
 fn state(p: &Part) -> (f32, f32) {
     let r = p.r;
     match &p.is {
+        Is::Swatch { .. } | Is::ColourCode { .. } => (r.w, 0.0),
+        Is::Colour { x, .. } => (r.w, x - piece(p, 0).0 / 2.0),
         Is::Level { value, .. } if p.knob_slider() => {
             let cx = p.skin.as_ref().map_or_else(
                 || r.x + r.h * 0.5 + (r.w - r.h).max(0.0) * value,
@@ -120,6 +128,8 @@ fn state(p: &Part) -> (f32, f32) {
 /// Whether the pieces have to be painted again to become those of `b`.
 fn looks(a: &Part, b: &Part) -> bool {
     match (&a.is, &b.is) {
+        (Is::Colour { colour: a, field: f, .. }, Is::Colour { colour: b, field: g, .. }) => a == b && f == g,
+        (Is::Swatch { .. } | Is::ColourCode { .. }, _) => a.is == b.is,
         (Is::Level { glyph, says, mark, .. }, Is::Level { glyph: g, says: s, mark: m, .. }) => glyph == g && says == s && mark == m,
         (Is::Choice(n, a), Is::Choice(m, b)) => n == m && a == b,
         _ => true,
@@ -149,7 +159,12 @@ impl Live {
                     run.Children()?.InsertAtTop(&layers[1].visual)?;
                 }
             }
-            Is::Line { .. } => run.Children()?.InsertAtTop(&layers[0].visual)?,
+            Is::Colour { field, .. } => {
+                // Keep the field behind its handle even when a fold carries the holder away.
+                if field.is_some() { full.Children()?.InsertAtTop(&layers[1].visual)?; }
+                run.Children()?.InsertAtTop(&layers[0].visual)?;
+            }
+            Is::Line { .. } | Is::Swatch { .. } | Is::ColourCode { .. } => run.Children()?.InsertAtTop(&layers[0].visual)?,
             Is::Switch(_) => {
                 full.Children()?.InsertAtTop(&layers[0].visual)?;
                 run.Children()?.InsertAtTop(&layers[1].visual)?;
@@ -174,7 +189,7 @@ impl Live {
         self.layers.iter().any(|x| x.stale()) || self.pill.as_ref().is_some_and(|p| p.stale())
     }
     /// `plain`: only what is written has changed, not the full part of a slider.
-    fn paint(&mut self, cx: &Cx, turn: bool, plain: bool) -> Result<()> {
+    fn paint(&mut self, cx: &Cx, turn: bool, plain: bool, before: Option<&Part>) -> Result<()> {
         let pal = cx.pal();
         let time = if turn { cx.color_time() } else { Duration::ZERO };
         if let Some(pill) = self.pill.as_mut().filter(|_| !plain) {
@@ -188,6 +203,13 @@ impl Live {
             self.soft = false;
         }
         for (n, l) in self.layers.iter().enumerate().map(|(n, l)| (n + self.first(), l)) {
+            if let (Is::Colour { colour, field, .. }, Some(Is::Colour { colour: old, field: base, .. })) =
+                (&self.part.is, before.map(|p| &p.is))
+            {
+                if (n == 0 && colour == old) || (n == 1 && field == base) { continue; }
+            }
+            #[cfg(test)]
+            if n == 1 && matches!(self.part.is, Is::Colour { .. }) { FIELD_PAINTS.set(FIELD_PAINTS.get() + 1); }
             let (w, h, _) = piece(&self.part, n);
             l.turn(w, h, cx.scale, time, |p| {
                 let a = p.area();
@@ -207,6 +229,21 @@ impl Live {
             _ => 0.0,
         };
         match &self.part.is {
+            Is::Swatch { .. } | Is::ColourCode { .. } => Ok(()),
+            Is::Colour { held, .. } => {
+                let (w, _, top) = piece(&self.part, 0);
+                let centre = w * k * 0.5;
+                self.run.SetCenterPoint(Vector3 { X: centre, Y: centre, Z: 0.0 })?;
+                let pressed = was.is_some_and(|p| matches!(p.is, Is::Colour { held: true, .. }));
+                if was.is_none() || pressed != *held {
+                    let on = cx.motion.feedback().filter(|_| was.is_some());
+                    smooth_compose::glass::scale(&self.run, None, if *held { 1.15 } else { 1.0 }, on, Duration::ZERO)?;
+                }
+                // Releasing the handle must not interrupt a long click-to-position glide.
+                if was.is_some_and(|p| state(p).1 == x && piece(p, 0).2 == top) { return Ok(()); }
+                let loose = !*held || cx.st.finger.is_none_or(|f| f.runs(Instant::now()));
+                glide(&self.run, x * k, top * k, cx.motion.retreat().filter(|_| was.is_some() && loose))
+            }
             Is::Level { .. } | Is::Line { .. } => {
                 // It runs to its new place, without a bounce at the end, and to a finger that comes down far from it.
                 // From then on, or as soon as that moves, it stays under the finger.
@@ -275,7 +312,11 @@ impl Live {
             let top = (piece(&self.part, n).2 * cx.scale).round();
             l.visual.SetBrush(l.brush())?;
             if e.total > e.view {
-                soft_edges(cx.gfx, l, &e.scroller.cast()?, y + top, e.view, e.total, e.soft)?;
+                if n == 0 && matches!(self.part.is, Is::Colour { .. }) {
+                    smooth_compose::parts::carried_edges(cx.gfx, &l.visual, l.brush(), &e.scroller.cast()?, &self.run.cast()?, y, e.view, e.total, e.soft)?;
+                } else {
+                    soft_edges(cx.gfx, l, &e.scroller.cast()?, y + top, e.view, e.total, e.soft)?;
+                }
             }
         }
         self.soft = true;
@@ -284,6 +325,41 @@ impl Live {
 }
 
 impl Moving {
+    /// During capture the layout and edge masks stay put. Update just the editor's textures and offsets.
+    pub fn preview_colour(&mut self, cx: &Cx, parts: &mut [Part], hsv: crate::colour::Hsv) -> Result<()> {
+        use crate::colour::Channel;
+        let pressed = cx.st.finger.and_then(|f| f.colour).map(|p| p.0);
+        for p in parts {
+            match &mut p.is {
+                Is::Colour { x, y, colour, held, field } => {
+                    let channel = if let Some((base, _)) = field {
+                        *base = hsv.pure();
+                        *colour = hsv.colour();
+                        Channel::Field
+                    } else {
+                        *colour = hsv.pure();
+                        Channel::Hue
+                    };
+                    (*x, *y) = hsv.point(channel, smooth_core::rect(0.0, 0.0, p.r.w, p.r.h));
+                    *held = pressed == Some(channel);
+                }
+                Is::Swatch { colour, .. } => *colour = hsv.colour(),
+                Is::ColourCode { text, shift, ink, .. } => {
+                    cx.st.draft(crate::state::Field::ColourCode).clone_into(text);
+                    *shift = 0.0;
+                    *ink = cx.pal().text;
+                }
+                _ => continue,
+            }
+            let Some(l) = self.0.get_mut(&p.key) else { continue };
+            if l.part.is == p.is { continue; }
+            let before = std::mem::replace(&mut l.part, p.clone());
+            if !looks(&before, p) { l.paint(cx, false, false, Some(&before))?; }
+            l.go(cx, Some(&before))?;
+        }
+        Ok(())
+    }
+
     /// Keep retiring controls inside the same clipped band as their labels.
     pub fn lift(&mut self, k: f32, from: &ContainerVisual, to: &ContainerVisual, start: f32, end: f32) -> Result<()> {
         for (key, mut l) in std::mem::take(&mut self.0) {
@@ -337,12 +413,14 @@ impl Moving {
                     let before = std::mem::replace(&mut l.part, p.clone());
                     let sized = (before.r.w, before.r.h) == (p.r.w, p.r.h);
                     let skin_same = before.skin == p.skin;
-                    if !sized || l.pal != cx.pal() || !skin_same || !looks(&before, p) {
+                    let editor = matches!(p.is, Is::Colour { .. } | Is::Swatch { .. } | Is::ColourCode { .. });
+                    let palette_changed = !editor && l.pal != cx.pal();
+                    if !sized || palette_changed || !skin_same || !looks(&before, p) {
                         let plain = sized && l.pal == cx.pal() && skin_same;
                         l.pal = cx.pal();
                         // The plate never jumps, so the names on it do not either, also while a slider chooses.
                         let chosen = matches!((&before.is, &p.is), (Is::Choice(n, _), Is::Choice(m, _)) if n != m);
-                        l.paint(cx, sized && (cx.st.gentle || chosen), plain)?;
+                        l.paint(cx, sized && !editor && (cx.st.gentle || chosen), plain, sized.then_some(&before))?;
                     }
                     if before != *p {
                         l.go(cx, Some(&before))?;
@@ -355,7 +433,7 @@ impl Moving {
                 }
                 None => {
                     let mut l = Live::new(cx, p)?;
-                    l.paint(cx, false, false)?;
+                    l.paint(cx, false, false, None)?;
                     l.go(cx, None)?;
                     l.place(r, None, apart.as_ref())?;
                     match next {

@@ -119,10 +119,13 @@ unsafe extern "system" fn keys(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Target { Clipboard, Accent }
+
 /// Follow the pointer until a click, Esc or the right button.
-pub fn colour(link: &Link) {
+pub fn colour(link: &Link, target: Target) -> bool {
     if STATE.compare_exchange(IDLE, LOOKING, SeqCst, SeqCst).is_err() {
-        return;
+        return false;
     }
     let (x, y) = smooth_platform::util::cursor();
     AT.store((x as i64) << 32 | y as u32 as i64, SeqCst);
@@ -146,14 +149,14 @@ pub fn colour(link: &Link) {
             let at = AT.load(SeqCst);
             let (x, y) = ((at >> 32) as i32, at as i32);
             if state == DROPPED {
-                link.send(Msg::Picked(None));
+                link.send(Msg::Picked(target, None));
                 break;
             }
             // What is under a resting pointer may change as well.
             let now = (under(x, y), x, y, state == TAKEN);
             if last != Some(now) {
                 last = Some(now);
-                link.send(Msg::Picked(last));
+                link.send(Msg::Picked(target, last));
             }
             if state == TAKEN {
                 break;
@@ -162,4 +165,5 @@ pub fn colour(link: &Link) {
         }
         STATE.store(IDLE, SeqCst);
     });
+    true
 }

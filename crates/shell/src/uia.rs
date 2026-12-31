@@ -49,7 +49,7 @@ struct Node {
     hidden: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Snap {
     nodes: Vec<Node>,
     focus: usize,
@@ -103,6 +103,30 @@ pub fn decode(id: usize) -> Option<(Slot, Place)> {
     Some((slot, if id >> 19 & 1 == 1 { Place::Body(n) } else { Place::Chrome(n) }))
 }
 
+/// Only these three values change during a colour drag. Keep any snapshot already being read intact.
+pub fn preview_colour(win: isize, spots: &[crate::ui::Spot], code: &str) {
+    use crate::colour::Channel;
+    use crate::state::Slide;
+    SNAPS.with_borrow_mut(|all| {
+        let Some(snap) = all.get_mut(&win) else { return };
+        for node in &mut Rc::make_mut(snap).nodes {
+            let Some((Slot::Desk, Place::Body(i))) = decode(node.id) else { continue };
+            let Some(spot) = spots.get(i) else { continue };
+            match spot.act {
+                Act::Slide(Slide::Colour(channel)) => {
+                    node.value = spot.value;
+                    match channel {
+                        Channel::Field => node.text = Some(spot.detail.clone()),
+                        Channel::Hue => node.name = format!("{}, {}", spot.label, spot.detail),
+                    }
+                }
+                Act::Field(Field::ColourCode) => node.text = Some(code.into()),
+                _ => {}
+            }
+        }
+    });
+}
+
 /// Copy what is shown now.
 pub fn publish(a: &App) {
     let all = a.screens.iter().map(|s| {
@@ -128,11 +152,15 @@ pub fn publish(a: &App) {
                 out.nodes.push(Node {
                     id,
                     parent: group,
-                    name: if spot.detail.is_empty() { spot.label.clone() } else { format!("{}, {}", spot.label, spot.detail) },
+                    name: if spot.detail.is_empty() || spot.role == Role::ColourField { spot.label.clone() } else { format!("{}, {}", spot.label, spot.detail) },
                     role: Some(spot.role),
                     r: px(f.outer(r)),
                     value: spot.value,
-                    text: field.map(|x| if x == Field::WifiPassword { String::new() } else { a.st.draft(x).to_string() }),
+                    text: if spot.role == Role::ColourField {
+                        Some(spot.detail.clone())
+                    } else {
+                        field.map(|x| if x == Field::WifiPassword { String::new() } else { a.st.draft(x).to_string() })
+                    },
                     secret: field == Some(Field::WifiPassword),
                     hidden,
                 });
@@ -318,7 +346,7 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
             (UIA_TogglePatternId, Some(Role::Toggle(_))) => IToggleProvider::from(self.again()).cast(),
             (UIA_SelectionItemPatternId, Some(Role::Radio(_))) => ISelectionItemProvider::from(self.again()).cast(),
             (UIA_RangeValuePatternId, Some(Role::Slider)) => IRangeValueProvider::from(self.again()).cast(),
-            (UIA_ValuePatternId, Some(Role::Field)) => IValueProvider::from(self.again()).cast(),
+            (UIA_ValuePatternId, Some(Role::Field | Role::ColourField)) => IValueProvider::from(self.again()).cast(),
             _ => nothing(),
         }
     }
@@ -333,6 +361,7 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
                     Some(Role::Toggle(_)) => UIA_CheckBoxControlTypeId,
                     Some(Role::Radio(_)) => UIA_RadioButtonControlTypeId,
                     Some(Role::Slider) => UIA_SliderControlTypeId,
+                    Some(Role::ColourField) => UIA_CustomControlTypeId,
                     Some(Role::Field) => UIA_EditControlTypeId,
                 }
                 .0,
@@ -449,6 +478,9 @@ impl IRangeValueProvider_Impl for Item_Impl {
 }
 impl IValueProvider_Impl for Item_Impl {
     fn SetValue(&self, v: &PCWSTR) -> Result<()> {
+        if self.get(|n| n.role == Some(Role::ColourField))? {
+            return Err(Error::from_hresult(E_ACCESSDENIED));
+        }
         ask(self.win, self.id, Ask::Text(unsafe { v.to_string()? }));
         Ok(())
     }
@@ -456,7 +488,7 @@ impl IValueProvider_Impl for Item_Impl {
         self.get(|n| BSTR::from(n.text.as_deref().unwrap_or_default()))
     }
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok(false.into())
+        self.get(|n| BOOL::from(n.role == Some(Role::ColourField)))
     }
 }
 

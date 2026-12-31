@@ -5,6 +5,7 @@ mod area;
 mod notes;
 mod clicks;
 mod clips;
+mod colour;
 mod discord;
 mod drop;
 mod drops;

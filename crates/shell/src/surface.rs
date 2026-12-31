@@ -56,6 +56,10 @@ impl<'a> Cx<'a> {
 }
 
 const TILE: f32 = 480.0;
+#[cfg(test)]
+thread_local! {
+    static TILE_PAINTS: Cell<usize> = const { Cell::new(0) };
+}
 /// How much an icon grows right under the pointer.
 pub(crate) const GROWTH: f32 = 1.4;
 
@@ -544,9 +548,9 @@ impl BareBand {
     }
 }
 
-fn open_card_band(out: &Out) -> Option<(f32, f32, f32)> {
-    let y1 = out.sections.iter().find(|&&(id, _)| id == 1).map(|&(_, y)| y)?;
-    let y2 = out.sections.iter().find(|&&(id, _)| id == 2).map(|&(_, y)| y)?;
+fn open_card_band(out: &Out, start: u8) -> Option<(f32, f32, f32)> {
+    let y1 = out.sections.iter().find(|&&(id, _)| id == start).map(|&(_, y)| y)?;
+    let y2 = out.sections.iter().find(|&&(id, _)| id == start + 1).map(|&(_, y)| y)?;
     if y2 - y1 < 0.5 {
         return None;
     }
@@ -857,7 +861,7 @@ fn settings_reverse_in_place_and_skip_motion_when_reduced() -> Result<()> {
         if !reduced {
             st.cfg.look.shadow = true;
             // Tall enough for the closed page, too low for the open one.
-            let big = rect(0.0, 0.0, settings::W, settings::H + 40.0);
+            let big = rect(0.0, 0.0, settings::W, settings::H + 130.0);
             let ctx = Ctx { w: 1280.0, h: 800.0, monitor: st.monitor, apps: 0, zoom: 1.0 };
             let cx = Cx { gfx, st: &st, motion: Default::default(), ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None };
             let mut wide = Surface::new(&cx, &style, (ctx.w, ctx.h), &colors, big, (0.5, 0.5), 0.0)?;
@@ -943,6 +947,100 @@ fn card_split_geometry_covers_ending_continuing_crossfade_and_reversal() {
 
     // 5. Folds (3/4) never trigger a CardSplit.
     assert_eq!(card_change(&closed_c, &open_c, (275.0, 275.0, 330.0, true)), None);
+}
+
+/// How long the interface thread is busy for one move over the palette. Run by hand: `--ignored palette_move_time --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore = "a measurement"]
+fn palette_move_time() -> Result<()> {
+    palette_drag(true)
+}
+
+#[test]
+fn palette_moves_only_repaint_the_editor_until_release() -> Result<()> {
+    palette_drag(false)
+}
+
+/// Use the real input, layers and settings surface, without creating any desktop windows.
+#[cfg(test)]
+fn palette_drag(measure: bool) -> Result<()> {
+    use crate::app::{tests::test_app, Tick, RESTYLES};
+    use crate::colour::{Channel, Hsv};
+    use crate::moving::FIELD_PAINTS;
+    use crate::state::Slide;
+    use crate::ui::Is;
+    let (mut app, _, _queue) = test_app();
+    app.run.trial = true;
+    app.st.first_launch = true;
+    let gfx = &app.gfx.clone();
+    let lens = Lens::new(gfx)?;
+    let style = GlassStyle::new(gfx, smooth_compose::Backdrop::Solid, 1.0, smooth_compose::glass::Shade { on: false, strength: 1.0, soft: 0.5 })?;
+    let colors = What::Settings(SettingsPage::Colors);
+    let full = rect(0.0, 0.0, 1040.0, 700.0);
+    let ctx = Ctx { w: 1920.0, h: 1080.0, monitor: app.st.monitor, apps: 0, zoom: 1.0 };
+    let start = Hsv { hue: 0.6, saturation: 0.7, value: 0.9 };
+    app.st.cfg.look.settings_skin = smooth_core::config::SettingsSkin::Sea;
+    app.st.cfg.look.use_colour(start.colour());
+    app.look();
+    app.open(colors.clone(), Some(ctx.monitor), None);
+    app.st.show_colour(start);
+    let mut desk = Surface::new(&Cx { gfx, st: &app.st, motion: app.motion, ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false, pal: None },
+        &style, (ctx.w, ctx.h), &colors, full, (0.5, 0.5), 0.0)?;
+    desk.glass.show()?;
+    app.dirty = 0;
+    for channel in [Channel::Field, Channel::Hue] {
+        let slide = Slide::Colour(channel);
+        let r = desk.page.body.as_ref().unwrap().out.spots.iter()
+            .find(|s| matches!(&s.act, Act::Slide(a) if *a == slide)).unwrap().r;
+        let before = app.st.cfg.clone();
+        let steps = app.st.undo.undo_len();
+        let (tiles, fields, styles) = (TILE_PAINTS.get(), FIELD_PAINTS.get(), RESTYLES.get());
+        let (mut x, mut y) = app.st.settings_view.own_colour.unwrap().point(channel, r);
+        app.grab = app.begin_slide(crate::overlay::Slot::Desk, &slide, r, true, x, y);
+        let mut took = vec![];
+        for i in 0..100 {
+            x = r.x + r.w * (0.1 + i as f32 * 0.008);
+            y = if channel == Channel::Hue { r.cy() } else { r.y + r.h * (0.8 - i as f32 * 0.006) };
+            let t = Instant::now();
+            app.slide(&slide, r, true, x, y, false);
+            assert!(std::mem::take(&mut app.st.settings_view.colour_frame));
+            let cx = Cx { gfx, st: &app.st, motion: app.motion, ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: false,
+                pal: Some(app.st.pal_for(ctx.monitor, &colors)) };
+            desk.page.preview_colour(&cx, 0)?;
+            took.push(t.elapsed().as_secs_f32() * 1000.0);
+            assert_eq!(app.st.cfg, before);
+            assert_eq!((app.dirty, TILE_PAINTS.get(), RESTYLES.get()), (0, tiles, styles));
+            assert_eq!(FIELD_PAINTS.get(), fields + if channel == Channel::Hue { i + 1 } else { 0 });
+            let out = &desk.page.body.as_ref().unwrap().out;
+            assert!(out.parts.iter().any(|p| matches!(p.is, Is::Colour { x: u, y: v, held: true, .. }
+                if (r.x + u - x).abs() < 0.001 && (r.y + v - y).abs() < 0.001)));
+            assert!(out.parts.iter().any(|p| matches!(&p.is, Is::ColourCode { text, .. } if text == app.st.draft(Field::ColourCode))));
+        }
+        assert!(app.waiting(Tick::Colour) && app.st.unsaved());
+        assert_eq!(app.st.undo.undo_len(), steps);
+        let expected = app.st.settings_view.own_colour.unwrap().at(channel, r, x, y, false).colour().hex();
+        let t = Instant::now();
+        app.grab = crate::input::Grab::None;
+        app.release_slide(&slide, r, true, x, y);
+        // The detached desk receives the same restyle and subsequent refresh as on an overlay.
+        let cx = Cx { gfx, st: &app.st, motion: app.motion, ctx, scale: 1.0, base: 1.0, lens: &lens, changing_theme: true, pal: None };
+        desk.redo(&cx, &style)?;
+        desk.update(&cx, &style, &colors, full, app.dirty, cx.motion.follow())?;
+        let apply = t.elapsed().as_secs_f32() * 1000.0;
+        assert_eq!(app.st.cfg.look.accent, expected);
+        assert_eq!(app.st.cfg.look.own_accent, expected);
+        assert_eq!(app.st.undo.undo_len(), steps + 1);
+        assert!(!app.waiting(Tick::Colour));
+        assert_eq!(RESTYLES.get(), styles + 1);
+        assert_eq!(FIELD_PAINTS.get(), fields + if channel == Channel::Hue { 100 } else { 0 });
+        app.dirty = 0;
+        if measure {
+            took.sort_by(f32::total_cmp);
+            println!("{channel:?}: median {:.3} ms, p95 {:.3} ms, max {:.3} ms; apply (settings) {apply:.3} ms", took[50], took[94], took[99]);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1214,6 +1312,7 @@ struct Body {
     strips: BTreeMap<i32, Layer>,
     rest_strips: BTreeMap<i32, Layer>,
     bare_band: Option<BareBand>,
+    colour_band: Option<BareBand>,
     split: Option<ListSplit>,
     arrow: Option<Layer>,
     hover: Frame,
@@ -1287,7 +1386,7 @@ impl Body {
         thumb.visual.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb.visual)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), rest_strips: BTreeMap::new(), bare_band: None, split: None, arrow: None, hover, ring: None, ring_key: None, focus: None, caret: None, thumb, thumb_shown: false, area, total, scroll: 0.0, list: AnimatedList::new(area.h, total), clearing_from_scroll: None, reveal_until: None, edges_total: None, ring_scroll: 0.0, out: Out::default(), chips: HashMap::new(), landing: None, leaving_pin: None, pal: cx.pal(), skin: None, moving: Moving::default(), turned: false, held: None, raised: None, wide: false, gone: vec![] })
+        Ok(Body { clip, scroller, strips: BTreeMap::new(), rest_strips: BTreeMap::new(), bare_band: None, colour_band: None, split: None, arrow: None, hover, ring: None, ring_key: None, focus: None, caret: None, thumb, thumb_shown: false, area, total, scroll: 0.0, list: AnimatedList::new(area.h, total), clearing_from_scroll: None, reveal_until: None, edges_total: None, ring_scroll: 0.0, out: Out::default(), chips: HashMap::new(), landing: None, leaving_pin: None, pal: cx.pal(), skin: None, moving: Moving::default(), turned: false, held: None, raised: None, wide: false, gone: vec![] })
     }
 
     // ShapeVisual clips its own geometry. A split reuses the old list, whose
@@ -1344,7 +1443,11 @@ impl Body {
             }
             None => None,
         };
-        let bare = self.bare_band.take();
+        let bare = if self.colour_band.as_ref().is_some_and(|b| (b.y1 - start_dip).abs() < 0.25) {
+            self.colour_band.take()
+        } else {
+            self.bare_band.take()
+        };
         let old_strips = std::mem::take(&mut self.strips);
         for (_, strip) in &old_strips {
             kids.Remove(&strip.visual)?;
@@ -1545,6 +1648,8 @@ impl Body {
             }
             let l = &self.strips[&i];
             let out = &mut self.out;
+            #[cfg(test)]
+            if matches!(w, What::Settings(_)) { TILE_PAINTS.set(TILE_PAINTS.get() + 1); }
             l.turn(self.area.w, h, k, time, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::with_pal(p, cx.st, cx.ctx, cx.pal());
@@ -1610,14 +1715,19 @@ impl Body {
             }
         }
         if matches!(w, What::Settings(_)) {
-            if let Some((y1, y2, cy)) = open_card_band(&self.out) {
-                let need = again || self.bare_band.as_ref().is_none_or(|b| !b.matches(y1, y2, self.area.w, k, cy));
+            // Shadow and the colour editor can be open at the same time.
+            for (id, cache) in [(1, &mut self.bare_band), (5, &mut self.colour_band)] {
+                let Some((y1, y2, cy)) = open_card_band(&self.out, id) else {
+                    *cache = None;
+                    continue;
+                };
+                let need = again || cache.as_ref().is_none_or(|b| !b.matches(y1, y2, self.area.w, k, cy));
                 if need {
                     let y0_px = (y1 * k).floor();
                     let h_px = ((y2 * k).ceil() - y0_px).max(1.0);
                     let y0_dip = y0_px / k;
                     let h_dip = (h_px - 0.001) / k;
-                    let layer = match self.bare_band.take() {
+                    let layer = match cache.take() {
                         Some(b) => b.layer,
                         None => cx.gfx.layer()?,
                     };
@@ -1627,10 +1737,8 @@ impl Body {
                             cx.st.settings_view.without_card(Some(cy), || views::body(&mut ui, w));
                         })
                     })?;
-                    self.bare_band = Some(BareBand { y1, y2, card_y: cy, w: self.area.w, scale: k, y0_px, layer });
+                    *cache = Some(BareBand { y1, y2, card_y: cy, w: self.area.w, scale: k, y0_px, layer });
                 }
-            } else {
-                self.bare_band = None;
             }
         }
         if *w == What::Start {
@@ -4618,6 +4726,29 @@ impl Page {
     pub fn nav_retreat_until(&self) -> Option<Instant> {
         self.nav.as_ref()?.retreat_until.get()
     }
+    pub fn preview_colour(&mut self, cx: &Cx, win: isize) -> Result<()> {
+        use crate::colour::Channel;
+        use crate::state::Slide;
+        let (Some(b), Some(hsv)) = (&mut self.body, cx.st.settings_view.own_colour) else { return Ok(()) };
+        b.moving.preview_colour(cx, &mut b.out.parts, hsv)?;
+        let (values, degrees) = settings::colour_values(hsv);
+        for spot in &mut b.out.spots {
+            match spot.act {
+                Act::Slide(Slide::Colour(Channel::Field)) => {
+                    spot.value = hsv.saturation;
+                    spot.detail.clone_from(&values);
+                }
+                Act::Slide(Slide::Colour(Channel::Hue)) => {
+                    spot.value = hsv.hue;
+                    spot.detail.clone_from(&degrees);
+                }
+                _ => {}
+            }
+        }
+        crate::uia::preview_colour(win, &b.out.spots, cx.st.draft(Field::ColourCode));
+        Ok(())
+    }
+
     pub fn nav_right(&self) -> f32 {
         self.nav.as_ref().map_or(0.0, |n| n.compact)
     }
@@ -4655,7 +4786,17 @@ impl Page {
         if let Some(b) = self.body.as_ref().filter(|b| b.area.contains(x, y)) {
             let now = Instant::now();
             let (bx, by) = (x - b.area.x, y - b.area.y + b.seen_scroll(now));
-            return b.out.spots.iter().rposition(|s| b.list.live_spot_rect(s, &b.out.sprites, now).contains(bx, by)).map(Place::Body);
+            return b.out.spots.iter().rposition(|s| {
+                let r = b.list.live_spot_rect(s, &b.out.sprites, now);
+                // Allow grabbing the protruding half of a handle at an endpoint.
+                // Keep the original rectangle for mapping coordinates during capture.
+                if let Act::Slide(crate::state::Slide::Colour(channel)) = s.act {
+                    let dy = if channel == crate::colour::Channel::Field { 11.0 } else { 0.0 };
+                    r.inset(-11.0, -dy).contains(bx, by)
+                } else {
+                    r.contains(bx, by)
+                }
+            }).map(Place::Body);
         }
         self.out.spots[skip..].iter().rposition(|s| s.r.contains(x, y)).map(|i| Place::Chrome(skip + i))
     }

@@ -527,6 +527,8 @@ fn preview(ui: &Ui, area: Rect, target: Page) {
 /// Navigation belongs to this window, never to the saved settings or undo history.
 #[derive(Default)]
 pub struct SettingsView {
+    pub own_colour: Option<crate::colour::Hsv>,
+    pub colour_frame: bool,
     titles: crate::skin::Titles,
     previews: crate::skin::Previews,
     folds: std::cell::RefCell<Vec<(Page, &'static str)>>,
@@ -1005,14 +1007,14 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
     }
 
     // Long choices (e.g. search engines) use the whole row on smaller screens.
-    fn choice_area(&mut self, title: &str, sub: &str, wanted: f32) -> Option<Rect> {
+    fn choice_area(&mut self, title: &str, sub: &str, wanted: f32, height: f32) -> Option<Rect> {
         let size = if self.narrow() { 14.5 } else { 16.0 };
         let inner = self.a.w - 2.0 * ROW_PAD;
         if wanted + self.ui.p.measure(title, size, 600).max(144.0) + 20.0 <= inner {
-            return self.row(title, sub, wanted).map(|q| rect(q.right() - wanted, q.cy() - 18.0, wanted, 36.0));
+            return self.row(title, sub, wanted).map(|q| rect(q.right() - wanted, q.cy() - height / 2.0, wanted, height));
         }
         let sub_h = if sub.is_empty() { 0.0 } else { self.ui.p.height(sub, 12.5, 400, inner).ceil() + 4.0 };
-        let r = self.a.cut_top(99.0 + sub_h);
+        let r = self.a.cut_top(63.0 + sub_h + height);
         self.record(r, title, sub, &[]);
         if !self.collecting() && self.dry {
             self.track_card(r);
@@ -1023,7 +1025,7 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
         let mut q = r.inset(ROW_PAD, 10.0);
         self.ui.text(title, q.cut_top(23.0), size, 600, c.text);
         if sub_h > 0.0 { self.ui.para(sub, q.cut_top(sub_h), 12.5, c.dim); }
-        Some(q.cut_bottom(36.0))
+        Some(q.cut_bottom(height))
     }
     fn toggle(&mut self, title: &str, sub: &str, on: bool, default: bool, f: fn(&mut Config)) {
         self.switch(title, sub, on, default, Act::Set(Rc::new(f)));
@@ -1050,6 +1052,7 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
             s.switch_off = s.switch_off.alpha(s.switch_off.a * 0.45);
             s.switch_on = s.switch_on.alpha(s.switch_on.a * 0.45);
             s.switch_thumb = s.switch_thumb.alpha(0.55);
+            s.switch_thumb_on = s.switch_thumb_on.map(|c| c.alpha(0.55));
             s.shadow = false;
             Rc::new(s)
         });
@@ -1084,7 +1087,7 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
         if self.collecting() { self.record(Rect::default(), title, sub, &items.iter().map(|i| i.0).collect::<Vec<_>>()); return; }
         let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
-        let Some(r) = self.choice_area(title, sub, w * items.len() as f32) else { return };
+        let Some(r) = self.choice_area(title, sub, w * items.len() as f32, 36.0) else { return };
         let v: Vec<_> = items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect();
         let from = self.ui.out.spots.len();
         self.ui.segments(r, &v);
@@ -1095,7 +1098,7 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
     fn stuck(&mut self, title: &str, sub: &str, names: &[&str], on: usize) {
         if self.collecting() { self.record(Rect::default(), title, sub, names); return; }
         let w = names.iter().map(|n| self.ui.p.measure(n, 12.5, 600)).fold(0.0, f32::max) + 26.0;
-        let Some(r) = self.choice_area(title, sub, w * names.len() as f32) else { return };
+        let Some(r) = self.choice_area(title, sub, w * names.len() as f32, 36.0) else { return };
         if let Some(s) = self.skin().filter(|s| s.rows != Rows::Grouped) {
             s.draw_stuck_tabs(self.ui.p, r, names, on);
             return;
@@ -1643,9 +1646,7 @@ fn skin_sample(ui: &Ui, r: Rect, kind: SettingsSkin) {
     let st = ui.st;
     let look = st.look_on(ui.ctx.monitor);
     let dark = st.dark_for(&look);
-    let accent = st.accent_of(&look);
-    let translucent = st.look.transparency && look.glass != Glass::Solid;
-    let s = crate::skin::of(kind, dark, accent, st.wall, look.tint, translucent, look.round, look.shadow);
+    let s = st.settings_skin(&look, kind, look.shadow);
 
     let rad = s.cap(10.0, r.h);
     let wall0 = st.wall[0].mix(if dark { rgb(0x1b2432) } else { rgb(0xbfd4ea) }, 0.35);
@@ -2189,6 +2190,16 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::Colors => {
             accent(l);
+            l.boundary(5);
+            if !l.collecting() && !cfg.look.accent_locked() {
+                if let Some(hsv) = st.settings_view.own_colour {
+                    // The editor shares the search destination and row number of Accent.
+                    l.link_row = true;
+                    l.child(|l| colour_editor(l, hsv));
+                    l.link_row = false;
+                }
+            }
+            l.boundary(6);
             l.toggle(
                 tr("Tint themes with the selected colour"),
                 tr("The colour tints the glass of the bar and windows in every design"),
@@ -2610,49 +2621,166 @@ fn rows(l: &mut List, p: Page) {
 /// Limits from anywhere, in the format of `usage::own`.
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
 
+const ACCENT_NAMES: [&str; 3] = ["From wallpaper", "As in Windows", "Custom colour"];
+const ACCENT_LABEL_SIZE: f32 = 12.5;
+const ACCENT_DOT: f32 = 26.0;
+const ACCENT_GAP: f32 = 5.0;
+const ACCENT_LABEL_GAP: f32 = 8.0;
+
 fn accent(l: &mut List) {
     let st = l.st;
-    let cur = st.cfg.look.accent.clone();
+    let look = &st.cfg.look;
     // What is chosen here stays chosen for the other designs.
-    let locked = st.cfg.look.accent_locked();
-    let about = if locked { tr("This design takes it from the wallpaper") } else { tr("Automatic follows the wallpaper") };
-    let Some(q) = l.row(tr("Accent"), about, 321.0) else { return };
+    let locked = look.accent_locked();
+    let title = tr("Accent");
+    let about = if locked {
+        tr("This design takes it from the wallpaper")
+    } else {
+        tr("“From wallpaper” adapts the accent to the wallpaper")
+    };
+    if l.collecting() {
+        let [wallpaper, windows, custom] = ACCENT_NAMES;
+        l.record(Rect::default(), title, about, &[wallpaper, windows, custom, "Colour code", "Hue", "Saturation",
+            "Brightness", "Pick from screen", "палитра", "палитру", "palette"]);
+        return;
+    }
+
+    let names = ACCENT_NAMES.map(tr);
+    let pitch = ACCENT_DOT + ACCENT_GAP;
+    let widths = names.map(|name| {
+        let p = &*l.ui.p;
+        let text = p.measure(name, ACCENT_LABEL_SIZE, 400).max(p.measure(name, ACCENT_LABEL_SIZE, 600));
+        text.ceil() + pitch + ACCENT_LABEL_GAP + 4.0
+    });
+    let editor_open = st.settings_view.own_colour.is_some();
+    let presets = &Look::ACCENTS[2..];
+    let special_width = widths.iter().sum::<f32>();
+    let width = special_width + presets.len() as f32 * pitch;
+    let wrap = width > l.a.w - ROW_PAD * 2.0;
+    let line = 36.0;
+    let Some(mut q) = l.choice_area(title, about, width, if wrap { line * 2.0 } else { line }) else { return };
+    let mut special = if wrap { q.cut_top(line) } else { q.cut_left(special_width) };
+    let named = [Some(""), Some("windows"), None].into_iter().zip(names).zip(widths)
+        .map(|((hex, name), width)| (hex, Some(name), special.cut_left(width)));
+    let colours = presets.iter().map(|&hex| (Some(hex), None, q.cut_left(pitch)));
+
+    let cur = Color::parse(&look.accent).map(|c| c.hex());
+    let cur = cur.as_deref().unwrap_or(&look.accent);
     let c = l.ui.c;
-    let choices = ["", "windows", "#7aa2f7", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#facc15", "#4ade80", "#2dd4bf"];
-    let mut x = q.right();
-    for hex in choices.iter().rev() {
-        let r = rect(x - 28.0, q.cy() - 13.0, 26.0, 26.0);
-        x -= 31.0;
-        let letter = match *hex {
-            "" => "A",
-            "windows" => "W",
-            _ => "",
+    let alpha = if locked { 0.25 } else { 1.0 };
+    for (hex, name, cell) in named.chain(colours) {
+        let r = cell.inset(ACCENT_GAP / 2.0, (line - ACCENT_DOT) / 2.0);
+        let mut label = r;
+        let dot = label.cut_left(ACCENT_DOT);
+        let colour = match hex {
+            Some("windows") => st.look.accent.map(|c| smooth_core::color::readable(rgb(c))).unwrap_or(st.accent),
+            Some(hex) => Color::parse(hex).unwrap_or(st.accent),
+            None => st.own_colour(),
         };
-        let own = st.look.accent.filter(|_| *hex == "windows").map(|c| smooth_core::color::readable(smooth_core::color::rgb(c)));
-        let col = own.or(smooth_core::color::Color::parse(hex)).unwrap_or(st.accent);
-        let fill = if locked { col.alpha(0.25) } else { col };
+        // While the palette is open the ring stays on it, even over a colour equal to a preset.
+        let selected = !locked && hex.map_or_else(|| editor_open || look.custom_accent().is_some(), |hex| !editor_open && hex == cur);
         l.ui.p.exactly(|p| {
-            let dot = r.center(20.0, 20.0);
-            p.circle(dot.cx(), dot.cy(), 10.0, fill);
-            p.stroke(dot, 10.0, 0.8, c.line);
+            if hex.is_none() {
+                for i in 0..36 {
+                    let t = i as f32 / 36.0;
+                    p.arc(dot.cx(), dot.cy(), 8.8, 3.2, t, t + 1.0 / 36.0, Color::from_hsl(t * 360.0, 1.0, 0.57).alpha(alpha));
+                }
+                p.circle(dot.cx(), dot.cy(), 7.0, colour.alpha(alpha));
+            } else {
+                p.circle(dot.cx(), dot.cy(), 10.0, colour.alpha(alpha));
+                p.stroke(dot.center(20.0, 20.0), 10.0, 0.8, c.line);
+            }
         });
-        if !letter.is_empty() {
-            l.ui.center(letter, r, 11.0, 600, smooth_core::color::rgb(0x101014));
+        if selected {
+            l.ui.p.ring(dot.cx(), dot.cy(), 12.6, 1.8, 1.0, c.text, c.text);
+        }
+        if let Some(name) = name {
+            label.cut_left(ACCENT_LABEL_GAP);
+            let (weight, ink) = if selected { (600, c.text) } else { (400, c.dim.alpha(alpha)) };
+            l.ui.text(name, label, ACCENT_LABEL_SIZE, weight, ink);
         }
         if locked {
             continue;
         }
-        if *hex == cur {
-            l.ui.p.ring(r.cx(), r.cy(), 12.6, 1.8, 1.0, c.text, c.text);
-        }
-        let v = hex.to_string();
-        let name = match *hex {
-            "" => tr("Automatic"),
-            "windows" => tr("As in Windows"),
-            _ => hex,
+        let act = match hex {
+            None => Act::OwnColour,
+            Some(v) if editor_open => Act::CloseColour(v),
+            Some(v) => Act::Set(Rc::new(move |c| c.look.use_preset(v))),
         };
-        l.ui.spot(r, name, 13.0, Act::Set(Rc::new(move |c| c.look.accent = v.clone()))).role = Role::Radio(*hex == cur);
+        let spot = l.ui.spot(r, name.or(hex).unwrap(), ACCENT_DOT / 2.0, act);
+        spot.role = Role::Radio(selected);
+        if let Some(name) = name {
+            spot.tip = Some(name.into());
+            spot.glow_rect = Some(dot);
+        }
+        if hex.is_none() {
+            let state = if editor_open { tr("Expanded") } else { tr("Collapsed") };
+            spot.detail = format!("{}, {state}", colour.hex());
+        }
     }
+}
+
+pub(crate) fn colour_values(hsv: crate::colour::Hsv) -> (String, String) {
+    let values = format!("{} {}, {} {}", tr("Saturation"), hundredths(hsv.saturation), tr("Brightness"), hundredths(hsv.value));
+    (values, format!("{}°", (hsv.hue * 360.0).round() as u32))
+}
+
+fn colour_editor(l: &mut List, hsv: crate::colour::Hsv) {
+    use crate::colour::Channel;
+    let label = tr("Pick from screen");
+    let code = tr("Colour code");
+    let column = (l.ui.p.measure(label, 13.0, 600).ceil() + 46.0)
+        .max(l.ui.p.measure(code, 14.0, 600).ceil()).max(if l.narrow() { 176.0 } else { 200.0 });
+    // Keep room for the enlarged handles at both ends, including the corners.
+    let width = (l.a.w - 40.0).min(548.0);
+    let stacked = width < column + 28.0 + 220.0;
+    let height = if l.narrow() { 191.0 } else { 229.0 };
+    let total = height + if stacked { 206.0 } else { 0.0 };
+    let row = l.a.cut_top(total + 38.0);
+    if l.dry {
+        l.track_card(row);
+        // Keep both rows of accent choices in sight when the palette unfolds.
+        l.folds.push(("own-colour", (row.y - 82.0).max(0.0), row.bottom()));
+        return;
+    }
+    l.surface(row);
+    let mut left = row.center(width, total);
+    let mut right = if stacked {
+        let panel = left.cut_bottom(184.0);
+        left.cut_bottom(22.0);
+        panel
+    } else {
+        let panel = left.cut_right(column);
+        left.cut_right(28.0);
+        panel
+    };
+    // The hue control has a taller hit target around the 14 DIP strip.
+    let band = left.cut_bottom(39.0);
+    let hue = rect(band.x, band.bottom() - 23.0, band.w, 32.0);
+    let (values, degrees) = colour_values(hsv);
+    l.ui.level(left, hsv.saturation, false, ' ', &values, tr("Saturation and brightness"), Slide::Colour(Channel::Field));
+    l.ui.level(hue, hsv.hue, false, ' ', &degrees, tr("Hue"), Slide::Colour(Channel::Hue));
+
+    let button = right.cut_bottom(38.0);
+    right.cut_bottom(12.0);
+    let edit = right.cut_bottom(38.0);
+    right.cut_bottom(5.0);
+    let caption = right.cut_bottom(21.0);
+    right.cut_bottom(12.0);
+    let c = l.ui.c;
+    let radius = l.ui.p.shared().corner(right.w, right.h, 14.0);
+    l.ui.out.parts.push(Part { skin: None, key: "colour-swatch".into(), r: right,
+        is: Is::Swatch { colour: hsv.colour(), radius, rim: c.text.alpha(0.25) } });
+    l.ui.text(code, caption, 14.0, 600, c.text);
+    l.ui.field(edit, Field::ColourCode, "#rrggbb", None, 14.0);
+    // Some skins have a field of the same colour as the card under it.
+    if let Some(s) = l.skin().filter(|s| s.rows != Rows::Tiles) {
+        l.ui.p.stroke(edit, s.cap(s.field_radius, edit.h), 1.0, c.text.alpha(0.18));
+    }
+    if let Some(spot) = l.ui.out.spots.last_mut() {
+        spot.label = code.into();
+    }
+    l.ui.button(button, Some(g::PICKER), label, Kind::Normal, Act::PickAccent);
 }
 
 fn short_url(u: &str) -> String {
@@ -3445,6 +3573,142 @@ mod navigation_tests {
             }
         }
         assert!(expected.is_empty(), "missing settings: {expected:?}");
+        smooth_core::i18n::set_russian_here(None);
+    }
+
+    #[test]
+    fn accent_labels_and_editor_fit_compact_and_regular_settings() {
+        use windows::Win32::System::WinRT::*;
+        let _queue = unsafe {
+            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            }).unwrap()
+        };
+        let gfx = smooth_compose::Gfx::new().unwrap();
+        let mut st = rich_settings();
+        for ru in [false, true] {
+            smooth_core::i18n::set_russian_here(Some(ru));
+            let names = if ru { ["Из обоев", "Как в Windows", "Свой цвет"] } else { ["From wallpaper", "As in Windows", "Custom colour"] };
+            let mut saw_wrap = false;
+            let mut saw_single_line = false;
+            for (screen_w, screen_h) in [(800.0, 600.0), (1920.0, 1080.0)] {
+                let cases = [Theme::Light, Theme::Dark].into_iter().flat_map(|theme| SettingsSkin::ALL.map(|skin| (skin, theme)));
+                for (i, (skin, theme)) in cases.enumerate() {
+                    st.cfg.look.settings_skin = skin;
+                    st.cfg.look.theme = theme;
+                    st.cfg.bar.edge = [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right][i % 4];
+                    let (size, dpi) = [(Size::Normal, 1.0), (Size::Small, 1.25), (Size::Large, 1.5), (Size::Larger, 2.0)][i % 4];
+                    st.cfg.general.size = size;
+                    let scale = dpi * size.factor();
+                    let ctx = Ctx { apps: 0, monitor: 0, w: screen_w / scale, h: screen_h / scale, zoom: 1.0 };
+                    let (w, h, zoom) = fit(&st, ctx);
+                    st.cfg.look.use_colour(rgb(0x123456));
+                    st.show_colour(crate::colour::Hsv::default().from_colour(rgb(0x123456)));
+                    gfx.offscreen((w / zoom).round() as u32, (h / zoom).round() as u32, 1.0, |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        fixed(&mut ui, Page::Colors);
+                        let width = ui.out.body.unwrap().0.w;
+                        let (_, _, end) = *ui.out.folds.iter().find(|f| f.0 == "own-colour").unwrap();
+                        let mut body = Ui::new(p, &st, ctx);
+                        body.use_skin(Rc::new(st.skin_for(0)));
+                        let mut list = List::new(&mut body, Page::Colors, rect(0.0, 0.0, width, 1e5), false);
+                        rows(&mut list, Page::Colors);
+                        let spots = &body.out.spots;
+                        let dots = &spots[..11];
+                        for (i, spot) in dots.iter().enumerate() {
+                            assert_eq!(spot.role, Role::Radio(i == 2));
+                            assert!(spot.r.x >= ROW_PAD && spot.r.right() <= width - ROW_PAD);
+                            assert!(spot.r.bottom() <= spots[11].r.y);
+                        }
+                        for pair in dots.windows(2) {
+                            let (a, b) = (pair[0].r, pair[1].r);
+                            assert!(a.bottom() <= b.y || (a.y == b.y && a.right() <= b.x));
+                        }
+                        assert_eq!(dots[0].r.y, dots[2].r.y);
+                        assert_eq!(dots[3].r.y, dots[10].r.y);
+                        saw_wrap |= dots[0].r.y < dots[3].r.y;
+                        saw_single_line |= dots[0].r.y == dots[3].r.y;
+                        for (dot, name) in dots.iter().zip(names) {
+                            assert_eq!(dot.label, name);
+                            assert_eq!(dot.tip.as_deref(), Some(name));
+                            let label_x = dot.hover_rect().right() + ACCENT_LABEL_GAP;
+                            assert!(label_x + body.p.measure(name, ACCENT_LABEL_SIZE, 600) < dot.r.right());
+                            let hit = spots.iter().rfind(|s| s.r.contains(label_x + 2.0, dot.r.cy())).unwrap();
+                            assert_eq!(hit.label, name);
+                        }
+                        assert!(matches!(dots[0].act, Act::CloseColour("")));
+                        assert!(matches!(dots[1].act, Act::CloseColour("windows")));
+                        assert!(matches!(dots[2].act, Act::OwnColour));
+                        use crate::colour::Channel;
+                        assert_eq!(spots.iter().filter(|s| matches!(s.act, Act::Slide(Slide::Colour(_))) && !s.label.is_empty()).count(), 2);
+                        let (field, hue, edit, pick) = (&spots[11], &spots[12], &spots[13], &spots[14]);
+                        assert!(matches!(field.act, Act::Slide(Slide::Colour(Channel::Field))));
+                        assert!(matches!(hue.act, Act::Slide(Slide::Colour(Channel::Hue))));
+                        assert_eq!((field.role, hue.role), (Role::ColourField, Role::Slider));
+                        assert!(matches!(edit.act, Act::Field(Field::ColourCode)));
+                        assert!(matches!(pick.act, Act::PickAccent));
+                        assert_eq!(field.label, if ru { "Насыщенность и яркость" } else { "Saturation and brightness" });
+                        assert_eq!(hue.label, tr("Hue"));
+                        assert_eq!(field.detail.matches('%').count(), 2);
+                        assert!(hue.detail.ends_with('°'));
+                        assert_eq!(edit.label, tr("Colour code"));
+                        assert_eq!(body.out.parts.iter().filter(|p| matches!(p.is, Is::Colour { .. })).count(), 2);
+                        assert!(dots.iter().all(|d| d.r.bottom() + 17.0 <= field.r.y));
+                        assert!(field.r.w >= 220.0 && field.r.h >= 152.0);
+                        assert_eq!((field.r.x, field.r.w), (hue.r.x, hue.r.w));
+                        assert!(field.r.bottom() + 30.0 <= hue.r.cy());
+                        assert!(field.r.right() + 18.0 <= edit.r.x || hue.r.bottom() <= edit.r.y);
+                        assert_eq!((edit.r.x, edit.r.w), (pick.r.x, pick.r.w));
+                        assert!(edit.r.bottom() < pick.r.y);
+                        assert!(body.p.measure(&pick.label, 13.0, 600) + 34.0 <= pick.r.w);
+                        assert!(body.p.measure("#123456", 14.0, 400) + 28.0 <= edit.r.w);
+                        assert!(hue.r.cy() + 17.0 <= end && pick.r.bottom() <= end && end <= spots[15].r.y);
+                        for (i, a) in spots[11..15].iter().enumerate() {
+                            assert!(a.r.x >= ROW_PAD && a.r.right() <= width - ROW_PAD);
+                            for b in &spots[12 + i..15] {
+                                assert!(a.r.right() <= b.r.x || b.r.right() <= a.r.x || a.r.bottom() <= b.r.y || b.r.bottom() <= a.r.y);
+                            }
+                        }
+                        assert!(spots.iter().any(|s| matches!(s.act, Act::PickAccent) && s.label == tr("Pick from screen")));
+                    }).unwrap();
+                }
+            }
+            assert!(saw_wrap && saw_single_line);
+
+            st.settings_view.own_colour = None;
+            let ctx = Ctx { apps: 0, monitor: 0, w: 800.0, h: 600.0, zoom: 1.0 };
+            gfx.offscreen(480, 200, 1.0, |p| {
+                let area = p.area();
+                let mut ui = Ui::new(p, &st, ctx);
+                accent(&mut List::new(&mut ui, Page::Colors, area, false));
+                let spots = &ui.out.spots;
+                for (dot, preset) in spots.iter().zip(["", "windows"]) {
+                    let x = dot.hover_rect().right() + ACCENT_LABEL_GAP + 2.0;
+                    let hit = spots.iter().rfind(|s| s.r.contains(x, dot.r.cy())).unwrap();
+                    let Act::Set(apply) = &hit.act else { panic!("expected accent selection"); };
+                    let mut cfg = st.cfg.clone();
+                    apply(&mut cfg);
+                    assert_eq!(cfg.look.accent, preset);
+                }
+            }).unwrap();
+        }
+        smooth_core::i18n::set_russian_here(None);
+    }
+
+    #[test]
+    fn accent_options_search_target_accent_in_both_languages() {
+        let st = rich_settings();
+        for ru in [false, true] {
+            smooth_core::i18n::set_russian_here(Some(ru));
+            for query in ["из обоев", "как в Windows", "свой цвет", "код цвета", "палитра", "палитру", "palette",
+                          "насыщенность", "оттенок", "взять с экрана", "brightness",
+                          "from wallpaper", "as in Windows", "custom colour", "colour code"] {
+                assert!(matches(&st, query).iter().any(|e| e.page == Page::Colors && e.title == tr("Accent") && e.row == 0));
+            }
+        }
         smooth_core::i18n::set_russian_here(None);
     }
 

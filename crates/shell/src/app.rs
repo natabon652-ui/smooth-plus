@@ -93,6 +93,8 @@ pub enum Tick {
     Clean,
     Save,
     Restyle,
+    /// Apply a dragged accent to all screens after a short pause.
+    Colour,
     /// The bar has another size: it needs more or less of the screen.
     Room,
     TaskbarGap,
@@ -908,6 +910,9 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     pub fn settle(&mut self) -> Option<Instant> {
+        // win::push already merges adjacent moves. Even with other messages between
+        // them, only the last position in this batch needs a compositor update.
+        self.paint_colour_frame();
         loop {
             if self.dirty != 0 {
                 self.aside();
@@ -1596,6 +1601,7 @@ impl App {
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
+            Tick::Colour => self.apply_drag_colour(),
             Tick::Room => {
                 self.sharpen();
                 self.reserve();
@@ -1761,6 +1767,7 @@ impl App {
                 self.after(Tick::Cover, 1500);
             }
             Ev::Ending => {
+                self.finish_colour_drag();
                 self.mouse_watch.stop();
                 self.leave_note();
                 self.stop_peek();
@@ -2512,7 +2519,7 @@ impl App {
                 }
                 self.show_filed();
             }
-            Msg::Picked(p) => self.picked(p),
+            Msg::Picked(target, p) => self.picked(target, p),
         }
     }
 
@@ -2578,6 +2585,8 @@ impl App {
         let _ = self.screens[i].restyle(&self.st, self.motion, solid, wall);
     }
     pub fn restyle(&mut self) {
+        #[cfg(test)]
+        RESTYLES.set(RESTYLES.get() + 1);
         for i in 0..self.screens.len() {
             self.restyle_one(i);
         }
@@ -3829,6 +3838,7 @@ impl App {
 
     /// The settings open in the middle of the screen and stay there until they are closed.
     fn open_desk(&mut self, what: What, monitor: Option<isize>) {
+        self.finish_colour_drag();
         let at = |p: &Option<Panel>| p.as_ref().map(|p| p.monitor);
         let monitor = monitor.or(at(&self.shown.desk)).or(at(&self.shown.panel)).filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| self.here());
         self.fold();
@@ -3844,6 +3854,7 @@ impl App {
             self.st.settings_view = Default::default();
         }
         let previous = self.settings_page();
+        self.st.settings_view.own_colour = None;
         if previous.is_some_and(|p| what != What::Settings(p)) {
             self.st.gentle = true;
         }
@@ -3878,6 +3889,7 @@ impl App {
     }
     /// The settings are to be closed. What was only tried out needs an answer first: it is asked at the cross.
     pub fn leave_desk(&mut self) {
+        self.finish_colour_drag();
         self.set_field(None);
         let Some(monitor) = self.shown.desk.as_ref().map(|p| p.monitor) else { return };
         if !self.st.unsaved() {
@@ -3905,7 +3917,9 @@ impl App {
         Some((t.m.id, rect((a.x - t.m.x as f32) / k, (a.y - t.m.y as f32) / k, a.w / k, a.h / k)))
     }
     pub fn close_desk(&mut self) {
+        self.finish_colour_drag();
         self.set_field(None);
+        self.st.settings_view.own_colour = None;
         self.set_recording(None);
         self.st.kept = None;
         self.st.undo.clear();
@@ -3929,6 +3943,7 @@ impl App {
     }
     /// Keep what was changed in the settings.
     pub fn keep_changes(&mut self) {
+        self.finish_colour_drag();
         self.set_field(None);
         if self.st.kept.is_some() {
             (self.st.kept, self.st.saved) = (Some(self.st.cfg.clone()), true);
@@ -4902,6 +4917,7 @@ impl App {
     }
     /// Undo (`redo == false`) or redo (`redo == true`) one settings step, going to its page if another is open.
     pub fn step_settings(&mut self, redo: bool) {
+        self.finish_colour_drag();
         let Some(monitor) = self.shown.desk.as_ref().map(|p| p.monitor) else { return };
         self.set_field(None);
         let next = if redo { self.st.undo.redo(&self.st.cfg) } else { self.st.undo.undo(&self.st.cfg) };
@@ -4913,6 +4929,15 @@ impl App {
         let kept = self.st.kept.take();
         self.set(|c| *c = target);
         self.st.kept = kept;
+        if let Some(hsv) = self.st.settings_view.own_colour {
+            let colour = self.st.accent_of(&self.st.cfg.look);
+            let look = &self.st.cfg.look;
+            if look.custom_accent().is_none() && (look.accent.is_empty() || look.accent != look.own_accent) {
+                self.st.settings_view.own_colour = None;
+            } else if hsv.colour().hex() != colour.hex() {
+                self.st.show_colour(hsv.from_colour(colour));
+            }
+        }
         self.st.saved = false;
         for (f, t) in [
             (Field::Name, &self.st.cfg.general.name),
@@ -4936,6 +4961,10 @@ impl App {
         f(&mut self.st.cfg);
         self.st.cfg.repair();
         let now = self.st.cfg.clone();
+        if now.look.accent_locked() && self.st.settings_view.own_colour.take().is_some() {
+            if self.st.field == Some(Field::ColourCode) { self.st.field = None; }
+            self.st.gentle = true;
+        }
         if !now.alerts.reply {
             self.cancel_reply();
         }
@@ -5000,7 +5029,8 @@ impl App {
                 if any_glass {
                     self.wallpaper();
                 }
-                if self.clicked() || any_theme {
+                // Keep the live palette and the open fold in place even after a long drag.
+                if self.clicked() || any_theme || self.st.finger.is_some_and(|f| f.colour.is_some()) {
                     // The glass and what is on it change together.
                     self.st.gentle = true;
                     if changed_screens.len() == self.screens.len() {
@@ -5135,6 +5165,26 @@ impl App {
             self.mark_notes_seen();
         }
         self.dirty = topic::ALL;
+    }
+
+    pub fn pick_accent(&mut self) {
+        if self.choosing || self.run.hands_off || self.st.settings_view.own_colour.is_none() {
+            return;
+        }
+        self.set_field(None);
+        if crate::pick::colour(&self.link, crate::pick::Target::Accent) {
+            self.choosing = true;
+            self.aside();
+        }
+    }
+
+    pub fn end_accent_pick(&mut self) {
+        self.choosing = false;
+        self.desk_left = false;
+        self.aside();
+        if let Some(m) = self.shown.desk.as_ref().map(|p| p.monitor) {
+            self.take_keyboard(m);
+        }
     }
 
     /// Choose a folder to show on the bar's Folder island.
@@ -5309,6 +5359,7 @@ impl App {
     }
 
     pub fn quit(&mut self) {
+        self.finish_colour_drag();
         self.mouse_watch.stop();
         self.leave_note();
         self.stop_peek();
@@ -5351,6 +5402,7 @@ impl App {
         self.start_helper();
     }
     fn leave(&mut self) {
+        self.finish_colour_drag();
         self.mouse_watch.stop();
         self.leave_note();
         self.controller.stop();
@@ -5403,7 +5455,12 @@ fn choose_screen(active: Option<isize>, cursor: isize, screens: &[isize], fallba
 }
 
 #[cfg(test)]
-mod tests {
+thread_local! {
+    pub(crate) static RESTYLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -5763,7 +5820,7 @@ mod tests {
         assert!(!keep_revealed(FullscreenBar::HoldEdge, true, true, false, false));
     }
 
-    fn test_app() -> (App, Receiver<notify::Cmd>, windows::System::DispatcherQueueController) {
+    pub(crate) fn test_app() -> (App, Receiver<notify::Cmd>, windows::System::DispatcherQueueController) {
         use windows::Win32::System::WinRT::*;
         let _ = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
         let queue = unsafe {
@@ -7166,6 +7223,173 @@ mod tests {
         app.keep_changes();
         app.leave_desk();
         assert!(app.shown.desk.is_none() && !asks(&app) && app.st.cfg.look.tint == 0.5);
+    }
+
+    #[test]
+    fn colour_pauses_and_fast_release_form_one_step() {
+        use crate::colour::{Channel, Hsv};
+        let (mut app, _, _queue) = test_app();
+        app.run.trial = true;
+        app.st.first_launch = true;
+        let start = Hsv { hue: 0.6, saturation: 0.7, value: 0.9 };
+        app.st.cfg.look.use_colour(start.colour());
+        app.open(What::Settings(Page::Colors), Some(1), None);
+        app.st.show_colour(start);
+        let before = app.st.cfg.clone();
+        let slide = Slide::Colour(Channel::Hue);
+        let r = rect(0., 0., 300., 32.);
+        app.grab = app.begin_slide(Slot::Desk, &slide, r, true, 10., 16.);
+        for x in [30., 80., 130.] {
+            let now = Instant::now();
+            app.slide(&slide, r, true, x, 16., false);
+            let mut due = app.timers.iter().filter(|t| t.0 == Tick::Colour);
+            assert!(due.next().unwrap().1 >= now + Duration::from_millis(120));
+            assert!(due.next().is_none());
+            app.cancel(Tick::Colour);
+            app.tick(Tick::Colour);
+            assert_eq!(app.st.cfg.look.accent, start.with_hue(x / r.w, false).colour().hex());
+            assert_eq!(app.st.undo.undo_len(), 1);
+        }
+        app.slide(&slide, r, true, 150., 16., false);
+        app.grab = crate::input::Grab::None;
+        app.release_slide(&slide, r, true, 225., 16.);
+        let last = start.with_hue(0.75, false).colour().hex();
+        assert_eq!(app.st.cfg.look.accent, last);
+        assert_eq!(app.st.draft(Field::ColourCode), last);
+        assert_eq!(app.st.undo.undo_len(), 1);
+        assert!(!app.waiting(Tick::Colour) && app.st.finger.is_none());
+        app.step_settings(false);
+        assert_eq!(app.st.cfg, before);
+        app.step_settings(true);
+        assert_eq!(app.st.cfg.look.accent, last);
+    }
+
+    #[test]
+    fn pending_colour_survives_interruptions_and_save() {
+        use crate::colour::{Channel, Hsv};
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+        let (mut app, _, _queue) = test_app();
+        app.run.trial = true;
+        app.st.first_launch = true;
+        let start = Hsv { hue: 0.25, saturation: 0.6, value: 0.8 };
+        let slide = Slide::Colour(Channel::Field);
+        let r = rect(20., 40., 300., 190.);
+        let last = start.at(Channel::Field, r, 100., 90., false).colour().hex();
+        for path in ["lost", "escape", "cross", "close", "page", "save", "ending", "quit"] {
+            app.st.cfg.look.use_colour(start.colour());
+            app.open(What::Settings(Page::Colors), Some(1), None);
+            app.st.show_colour(start);
+            app.grab = app.begin_slide(Slot::Desk, &slide, r, true, 30., 60.);
+            app.slide(&slide, r, true, 100., 90., false);
+            assert!(app.waiting(Tick::Colour) && app.st.unsaved());
+            assert_eq!(app.st.cfg.look.accent, start.colour().hex());
+            match path {
+                "lost" => app.event(Ev::Lost),
+                "escape" => app.event(Ev::Key(VK_ESCAPE.0)),
+                "cross" => app.leave_desk(),
+                "close" => app.close_desk(),
+                "page" => app.open(What::Settings(Page::Look), Some(1), None),
+                "save" => {
+                    app.act(Act::Save, crate::acts::At { monitor: 1, slot: Slot::Desk, from: r, x: r.x, y: r.y });
+                    assert!(app.st.saved && !app.st.unsaved());
+                }
+                "ending" => app.event(Ev::Ending),
+                "quit" => app.event(Ev::Call(Call::Quit)),
+                _ => unreachable!(),
+            }
+            assert_eq!(app.st.cfg.look.accent, last, "{path}");
+            assert_eq!(app.st.cfg.look.own_accent, last, "{path}");
+            assert!(!app.waiting(Tick::Colour) && app.st.finger.is_none(), "{path}");
+            assert!(matches!(app.grab, crate::input::Grab::None), "{path}");
+            if matches!(path, "escape" | "cross") {
+                assert!(matches!(app.shown.menu.as_ref().map(|p| &p.what), Some(What::Menu(Menu::Unsaved))));
+            }
+            app.close_desk();
+        }
+    }
+
+    #[test]
+    fn custom_colour_drag_picker_and_discard() {
+        use crate::colour::Channel;
+        use crate::pick::Target;
+        use smooth_core::color::rgb;
+        let (mut app, _, _queue) = test_app();
+        app.run.trial = true;
+        app.st.first_launch = true;
+        app.st.cfg.look.accent = "#2357ac".into();
+        let original = app.st.cfg.clone();
+        let at = crate::acts::At { monitor: 1, slot: Slot::Desk, from: Rect::default(), x: 0.0, y: 0.0 };
+        app.open(What::Settings(Page::Colors), Some(1), None);
+        assert!(app.st.settings_view.own_colour.is_none());
+        app.act(Act::OwnColour, at);
+        assert_eq!(app.st.draft(Field::ColourCode), "#2357ac");
+        assert!(!app.st.unsaved());
+        let before = app.st.cfg.clone();
+        let steps = app.st.undo.undo_len();
+        let slider = Slide::Colour(Channel::Hue);
+        app.st.undo.begin(UndoGroup::Slide(slider.clone()));
+        for v in [0.1, 0.3, 0.3465, 0.3466] {
+            app.slide_to(&slider, v);
+            assert_eq!(app.st.settings_view.own_colour.unwrap().hue, v);
+        }
+        app.st.undo.end();
+        assert_eq!(app.st.undo.undo_len(), steps + 1);
+        app.step_settings(false);
+        assert_eq!(app.st.cfg, before);
+        assert_eq!(app.st.draft(Field::ColourCode), "#2357ac");
+        let field = Slide::Colour(Channel::Field);
+        let r = smooth_core::rect(20.0, 40.0, 300.0, 190.0);
+        app.st.undo.begin(UndoGroup::Slide(field.clone()));
+        for (i, (x, y)) in [(22., 50.), (200., 100.), (200., 140.), (5., 135.)].into_iter().enumerate() {
+            app.slide(&field, r, true, x, y, i == 0);
+        }
+        app.st.undo.end();
+        assert_eq!(app.st.undo.undo_len(), steps + 1);
+        assert_eq!(app.st.cfg.look.accent, "#808080");
+        let grey = app.st.cfg.clone();
+        app.st.undo.begin(UndoGroup::Slide(slider.clone()));
+        app.slide(&slider, r, true, 80., 135., true);
+        app.slide(&slider, r, true, 170., 135., false);
+        app.st.undo.end();
+        assert_eq!(app.st.undo.undo_len(), steps + 2);
+        let hsv = app.st.settings_view.own_colour.unwrap();
+        assert_eq!((hsv.hue, hsv.saturation, hsv.value), (0.5, 0.7, 0.9));
+        app.step_settings(false);
+        assert_eq!(app.st.cfg, grey);
+        assert_eq!(app.st.draft(Field::ColourCode), "#808080");
+        app.step_settings(false);
+        assert_eq!(app.st.cfg, before);
+        app.set_field(Some(Field::ColourCode));
+        app.st.drafts.insert(Field::ColourCode, TextBox::new("#abz"));
+        app.submit(Field::ColourCode);
+        assert_eq!(app.st.cfg, before);
+        assert_eq!(app.st.draft(Field::ColourCode), "#abz");
+        app.set_field(Some(Field::ColourCode));
+        app.st.drafts.insert(Field::ColourCode, TextBox::new("#aBc"));
+        assert!(app.st.unsaved());
+        app.submit(Field::ColourCode);
+        assert_eq!(app.st.cfg.look.accent, "#aabbcc");
+        app.step_settings(false);
+        assert_eq!(app.st.cfg, before);
+        app.choosing = true;
+        app.picked(Target::Accent, None);
+        assert!(!app.choosing && !app.shown.desk_off);
+        assert_eq!(app.st.cfg, before);
+        app.picked(Target::Accent, Some((rgb(0x123456), 10, 20, true)));
+        assert_eq!(app.settings_page(), Some(Page::Colors));
+        assert_eq!(app.st.draft(Field::ColourCode), "#123456");
+        assert_eq!(app.st.cfg.look.accent, "#123456");
+        app.act(Act::CloseColour("windows"), at);
+        assert!(app.st.settings_view.own_colour.is_none());
+        app.act(Act::OwnColour, at);
+        assert_eq!(app.st.cfg.look.accent, "#123456");
+        app.act(Act::OwnColour, at);
+        assert!(app.st.settings_view.own_colour.is_none());
+        app.act(Act::OwnColour, at);
+        app.try_out(|c| c.look.design = smooth_core::config::Design::Chameleon);
+        assert!(app.st.settings_view.own_colour.is_none());
+        app.undo_changes();
+        assert_eq!(app.st.cfg, original);
     }
 
     #[test]

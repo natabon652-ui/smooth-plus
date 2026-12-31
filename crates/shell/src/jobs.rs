@@ -90,7 +90,7 @@ pub enum Msg {
     ChosenFolder(Option<String>),
     SettingsFile(SettingsFile),
     /// Colour under the pointer while picking; `true` when it was clicked.
-    Picked(Option<(Color, i32, i32, bool)>),
+    Picked(crate::pick::Target, Option<(Color, i32, i32, bool)>),
 }
 
 /// A way back to the interface's thread, which it wakes up.

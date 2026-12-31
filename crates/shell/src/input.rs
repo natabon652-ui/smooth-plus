@@ -1,6 +1,7 @@
 //! The mouse and the keyboard.
 use crate::acts::At;
 use crate::app::{App, Tick};
+use crate::colour::{Channel, Hsv};
 use crate::overlay::{Cargo, Panel, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke};
@@ -307,10 +308,7 @@ impl App {
             }
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
-                if let Some(f) = &mut self.st.finger {
-                    f.moved(x, Instant::now());
-                }
-                self.slide(&s, r, thick, x);
+                self.slide(&s, r, thick, x, y, false);
             }
             Grab::Text(Field::Note, slot) => self.note_pointer(n, *slot, x, y, false),
             Grab::Text(f, slot) => {
@@ -566,6 +564,7 @@ impl App {
     }
 
     fn press(&mut self, h: isize, button: Button, x: i32, y: i32) {
+        self.finish_colour_drag();
         self.stop_peek();
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
@@ -668,6 +667,9 @@ impl App {
             return;
         };
         if spot.tip_only() { return; }
+        if self.st.field == Some(Field::ColourCode) && !matches!(spot.act, Act::Field(Field::ColourCode)) {
+            self.set_field(None);
+        }
         let place = place.unwrap();
         // A tray right-click hands focus over on release, after the click is confirmed.
         if button != Button::Right || !matches!(spot.alt, Act::TrayMenu(_)) {
@@ -679,15 +681,7 @@ impl App {
         }
         win::capture(Some(h));
         self.grab = match (&spot.act, button) {
-            (Act::Slide(s), Button::Left) => {
-                let thick = spot.r.h > 26.0;
-                self.st.finger = Some(crate::state::Finger::down(x, Instant::now()));
-                if slot == Slot::Desk {
-                    self.st.undo.begin(UndoGroup::Slide(s.clone()));
-                }
-                self.slide(s, r, thick, x);
-                Grab::Slide(s.clone(), r, thick)
-            }
+            (Act::Slide(s), Button::Left) => self.begin_slide(slot, s, r, spot.r.h > 26.0, x, y),
             (Act::Field(f), Button::Left) => {
                 if *f == Field::Search {
                     self.click_search(At { monitor: self.screens[n].m.id, slot, from: r, x, y });
@@ -797,10 +791,7 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
-            Grab::Slide(s, ..) => {
-                self.st.undo.end();
-                self.slide_end(&s);
-            }
+            Grab::Slide(s, r, thick) => self.release_slide(&s, r, thick, x, y),
             Grab::App(id, _) => self.drop_app(n, &id),
             Grab::Chip(_, h, ..) => self.drop_chip(h),
             Grab::QuickTile(d) => self.drop_chip(d.win),
@@ -837,8 +828,7 @@ impl App {
                 }
             }
             Grab::Slide(s, ..) => {
-                self.st.undo.end();
-                self.slide_end(&s);
+                self.end_drag(&s);
             }
             Grab::App(id, win) => {
                 if let Some(n) = self.index(win) {
@@ -875,9 +865,95 @@ impl App {
         self.sync_toast_hold();
     }
 
-    fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32) {
+    pub(crate) fn begin_slide(&mut self, slot: Slot, s: &Slide, r: Rect, thick: bool, x: f32, y: f32) -> Grab {
+        let mut finger = Finger::down(x, Instant::now());
+        if let Slide::Colour(channel) = s {
+            finger.colour = Some((*channel, y));
+        }
+        self.st.finger = Some(finger);
+        if slot == Slot::Desk {
+            self.st.undo.begin(UndoGroup::Slide(s.clone()));
+        }
+        self.slide(s, r, thick, x, y, true);
+        Grab::Slide(s.clone(), r, thick)
+    }
+
+    pub(crate) fn release_slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32, y: f32) {
+        // A fast release can arrive ahead of the last pointer move.
+        if matches!(s, Slide::Colour(_)) {
+            self.slide(s, r, thick, x, y, false);
+        }
+        self.end_drag(s);
+    }
+
+    pub(crate) fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32, y: f32, begin: bool) {
+        if !begin {
+            if let Some(f) = &mut self.st.finger { f.drag(x, y, Instant::now()); }
+        }
+        if let Slide::Colour(channel) = s {
+            if let Some(hsv) = self.st.settings_view.own_colour {
+                let next = hsv.at(*channel, r, x, y, begin);
+                if self.st.finger.is_some_and(|f| f.colour.is_some()) {
+                    if begin || next != hsv {
+                        self.st.show_colour(next);
+                        self.st.settings_view.colour_frame = true;
+                    }
+                    self.later(Tick::Colour, 120);
+                } else if begin || next != hsv {
+                    self.slide_colour(*channel, next);
+                }
+            }
+            return;
+        }
         let v = if thick { (x - r.x - r.h / 2.0) / (r.w - r.h) } else { (x - r.x) / r.w };
         self.slide_to(s, v.clamp(0.0, 1.0));
+    }
+    pub(crate) fn paint_colour_frame(&mut self) {
+        if !std::mem::take(&mut self.st.settings_view.colour_frame) { return; }
+        let Some(desk) = &self.shown.desk else { return };
+        let Some(screen) = self.screens.iter_mut().find(|s| s.m.id == desk.monitor) else { return };
+        let win = screen.input;
+        if let Some(Err(_)) = screen.with(&self.st, self.motion, Slot::Desk, |cx, s| s.page.preview_colour(cx, win)) {
+            // Let the regular refresh handle device loss.
+            self.dirty |= topic::VIEW;
+        }
+    }
+
+    pub(crate) fn apply_drag_colour(&mut self) {
+        let Some((channel, _)) = self.st.finger.and_then(|f| f.colour) else { return };
+        let Some(hsv) = self.st.settings_view.own_colour else { return };
+        if self.st.draft(Field::ColourCode) != self.st.cfg.look.accent {
+            self.try_out_grouped(Some(UndoGroup::Slide(Slide::Colour(channel))), |c| c.look.use_colour(hsv.colour()));
+        }
+    }
+
+    pub(crate) fn finish_colour_drag(&mut self) {
+        if matches!(self.grab, Grab::Slide(Slide::Colour(_), ..)) {
+            if !self.run.hands_off { win::capture(None); }
+            self.let_go();
+        }
+    }
+
+    fn end_drag(&mut self, s: &Slide) {
+        if matches!(s, Slide::Colour(_)) {
+            self.cancel(Tick::Colour);
+            // A release may itself supply the last point. Move there while still
+            // held, and record the result before sealing this undo group.
+            self.paint_colour_frame();
+            self.apply_drag_colour();
+        }
+        self.st.undo.end();
+        self.slide_end(s);
+    }
+
+    fn slide_colour(&mut self, channel: Channel, hsv: Hsv) {
+        if self.st.field == Some(Field::ColourCode) { self.set_field(None); }
+        self.st.show_colour(hsv);
+        if self.st.draft(Field::ColourCode) != self.st.cfg.look.accent {
+            self.try_out_grouped(Some(UndoGroup::Slide(Slide::Colour(channel))), |c| c.look.use_colour(hsv.colour()));
+        }
+        // A handle can move without changing the rounded RGB value.
+        self.dirty |= topic::VIEW;
     }
     pub fn slide_to(&mut self, s: &Slide, v: f32) {
         match s {
@@ -923,10 +999,21 @@ impl App {
             Slide::Pace => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.look.pace = Some(step(Look::PACE.0 * (Look::PACE.1 / Look::PACE.0).powf(v), 20.0))),
             Slide::Bounce => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.look.bounce = Some(step(between(Look::BOUNCE, v), 20.0))),
             Slide::Tint => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.look.tint = 0.3 + 0.65 * v),
+            Slide::Colour(channel) => {
+                let Some(hsv) = self.st.settings_view.own_colour else { return };
+                self.slide_colour(*channel, match channel {
+                    Channel::Field => Hsv { saturation: v.clamp(0.0, 1.0), ..hsv },
+                    Channel::Hue => hsv.with_hue(v, false),
+                });
+            }
             Slide::IconSize => self.try_out_grouped(Some(UndoGroup::Slide(s.clone())), |c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
+        if matches!(s, Slide::Colour(_)) {
+            self.st.finger = None;
+            self.st.settings_view.colour_frame = true;
+        }
         // A song is moved once, when the finger lifts.
         if let (Slide::Seek, Some(t)) = (s, &self.st.track) {
             let _ = self.to.media.send(smooth_platform::media::Cmd::Seek(t.position));
@@ -1367,6 +1454,7 @@ impl App {
     }
 
     fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
+        if matches!(self.grab, Grab::Slide(Slide::Colour(_), ..)) { return; }
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
@@ -1466,6 +1554,7 @@ impl App {
         }
     }
     pub fn set_field(&mut self, f: Option<Field>) {
+        if f.is_some() { self.finish_colour_drag(); }
         if self.st.field == f {
             return;
         }
@@ -1687,6 +1776,7 @@ impl App {
     // The keyboard.
 
     fn key_down(&mut self, k: u16) {
+        if k == VK_ESCAPE.0 { self.finish_colour_drag(); }
         self.space_button = k == VK_SPACE.0 && self.focus.is_some();
         let k = VIRTUAL_KEY(k);
         let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
@@ -1842,7 +1932,7 @@ impl App {
             }
         }
         match k {
-            VK_LEFT | VK_RIGHT if self.nudge(if k == VK_LEFT { -0.05 } else { 0.05 }) => {}
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.nudge(k) => {}
             VK_LEFT => self.go(-1.0, 0.0),
             VK_RIGHT => self.go(1.0, 0.0),
             VK_UP => self.go(0.0, -1.0),
@@ -1967,10 +2057,18 @@ impl App {
         self.try_out_grouped(Some(UndoGroup::Slide(Slide::GameHold)), |c| c.games.hold = step(c.games.hold + steps as f32 / 10.0, 10.0));
     }
     /// Arrow keys on a slider change it.
-    fn nudge(&mut self, by: f32) -> bool {
+    fn nudge(&mut self, key: VIRTUAL_KEY) -> bool {
         let Some((w, slot, p)) = self.focus else { return false };
         let Some(n) = self.index(w) else { return false };
         let Some((Act::Slide(s), v)) = self.screens[n].spot(slot, p).map(|(s, _)| (s.act.clone(), s.value)) else { return false };
+        if let Slide::Colour(channel) = s {
+            let Some(hsv) = self.st.settings_view.own_colour else { return false };
+            let Some(next) = colour_arrow(hsv, channel, key) else { return false };
+            self.slide_colour(channel, next);
+            return true;
+        }
+        if matches!(key, VK_UP | VK_DOWN) { return false; }
+        let by: f32 = if key == VK_LEFT { -0.05 } else { 0.05 };
         if matches!(s, Slide::GameHold) {
             self.adjust_hold(by.signum() as i32);
             return true;
@@ -2376,6 +2474,7 @@ impl App {
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {
+        self.finish_colour_drag();
         let Some((slot, place)) = crate::uia::decode(id) else { return };
         let Some(n) = self.index(h) else { return };
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
@@ -2438,6 +2537,16 @@ fn first_switch_selection(windows: &[isize], active: isize, back: bool) -> usize
     }
 }
 
+fn colour_arrow(hsv: Hsv, channel: Channel, key: VIRTUAL_KEY) -> Option<Hsv> {
+    let by = if matches!(key, VK_LEFT | VK_DOWN) { -0.05 } else { 0.05 };
+    Some(match (channel, key) {
+        (Channel::Field, VK_LEFT | VK_RIGHT) => Hsv { saturation: (hsv.saturation + by).clamp(0.0, 1.0), ..hsv },
+        (Channel::Field, VK_UP | VK_DOWN) => Hsv { value: (hsv.value + by).clamp(0.0, 1.0), ..hsv },
+        (Channel::Hue, VK_LEFT | VK_RIGHT) => hsv.with_hue(hsv.hue + by, true),
+        _ => return None,
+    })
+}
+
 fn wheel_steps(turned: &mut i32, target: &mut Option<String>, now: Option<&str>, delta: i32) -> i32 {
     if target.as_deref() != now {
         *turned = 0;
@@ -2498,6 +2607,22 @@ fn step(v: f32, n: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_arrows_keep_both_axes_in_the_field_and_lift_only_on_hue() {
+        let h = Hsv { hue: 0.5, saturation: 0.0, value: 0.5 };
+        for (key, saturation, value) in [(VK_LEFT, 0., 0.5), (VK_RIGHT, 0.05, 0.5), (VK_UP, 0., 0.55), (VK_DOWN, 0., 0.45)] {
+            assert_eq!(colour_arrow(h, Channel::Field, key), Some(Hsv { saturation, value, ..h }));
+        }
+        assert_eq!(colour_arrow(h, Channel::Hue, VK_RIGHT), Some(Hsv { hue: 0.55, saturation: 0.7, value: 0.9 }));
+        assert_eq!(colour_arrow(h, Channel::Hue, VK_UP), None);
+        let now = Instant::now();
+        let mut f = Finger::down(25.0, now);
+        f.colour = Some((Channel::Field, 50.0));
+        assert!(f.runs(now));
+        f.drag(25.0, 51.0, now);
+        assert!(!f.runs(now));
+    }
 
     #[test]
     fn win_b_skips_controls_and_hidden_icons() {
