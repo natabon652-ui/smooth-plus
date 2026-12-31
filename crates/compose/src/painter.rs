@@ -431,6 +431,21 @@ impl<'a> Painter<'a> {
             Some(g)
         }
     }
+    /// One closed silhouette with a vertical gradient. Each cubic is two
+    /// control points and an endpoint, in fractions of the bounding box.
+    pub fn fill_curves(&self, a: Rect, start: (f32, f32), curves: &[[f32; 6]], top: Color, bottom: Color) {
+        let point = |x, y| v2(a.x + x * a.w, a.y + y * a.h);
+        let path = self.path(|s| unsafe {
+            s.BeginFigure(point(start.0, start.1), D2D1_FIGURE_BEGIN_FILLED);
+            for &[x, y, u, v, end_x, end_y] in curves {
+                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: point(x, y), point2: point(u, v), point3: point(end_x, end_y) });
+            }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        if let (Some(g), Some(b)) = (path, self.gradient(&[(0.0, top), (1.0, bottom)], (a.x, a.y), (a.x, a.bottom()))) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
     /// A closed silhouette, or a round-ended open stroke.
     pub fn polyline(&self, points: &[(f32, f32)], col: Color, stroke: Option<f32>) {
         let Some(&(x, y)) = points.first() else { return };

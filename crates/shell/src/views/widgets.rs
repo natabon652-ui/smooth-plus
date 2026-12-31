@@ -1,5 +1,6 @@
 //! The panels that open above the smaller islands.
 use super::bar::*;
+use super::sky::sky_icon;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::config::{Count, FolderSort, Island, Seat};
@@ -345,7 +346,7 @@ fn weather(ui: &mut Ui, mut a: Rect) {
     let Some(w) = &st.weather else { return };
     let town = st.cfg.weather.town.as_ref().map_or("", |t| t.name.as_str());
     let mut h = a.cut_top(64.0);
-    ui.p.text(sky_glyph(w.sky, w.day), h.cut_left(60.0), Ui::style(42.0, 400, c.text, smooth_compose::Align::Left));
+    sky_icon(ui.p, w.sky, w.day, h.cut_left(60.0).center(42., 42.), c.dark);
     h.cut_left(8.0);
     ui.text(&degrees(st, w.temp), h.cut_left(84.0), 38.0, 600, c.text);
     ui.right(town, rect(h.x, h.y + 10.0, h.w, 22.0), 15.0, 600, c.text);
@@ -362,7 +363,7 @@ fn weather(ui: &mut Ui, mut a: Rect) {
     ui.card(hours);
     for (r, (h, t, s, rain)) in hours.inset(8.0, 8.0).columns(7, 0.0).into_iter().zip(w.hours.iter().step_by(2)) {
         ui.center(&st.clock(*h as i64 * 60), rect(r.x, r.y, r.w, 16.0), 10.8, 400, c.faint);
-        ui.p.text(sky_glyph(*s, (6..21).contains(h)), rect(r.x, r.y + 18.0, r.w, 24.0), Ui::style(17.0, 400, c.text, smooth_compose::Align::Center));
+        sky_icon(ui.p, *s, (6..21).contains(h), rect(r.x, r.y + 18.0, r.w, 24.0).center(17., 17.), c.dark);
         ui.center(&degrees(st, *t), rect(r.x, r.y + 43.0, r.w, 18.0), 13.0, 600, c.text);
         ui.center(&if *rain >= 10.0 { format!("{rain:.0}%") } else { String::new() }, rect(r.x, r.y + 61.0, r.w, 14.0), 10.5, 400, c.accent);
     }
@@ -370,9 +371,12 @@ fn weather(ui: &mut Ui, mut a: Rect) {
     let (lo, hi) = w.days.iter().take(5).fold((f32::MAX, f32::MIN), |m, d| (m.0.min(d.1), m.1.max(d.2)));
     for (n, (d, l, h, s)) in w.days.iter().take(5).enumerate() {
         let mut r = a.cut_top(27.0);
+        let spot = ui.spot(r, "", 0., Act::None);
+        spot.glow = None;
+        spot.tip = Some(day_tip(st, *l, *h, *s));
         let name = if n == 0 { tr("Today").to_string() } else { capital(weekday(d.weekday())) };
         ui.text(&name, r.cut_left(108.0), 13.0, 400, c.text);
-        ui.p.text(sky_glyph(*s, true), r.cut_left(34.0), Ui::style(15.0, 400, c.text, smooth_compose::Align::Center));
+        sky_icon(ui.p, *s, true, r.cut_left(34.0).center(15., 15.), c.dark);
         ui.right(&degrees(st, *l), r.cut_left(38.0), 12.5, 400, c.dim);
         ui.right(&degrees(st, *h), r.cut_right(36.0), 12.5, 600, c.text);
         let b = rect(r.x + 10.0, r.cy() - 2.5, r.w - 14.0, 5.0);
@@ -380,6 +384,12 @@ fn weather(ui: &mut Ui, mut a: Rect) {
         ui.p.fill(b, 2.5, c.track);
         ui.p.fill_gradient(rect(b.x + b.w * (l - lo) / k, b.y, (b.w * (h - l) / k).max(5.0), 5.0), 2.5, &[(0.0, c.accent), (1.0, c.warn)], true);
     }
+}
+pub fn day_tip(st: &State, low: f32, high: f32, sky: smooth_core::feeds::Sky) -> String {
+    tr("Lowest {low}, highest {high}. {sky}")
+        .replace("{low}", &degrees(st, low))
+        .replace("{high}", &degrees(st, high))
+        .replace("{sky}", sky_name(sky))
 }
 fn sky_name(s: smooth_core::feeds::Sky) -> &'static str {
     use smooth_core::feeds::Sky::*;

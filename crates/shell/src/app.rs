@@ -1426,9 +1426,17 @@ impl App {
                 }
             }
             Tick::Reveal => {
+                if self.taking.is_some() && !self.still_taking() { return; }
                 if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
+                    if self.taking.is_some() && !self.run.hands_off {
+                        let (x, y) = self.pointer();
+                        if win::window_at(x, y).is_some_and(|h| h != s.input && win::is_topmost(h)) { return; }
+                    }
                     self.revealed = Some(s.m.id);
                     self.look_around();
+                    if self.taking.is_some() {
+                        self.hover_taking();
+                    }
                 }
             }
             Tick::Hop => self.hop(),
@@ -1538,6 +1546,14 @@ impl App {
     // What the system says.
 
     fn event(&mut self, e: Ev) {
+        // Window input is normally drained before worker messages. A new click can
+        // already be queued behind a completed drop, while Taken is still waiting.
+        if self.taking.is_some() && matches!(e, Ev::Press(..)) && !crate::take::OURS.load(Relaxed) {
+            while self.taking.is_some() {
+                let Ok(m) = self.rx.try_recv() else { break };
+                self.message(m);
+            }
+        }
         match e {
             Ev::BackSettings(h) => {
                 if self.shown.desk.as_ref().and_then(|p| self.screen(p.monitor)).is_some_and(|s| s.settings_hwnd == h) {
@@ -1726,14 +1742,22 @@ impl App {
         if ACTIVATED.contains(&code) {
             self.ask_language(60);
             self.activated();
-            for s in &self.screens {
-                // A tray app's own popup must be free to appear over Quick settings.
-                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
-                    s.raise();
-                }
-            }
+            self.raise_overlays(wins::foreground());
         }
         self.after(Tick::Windows, 40);
+    }
+    pub(crate) fn raise_overlays(&self, front: isize) {
+        let full = if self.taking.is_some() && !self.run.hands_off { wins::fullscreen(front) } else { None };
+        for s in &self.screens {
+            // While dragging, lift only the screens carrying the picture, and never over a game.
+            if let Some(t) = &self.taking {
+                if !s.touches(t.size, t.at) || self.covered.contains(&s.m.id) || full == Some(s.m.id) { continue; }
+            }
+            // A tray app's own popup must be free to appear over Quick settings.
+            if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                s.raise();
+            }
+        }
     }
     /// Something is about to be started: its window is to have the keyboard.
     pub fn expect(&mut self) {
@@ -1898,7 +1922,7 @@ impl App {
     /// Another window came to the front.
     fn activated(&mut self) {
         let h = wins::root_owner(wins::foreground());
-        if self.screens.iter().any(|s| s.input == h) || h == 0 {
+        if self.screens.iter().any(|s| s.owns_overlay(h)) || h == 0 {
             return;
         }
         if !self.st.desktop.is_empty() && self.st.wins.iter().any(|w| w.hwnd == h && !w.minimized) {
@@ -2074,6 +2098,12 @@ impl App {
                     }
                 }
                 self.tray_foreground(false);
+                if self.taking.is_some() {
+                    let front = wins::foreground();
+                    if !self.ours(front) {
+                        self.raise_overlays(front);
+                    }
+                }
             }
             Msg::Placed(id, hwnd, result) => {
                 self.placing.remove(&hwnd);
@@ -3273,6 +3303,12 @@ impl App {
             }
             self.dirty |= topic::CLOCK;
         }
+        // A hover preview must not keep an auto-hidden bar up over a new full-screen window.
+        if self.soft && self.shown.panel.as_ref().is_some_and(|p| {
+            matches!(p.what, What::Windows(_)) && covered.contains(&p.monitor) && !self.covered.contains(&p.monitor)
+        }) {
+            self.close(false);
+        }
         let mode = self.st.cfg.games.fullscreen;
         if let Some(m) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
@@ -3290,6 +3326,9 @@ impl App {
             s.vanish(should_vanish(game, covered.contains(&s.m.id), mode, self.revealed == Some(s.m.id)));
         }
         self.covered = covered;
+        if self.file_hover.icon.as_ref().and_then(|(h, _)| self.index(*h)).is_some_and(|n| self.covered.contains(&self.screens[n].m.id)) {
+            self.clear_file_hover(None);
+        }
         if self.shown.panel.as_ref().is_some_and(|p| self.covered.contains(&p.monitor)) {
             self.stop_peek();
         }
@@ -3377,7 +3416,7 @@ impl App {
             if desk && std::mem::replace(&mut self.shown.desk_off, off) != off {
                 self.dirty |= topic::VIEW;
             }
-            self.screens[n].keep_off(&self.st, full);
+            self.screens[n].keep_off(&self.st, self.motion, full);
             let s = &self.screens[n];
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
@@ -3387,7 +3426,7 @@ impl App {
             }
             let s = &self.screens[n];
             let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&p.what));
-            let cargo = self.shown.cargo.as_ref().is_some_and(|c| s.concerns(c)) || self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
+            let cargo = self.shown.cargo.as_ref().is_some_and(|c| s.concerns(c)) || !full && self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
             let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id)
                 || self.tray_menu.as_ref().is_some_and(|m| m.input == s.input);
             // A screenshot preview can float above the pill while the other islands stay hidden.
@@ -3570,7 +3609,7 @@ impl App {
     /// The screen where the user is working: the foreground window's screen, or else the pointer's.
     pub fn working(&self) -> isize {
         let front = wins::foreground();
-        let own = self.screens.iter().find(|s| s.input == front || s.settings_hwnd == front).map(|s| s.m.id);
+        let own = self.screens.iter().find(|s| s.owns_window(front)).map(|s| s.m.id);
         let active = own.or_else(|| wins::window_monitor(front));
         let all: Vec<isize> = self.screens.iter().map(|s| s.m.id).collect();
         choose_screen(active, self.here(), &all, self.st.monitor)
@@ -3710,7 +3749,7 @@ impl App {
         }
     }
     fn ours(&self, h: isize) -> bool {
-        self.screens.iter().any(|s| s.input == h || s.settings_hwnd == h)
+        self.screens.iter().any(|s| s.owns_window(h))
     }
     /// Close what is open above the settings, and go on there.
     pub fn fold(&mut self) {
@@ -6865,5 +6904,147 @@ mod tests {
         // Closing settings clears history.
         app.close_desk();
         assert!(!app.st.undo.can_undo() && !app.st.undo.can_redo());
+    }
+
+    #[test]
+    fn taking_hover_timer_starts_resets_cancels_and_ignores_settings_escape() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+        let (mut app, _, _queue) = test_app();
+        app.run.trial = true;
+        app.st.first_launch = true;
+
+        // Screenshot in the pill + Settings open behind it.
+        let pic = smooth_core::stash::Picture { w: 320, h: 180, bytes: 1024, shot: true };
+        app.st.stash.push(StashKind::Image(r"C:\stash\shot.png".into()), 100, Some(pic));
+        let shot_id = app.st.stash.items[0].id;
+        app.st.shot = Some(Shot { id: shot_id, until: Instant::now() + Duration::from_secs(60), away: true });
+        app.open(What::Settings(Page::General), Some(1), None);
+
+        let face = Some(Bitmap::new(10, 10, vec![0; 400]));
+        app.test_take(shot_id, face);
+        assert!(app.taking.is_some());
+
+        // Starting hover on icon A arms a 600 ms Tick::FileHover.
+        let t0 = Instant::now();
+        app.set_file_hover(Some((17, "app-a".into())));
+        let d1 = app.timers.iter().find(|t| t.0 == Tick::FileHover).unwrap().1;
+        assert!(d1 >= t0 + Duration::from_millis(600));
+
+        // Staying on icon A preserves the existing deadline; switching to icon B starts a new 600 ms wait.
+        std::thread::sleep(Duration::from_millis(15));
+        app.set_file_hover(Some((17, "app-a".into())));
+        let d1_same = app.timers.iter().find(|t| t.0 == Tick::FileHover).unwrap().1;
+        assert_eq!(d1, d1_same);
+
+        let t1 = Instant::now();
+        app.set_file_hover(Some((17, "app-b".into())));
+        let d2 = app.timers.iter().find(|t| t.0 == Tick::FileHover).unwrap().1;
+        assert!(d2 >= t1 + Duration::from_millis(600));
+        assert!(d2 > d1);
+
+        // Escape and stray input events do not close Settings or disturb file_hover while taking.
+        app.input(Ev::Key(VK_ESCAPE.0));
+        app.input(Ev::Leave(17));
+        app.event(Ev::Drag(17, None));
+        assert!(!app.waiting(Tick::Unhover));
+        app.input(Ev::Press(17, crate::win::Button::Left, 10, 10));
+        app.input(Ev::Release(17, crate::win::Button::Left, 10, 10));
+        assert!(app.shown.desk.is_some());
+        assert_eq!(app.file_hover.icon, Some((17, "app-b".into())));
+        assert!(matches!(app.grab, crate::input::Grab::None));
+
+        // A late foreground event can arrive while the displays are being rebuilt.
+        app.raise_overlays(999);
+        assert!(app.shown.panel.is_none());
+        assert_eq!(app.file_hover.icon, Some((17, "app-b".into())));
+
+        // Moving off the icon cancels Tick::FileHover before 600 ms.
+        app.set_file_hover(None);
+        assert!(app.file_hover.icon.is_none());
+        assert!(!app.waiting(Tick::FileHover));
+
+        // Letting go without a drop clears file_hover, cancels the timer, and returns the screenshot to the pill.
+        app.set_file_hover(Some((17, "app-a".into())));
+        app.after(Tick::Reveal, 30);
+        app.taken(false);
+        assert!(!app.waiting(Tick::Reveal));
+        assert!(!app.waiting(Tick::Tip));
+        assert!(app.taking.is_none());
+        assert!(app.file_hover.icon.is_none());
+        assert!(!app.waiting(Tick::FileHover));
+        assert!(app.st.shot.is_some());
+        assert!(app.flight.is_some());
+
+        // Dropping into a target window clears the pill screenshot while keeping the stash item.
+        app.test_take(shot_id, None);
+        app.set_file_hover(Some((17, "app-a".into())));
+        app.taken(true);
+        assert!(app.taking.is_none());
+        assert!(app.file_hover.icon.is_none());
+        assert!(!app.waiting(Tick::FileHover));
+        assert!(app.st.shot.is_none());
+        assert!(app.st.stash.get(shot_id).is_some());
+
+        // The first click after a completed drop can precede the worker's message in the UI queue.
+        app.test_take(shot_id, None);
+        app.link.send(Msg::Taken(false));
+        app.event(Ev::Press(17, crate::win::Button::Left, 10, 10));
+        assert!(app.taking.is_none());
+    }
+
+    #[test]
+    fn bar_apps_icons_across_all_edges_and_scales_map_to_running_and_minimized_windows() {
+        use crate::surface::{Cx, Surface};
+        use crate::ui::Ctx;
+        use smooth_compose::{glass::Shade, parts::Lens, Backdrop, GlassStyle};
+
+        let (mut app, _, _queue) = test_app();
+        app.st.cfg.bar.pins = Some(["pinned", "editor", "browser"].map(String::from).to_vec());
+        app.st.wins = vec![
+            os::wins::Win { hwnd: 101, title: "Doc 1".into(), aumid: String::new(), exe: r"C:\Editor.exe".into(), pid: 1, class: String::new(), minimized: false, monitor: 1 },
+            os::wins::Win { hwnd: 102, title: "Doc 2".into(), aumid: String::new(), exe: r"C:\Editor.exe".into(), pid: 1, class: String::new(), minimized: true, monitor: 1 },
+            os::wins::Win { hwnd: 201, title: "Page".into(), aumid: String::new(), exe: r"C:\Browser.exe".into(), pid: 2, class: String::new(), minimized: true, monitor: 1 },
+        ];
+        app.st.owner = HashMap::from([(101, "editor".into()), (102, "editor".into()), (201, "browser".into())]);
+        let pins = app.st.pins().to_vec();
+        app.st.tasks = smooth_core::tasks::arrange(
+            &mut app.st.order,
+            &pins,
+            &[(101, "editor".into()), (102, "editor".into()), (201, "browser".into())],
+            &[],
+        );
+        // Most recently used window of "editor" is minimized hwnd 102 while hwnd 999 (another app) is active.
+        app.file_hover.activated(102);
+        app.file_hover.activated(999);
+        app.st.active = 999;
+
+        let pinned_wins: Vec<_> = app.st.windows_on("pinned", 1).iter().map(|w| w.hwnd).collect();
+        assert_eq!(app.file_hover.window(&pinned_wins, app.st.active), None);
+        let browser_wins: Vec<_> = app.st.windows_on("browser", 1).iter().map(|w| w.hwnd).collect();
+        assert_eq!(app.file_hover.window(&browser_wins, app.st.active), Some(201));
+        let editor_wins: Vec<_> = app.st.windows_on("editor", 1).iter().map(|w| w.hwnd).collect();
+        assert_eq!(app.file_hover.window(&editor_wins, app.st.active), Some(102));
+
+        let lens = Lens::new(&app.gfx).unwrap();
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            app.st.cfg.bar.edge = edge;
+            for scale in [1.0f32, 1.5] {
+                let ctx = Ctx { w: 1920.0 / scale, h: 1080.0 / scale, monitor: 1, apps: 5, zoom: 1.0 };
+                let (w, h) = crate::views::bar::size(&app.st, &app.gfx.shared, ctx, Island::Apps);
+                let style = GlassStyle::new(&app.gfx, Backdrop::Solid, scale, Shade { on: false, strength: 1.0, soft: 0.5 }).unwrap();
+                let cx = Cx { gfx: &app.gfx, st: &app.st, motion: app.motion, ctx, scale, base: scale, lens: &lens, changing_theme: false, pal: None };
+                let r = rect(20.0, 20.0, w, h);
+                let apps_surface = Surface::new(&cx, &style, (1920.0, 1080.0), &What::Island(Island::Apps), r, (0.0, 0.0), 0.0).unwrap();
+
+                // Start has no drag id; each app icon resolves cleanly under hit-testing.
+                let start_spot = apps_surface.page.out.spots.iter().find(|s| matches!(s.act, Act::Toggle(What::Start))).unwrap();
+                assert_eq!(start_spot.drag, None);
+                for id in ["pinned", "editor", "browser"] {
+                    let spot = apps_surface.page.out.spots.iter().find(|s| s.drag.as_deref() == Some(id)).unwrap();
+                    let place = apps_surface.page.hit(spot.r.cx(), spot.r.cy()).unwrap();
+                    assert_eq!(apps_surface.page.spot(place).and_then(|s| s.drag.as_deref()), Some(id), "{edge:?} scale={scale}");
+                }
+            }
+        }
     }
 }

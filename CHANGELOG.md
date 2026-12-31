@@ -3,6 +3,38 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 1.3.2
+
+<!-- ru -->
+
+### Главное, что поменялось
+
+- Когда под значком открывается миниатюра окна или подсказка, стекло панели больше не темнеет и вокруг значков не мелькают тёмные квадраты.
+- Чтобы перетащить снимок экрана в другую программу, задержите его над её значком на панели. Окно выйдет на первый план, даже если оно свёрнуто. Так же можно перенести картинку, файл или текст из буфера обмена.
+- В прогнозе погоды значки стали чётче, а снег теперь легко отличить от дождя. Наведите мышь на день, чтобы узнать самую низкую и самую высокую температуру.
+
+### Мелкие изменения и исправления
+
+- В настройках подсветка строки под мышью стала меньше. Нажимать по-прежнему можно на всю строку.
+- Переключатель «Запоминать скопированное» теперь называется «Свой буфер обмена (Win+V)». Если его выключить, Win+V откроет обычный буфер Windows.
+- Переключатель «Открывать окна отдельно» переименован в «Открывать окна отдельно от панели» и перенесён под «Место на экране».
+- При раскрытии разделов настроек между заголовком и первой строкой больше нет светлой полосы.
+
+<!-- en -->
+
+### Main changes
+
+- The glass on the bar no longer darkens when a window preview or a hint opens. Dark squares no longer flash around the icons.
+- To drag a screenshot into another app, pause over its icon on the bar. Its window comes to the front, even if it was minimised. This also works with pictures, files and text from the clipboard.
+- Weather icons are clearer, and snow is easier to tell apart from rain. Point to a day to see its lowest and highest temperatures.
+
+### Minor changes and fixes
+
+- The highlight under the pointer in settings is smaller. You can still click anywhere on the row.
+- “Remember what I copy” is now called “Own clipboard (Win+V)”. When it is off, Win+V opens the regular Windows clipboard.
+- “Open separate pop-ups” is now called “Open windows apart from the bar” and sits just below “Place on the screen”.
+- A light strip no longer appears between the heading and the first row when you expand a section in settings.
+
 ## 1.3.1
 
 <!-- ru -->

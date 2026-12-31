@@ -33,6 +33,7 @@ pub struct Pasting {
 /// On the pointer, on its way into another program.
 pub struct Taking {
     id: u64,
+    pub signal: std::sync::Arc<take::Signal>,
     /// What hangs on the pointer, and how large.
     look: Rc<Bitmap>,
     pub size: (f32, f32),
@@ -673,6 +674,7 @@ impl App {
         });
         let Ok(bgra) = drawn else { return };
         win::capture(None);
+        self.clear_file_hover(None);
         // Back to the program the user came from, which is often where it goes.
         self.close(true);
         // It is on the pointer now, and no longer in the pill.
@@ -681,17 +683,21 @@ impl App {
             self.stop_flight();
             self.dirty |= topic::PILL;
         }
-        self.taking = Some(Taking { id, look: Bitmap::new(pw, ph, bgra), size: (w, h), face, at: self.pointer(), when: Instant::now(), speed: 0.0, lean: 0.0 });
+        let signal = std::sync::Arc::new(take::Signal::default());
+        self.taking = Some(Taking { id, signal: signal.clone(), look: Bitmap::new(pw, ph, bgra), size: (w, h), face, at: self.pointer(), when: Instant::now(), speed: 0.0, lean: 0.0 });
         self.aside();
         self.hang();
-        if self.run.hands_off || !take::start(&self.link, load) {
+        if self.run.hands_off || !take::start(&self.link, load, signal) {
             self.taken(false);
         }
     }
     /// The pointer goes somewhere with it.
     pub fn drag_on(&mut self) {
         let (at, calm) = (self.pointer(), self.motion.flight().is_zero());
-        let Some(t) = self.taking.as_mut().filter(|t| t.at != at) else { return };
+        let Some(t) = self.taking.as_mut() else { return };
+        if !self.run.hands_off && !t.signal.active() { return self.clear_file_hover(None); }
+        // The first sample can already be resting on the destination icon.
+        if t.at == at { return self.hover_taking(); }
         let secs = t.when.elapsed().as_secs_f32().max(0.001);
         // Smoothed over some 50 ms, because single steps of a mouse say little.
         t.speed += ((at.0 - t.at.0) as f32 / secs - t.speed) * (secs / 0.05).min(1.0);
@@ -707,6 +713,7 @@ impl App {
             self.aside();
         }
         self.hang();
+        self.hover_taking();
     }
     /// The pointer has stopped.
     pub fn level(&mut self) {
@@ -723,8 +730,12 @@ impl App {
     }
     /// It was let go of, over a program that took it or not.
     pub fn taken(&mut self, yes: bool) {
-        let Some(t) = self.taking.take() else { return };
+        if self.taking.is_none() { return; }
         self.cancel(Tick::Level);
+        self.cancel(Tick::Reveal);
+        // Unhighlight while previews and tip timers are still suppressed.
+        self.clear_file_hover(None);
+        let Some(t) = self.taking.take() else { return };
         let shot = self.st.shot.filter(|s| s.id == t.id);
         // A screenshot nobody wanted returns to the pill.
         let back = t.face.filter(|_| shot.is_some() && !yes && !self.motion.flight().is_zero());
@@ -741,5 +752,19 @@ impl App {
             }
         }
         self.aside();
+    }
+    #[cfg(test)]
+    pub(crate) fn test_take(&mut self, id: u64, face: Option<Rc<Bitmap>>) {
+        self.taking = Some(Taking {
+            id,
+            signal: Default::default(),
+            look: Bitmap::new(10, 10, vec![0; 400]),
+            size: (10.0, 10.0),
+            face,
+            at: self.pointer(),
+            when: Instant::now(),
+            speed: 0.0,
+            lean: 0.0,
+        });
     }
 }

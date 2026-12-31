@@ -554,13 +554,13 @@ fn open_card_band(out: &Out) -> Option<(f32, f32, f32)> {
     Some((y1, y2, card.y))
 }
 
-fn list_change(old: &[(u8, f32)], new: &[(u8, f32)], fold_rim: bool) -> Option<(f32, f32, f32, bool)> {
+fn list_change(old: &[(u8, f32)], new: &[(u8, f32)]) -> Option<(f32, f32, f32, bool)> {
     let (was, seam) = views::seam(old, new)?;
     let at = new.iter().position(|&(id, y)| id % 2 == 0 && y == seam)?;
     let (id, start) = *new.get(at.checked_sub(1)?)?;
     if old.get(at - 1) != Some(&(id, start)) { return None; }
     // Carry the bottom rim with the fold so the sides stay straight almost to the cut (radius 15, note ends at 52 of 62).
-    let rim = if id == 3 && fold_rim { 10.0 } else { 0.0 };
+    let rim = if id == 3 { 10.0 } else { 0.0 };
     Some((start - rim, was - rim, seam - rim, id == 3))
 }
 
@@ -674,6 +674,7 @@ fn opening_a_fold_scrolls_smoothly_and_closing_only_clamps() -> Result<()> {
         let body = desk.page.body.as_ref().unwrap();
         let &(_, hy, ey) = desk.page.out.folds.iter().find(|&&(k, _, _)| k == "more").unwrap();
         assert!(body.split.is_some(), "fold open must split and scroll as one movement");
+        assert!(body.hover.visual.Size()?.Y >= ey * scale, "hover must reach the last row at scale {scale}");
         assert!(body.scroll > 0.0, "narrow 800x600 scale={scale}: expected scroll");
         assert!(hy >= body.scroll, "header must stay visible");
         assert!(ey + settings::LIST_BOTTOM <= body.scroll + body.area.h + 0.5);
@@ -793,15 +794,11 @@ fn nested_rows_and_folds_have_independent_reversible_edges() {
     let open = [(1, 120.0), (2, 120.0), (3, 194.0), (4, 330.0)];
     let both = [(1, 120.0), (2, 175.0), (3, 249.0), (4, 385.0)];
     for (a, b, expected) in [(closed, open, (184.0, 184.0, 320.0, true)), (open, both, (120.0, 120.0, 175.0, false))] {
-        assert_eq!(list_change(&a, &b, true), Some(expected));
+        assert_eq!(list_change(&a, &b), Some(expected));
         let (start, from, to, fold) = expected;
-        assert_eq!(list_change(&b, &a, true), Some((start, to, from, fold)));
-        assert_eq!(list_change(&a, &a, true), None);
+        assert_eq!(list_change(&b, &a), Some((start, to, from, fold)));
+        assert_eq!(list_change(&a, &a), None);
     }
-    // The fold header already has its complete rim. Both cuts fall in the
-    // tile margins, so reversing the fold carries only the rows beneath it.
-    assert_eq!(list_change(&closed, &open, false), Some((194.0, 194.0, 330.0, true)));
-    assert_eq!(list_change(&open, &closed, false), Some((194.0, 330.0, 194.0, true)));
 }
 
 #[test]
@@ -1059,10 +1056,16 @@ fn card_split_animates_colors_and_games_with_skins_scrolling_and_reversals() -> 
         let body = desk.page.body.as_ref().unwrap();
         let split = body.split.as_ref().expect("tile fold uses the existing moving seam");
         assert!(split.fold && split.card.is_none() && body.bare_band.is_none());
+        let header = body.out.spots.iter().find(|s| matches!(s.act, Act::FoldSetting(..))).unwrap();
+        assert_eq!(split.start, ((header.r.bottom() - 10.0) * split.scale).round());
+        assert!(body.hover.visual.Size()?.Y >= split.was.max(split.seam));
         assert_eq!(body.out.fold_arrow.unwrap().1, open);
     }
+    let scale = desk.page.body.as_ref().unwrap().split.as_ref().unwrap().scale;
     desk.tick(Instant::now() + Duration::from_secs(5));
-    assert!(desk.page.body.as_ref().unwrap().split.is_none());
+    let body = desk.page.body.as_ref().unwrap();
+    assert!(body.split.is_none());
+    assert_eq!(body.hover.visual.Size()?.Y, body.total * scale);
     Ok(())
 }
 
@@ -1143,6 +1146,17 @@ impl Body {
         Ok(Body { clip, scroller, strips: BTreeMap::new(), rest_strips: BTreeMap::new(), bare_band: None, split: None, arrow: None, hover, ring: None, focus: None, caret: None, thumb, area, total, ring_scroll: 0.0, scroll: 0.0, out: Out::default(), chips: HashMap::new(), landing: None, leaving_pin: None, pal: cx.pal(), skin: None, moving: Moving::default(), turned: false, held: None, raised: None, wide: false, gone: vec![] })
     }
 
+    // ShapeVisual clips its own geometry. A split reuses the old list, whose
+    // height otherwise leaves just a sliver of hover below the fold header.
+    fn size_row_frames(&self, height: f32) -> Result<()> {
+        for frame in [Some(&self.hover), self.focus.as_ref()].into_iter().flatten() {
+            let mut size = frame.visual.Size()?;
+            size.Y = height;
+            frame.visual.SetSize(size)?;
+        }
+        Ok(())
+    }
+
     fn part(&mut self, cx: &Cx, glass: &Glass, change: (f32, f32, f32, bool), card: Option<CardSplit>, total: f32) -> Result<()> {
         self.join()?;
         let k = cx.scale;
@@ -1212,6 +1226,8 @@ impl Body {
         self.moving.lift(k, &self.scroller, &outgoing, start, was)?;
         let old_limit = self.limit();
         let old_height = self.thumb.visual.Size()?.Y;
+        // Leave room for both destinations while the pointer follows a moving row.
+        self.size_row_frames(self.total.max(total) * k)?;
         self.total = total;
         if let Some(sc) = split_card.as_mut() {
             if self.limit() > 0.0 {
@@ -1240,6 +1256,7 @@ impl Body {
 
     fn join(&mut self) -> Result<()> {
         let Some(s) = self.split.take() else { return Ok(()) };
+        self.size_row_frames(self.total * s.scale)?;
         let kids = self.scroller.Children()?;
         for v in [s.outgoing, s.incoming, s.lower] {
             kids.Remove(&v)?;
@@ -3213,8 +3230,7 @@ impl Page {
         };
         if let (Some(b), Some((area, total))) = (&mut self.body, out.body) {
             if !swap && b.area == area && b.total != total && matches!(w, What::Settings(_)) {
-                let fold_rim = out.skin.as_ref().is_none_or(|s| s.rows != crate::skin::Rows::Tiles);
-                let change = list_change(&self.out.sections, &out.sections, fold_rim);
+                let change = list_change(&self.out.sections, &out.sections);
                 if let Some(change) = change.filter(|_| grows.is_some() && cx.st.gentle && !cx.motion.reduced && out.found.is_none()) {
                     let card = card_change(&self.out.cards, &out.cards, change);
                     b.part(cx, glass, change, card, total)?;
@@ -4063,7 +4079,7 @@ impl Page {
             f.squeeze(by, on)?;
         }
         let time = cx.motion.bloom();
-        let Some(((x, y), (r, q))) = at.zip(self.spot(p).filter(|s| !self.grows(cx, s)).and_then(|s| Some((s.r, s.glow?)))).filter(|_| !time.is_zero()) else { return Ok(()) };
+        let Some(((x, y), (r, q))) = at.zip(self.spot(p).filter(|s| !self.grows(cx, s)).and_then(|s| Some((s.hover_rect(), s.glow?)))).filter(|_| !time.is_zero()) else { return Ok(()) };
         let (r, q) = if matches!(p, Place::Chrome(_)) { self.light(cx, r, q) } else { (r, q) };
         let c = cx.pal().glow;
         let light = c.alpha((c.a * 3.2).min(0.5));
@@ -4179,6 +4195,10 @@ impl Page {
             Place::Body(i) => self.body.as_ref()?.out.spots.get(i),
         }
     }
+    #[cfg(test)]
+    pub(crate) fn body_hover_rect(&self) -> Option<Rect> {
+        self.body.as_ref().and_then(|b| b.hover.at())
+    }
     /// Where a spot is on the page, scrolling included.
     pub fn place(&self, p: Place) -> Option<Rect> {
         let r = self.spot(p)?.r;
@@ -4194,10 +4214,10 @@ impl Page {
     }
     /// All places in reading order: what is above the scrolled part, the part itself, the rest.
     pub fn order(&self) -> Vec<Place> {
-        let chrome = (0..self.out.spots.len()).map(Place::Chrome);
+        let chrome = (0..self.out.spots.len()).filter(|&i| !self.out.spots[i].tip_only()).map(Place::Chrome);
         let Some(b) = &self.body else { return chrome.collect() };
         let (top, bottom): (Vec<_>, Vec<_>) = chrome.partition(|p| self.nav_spot(*p) || matches!(p, Place::Chrome(i) if self.out.spots[*i].r.y < b.area.y));
-        top.into_iter().chain((0..b.out.spots.len()).map(Place::Body)).chain(bottom).collect()
+        top.into_iter().chain((0..b.out.spots.len()).filter(|&i| !b.out.spots[i].tip_only()).map(Place::Body)).chain(bottom).collect()
     }
     /// The place of a field's text on the page and the size of its letters.
     pub fn edit(&self, f: Field) -> Option<(Rect, f32)> {
@@ -4231,7 +4251,8 @@ impl Page {
                 return None;
             }
             let q = p.hover_radius(&s.act, s.glow)?;
-            let (r, q) = if matches!(p, Place::Chrome(_)) { self.light(cx, s.r, q) } else { (s.r, q) };
+            let hr = s.hover_rect();
+            let (r, q) = if matches!(p, Place::Chrome(_)) { self.light(cx, hr, q) } else { (hr, q) };
             Some((p, r, q))
         }));
         let active = nav_place.is_some() || glow.is_some();
@@ -4388,9 +4409,9 @@ impl Page {
             }
             nav.focus.hide(Duration::ZERO)?;
         }
-        let Some((p, r, q)) = p.and_then(|p| self.spot(p).map(|s| (p, s.r, s.glow.unwrap_or(10.0)))) else { return Ok(()) };
+        let Some((p, r, hr, q)) = p.and_then(|p| self.spot(p).map(|s| (p, s.r, s.hover_rect(), s.glow.unwrap_or(10.0)))) else { return Ok(()) };
         let k = cx.scale;
-        let q = self.corner(cx, r, q);
+        let q = self.corner(cx, hr, q);
         let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (2.0 * k).round(), cx.pal().text);
         match p {
             Place::Chrome(_) => {
@@ -4399,7 +4420,7 @@ impl Page {
                     self.root.Children()?.InsertAtTop(&f.visual)?;
                     self.focus = Some(f);
                 }
-                self.focus.as_ref().unwrap().go(px(r, k), q, None, Duration::ZERO)
+                self.focus.as_ref().unwrap().go(px(hr, k), q, None, Duration::ZERO)
             }
             Place::Body(_) => {
                 let scrolled = {
@@ -4409,7 +4430,7 @@ impl Page {
                         b.scroller.Children()?.InsertAtTop(&f.visual)?;
                         b.focus = Some(f);
                     }
-                    b.focus.as_ref().unwrap().go(px(r, k), q, None, Duration::ZERO)?;
+                    b.focus.as_ref().unwrap().go(px(hr, k), q, None, Duration::ZERO)?;
                     if scroll {
                         let before = b.scroll;
                         b.show(cx, w, r)?;
@@ -4600,6 +4621,7 @@ impl Page {
 
 pub struct Surface {
     pub what: What,
+    pub row_tip: bool,
     /// Only set on a released Start card while it is in Overlay::leaving.
     pub melting_pin: Option<String>,
     /// Source centre in overlay pixels, independent of the popup's final bounds.
@@ -4644,7 +4666,7 @@ impl Surface {
         glass.set_insets((head.0 * cx.base).round(), (head.1 * cx.base).round());
         let zoom = Self::zoom(cx, what);
         let inner = cx.inside(zoom).with_pal(pal);
-        let mut s = Surface { head, popup_origin: None, melting_pin: None, host: None, beside: false, neck: (0.0, 0.0), pal, what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(&inner, &glass)?, glass, old: vec![], rect: r, zoom };
+        let mut s = Surface { head, row_tip: false, popup_origin: None, melting_pin: None, host: None, beside: false, neck: (0.0, 0.0), pal, what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(&inner, &glass)?, glass, old: vec![], rect: r, zoom };
         if matches!(what, What::Settings(_)) {
             s.page.nav = Some(Navigation::new(cx, style, overlay, &s.page.above)?);
         }
@@ -4768,7 +4790,10 @@ impl Surface {
         let key = views::key(cx.st, what);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
-        if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
+        if self.row_tip {
+            // Only the words change while the hint follows the pointer.
+            change = views::Change::InPlace;
+        } else if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
             change = views::Change::Page;
         }
         self.what = what.clone();
@@ -4832,6 +4857,7 @@ impl Surface {
         } else if !sized && !other && !pal_changed && dirty == views::topic::MARKS && *what == What::Island(Island::Apps) && !self.page.chrome.stale() {
             self.page.update_marks(inner)?;
         } else if sized || other || pal_changed || dirty & views::topics(what) != 0 {
+            if self.row_tip { self.key = key; }
             self.page.grows = spring.filter(|_| !other && self.glass.visible()).map(|_| self.shape(cx, r).rect.h);
             self.page.paint(inner, &self.glass, what, r, false)?;
         }

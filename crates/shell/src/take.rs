@@ -3,7 +3,10 @@
 //! can move the picture: Windows itself draws one only over programs that ask for it.
 use crate::jobs::{Link, Msg};
 use smooth_platform::util::{cursor, thread};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    Arc,
+};
 use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -15,7 +18,7 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON,
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, PostThreadMessageW, SM_SWAPBUTTON, WM_KEYDOWN};
 
 /// What is being dragged.
 pub enum Load {
@@ -26,18 +29,53 @@ pub enum Load {
 /// One of ours is under way, so our own windows do not want it.
 pub static OURS: AtomicBool = AtomicBool::new(false);
 
+// DoDragDrop may still be waiting for a target after the button was released.
+pub fn held() -> bool {
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(button.0 as i32) < 0
+    }
+}
+
+#[derive(Default)]
+pub struct Signal {
+    thread: AtomicU32,
+    cancelled: AtomicBool,
+}
+
+impl Signal {
+    pub fn active(&self) -> bool {
+        OURS.load(Relaxed) && !self.cancelled.load(Relaxed) && held()
+    }
+
+    pub fn cancel(&self) {
+        if self.cancelled.swap(true, Relaxed) { return; }
+        let tid = self.thread.load(Relaxed);
+        if tid != 0 {
+            // Wake only our OLE loop. A WM_NULL need not cause QueryContinueDrag.
+            unsafe { let _ = PostThreadMessageW(tid, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(1)); }
+        }
+    }
+}
+
+fn should_continue(esc: bool, async_esc: bool, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+    // With the buttons swapped, these are swapped too.
+    if esc || async_esc || keys.contains(MK_RBUTTON) || keys.contains(MK_MBUTTON) {
+        DRAGDROP_S_CANCEL
+    } else if !keys.contains(MK_LBUTTON) {
+        DRAGDROP_S_DROP
+    } else {
+        S_OK
+    }
+}
+
 #[implement(IDropSource)]
-struct Source;
+struct Source(Arc<Signal>);
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, esc: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        // With the buttons swapped, these are swapped too.
-        if esc.as_bool() || keys.contains(MK_RBUTTON) || keys.contains(MK_MBUTTON) {
-            DRAGDROP_S_CANCEL
-        } else if !keys.contains(MK_LBUTTON) {
-            DRAGDROP_S_DROP
-        } else {
-            S_OK
-        }
+        // Raised windows take keyboard focus away from our drag thread, so poll Escape directly too.
+        let cancelled = self.0.cancelled.load(Relaxed) || smooth_platform::util::pressed(VK_ESCAPE);
+        should_continue(esc.as_bool(), cancelled, keys)
     }
     fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
         DRAGDROP_S_USEDEFAULTCURSORS
@@ -45,18 +83,20 @@ impl IDropSource_Impl for Source_Impl {
 }
 
 /// Begin, while the button is down. The answer is `Msg::Taken`; `false` if there will be none.
-pub fn start(link: &Link, load: Load) -> bool {
+pub fn start(link: &Link, load: Load, signal: Arc<Signal>) -> bool {
     let link = link.clone();
     let ui = unsafe { GetCurrentThreadId() };
     OURS.store(true, Relaxed);
-    let eyes = link.clone();
+    // Discard any Escape tap from before this drag.
+    smooth_platform::util::pressed(VK_ESCAPE);
     let run = move || unsafe {
         let ole = OleInitialize(None);
         let me = GetCurrentThreadId();
         // The button went down in one of our windows. Sharing the state of the input with that
         // thread lets this one take over the pointer.
         let shared = AttachThreadInput(me, ui, true).as_bool();
-        let done = drag(&load);
+        let done = drag(&load, &link, &signal);
+        signal.thread.store(0, Relaxed);
         if shared {
             let _ = AttachThreadInput(me, ui, false);
         }
@@ -67,9 +107,7 @@ pub fn start(link: &Link, load: Load) -> bool {
         }
     };
     let ok = std::thread::Builder::new().name("drag".into()).spawn(run).is_ok();
-    if ok {
-        thread("pointer", move || watch(&eyes));
-    } else {
+    if !ok {
         OURS.store(false, Relaxed);
     }
     ok
@@ -77,11 +115,22 @@ pub fn start(link: &Link, load: Load) -> bool {
 
 /// Tell about the pointer once in every picture on the screen, for as long as something is dragged.
 /// The loop of Windows speaks up only over programs that take such things.
-fn watch(link: &Link) {
+fn watch(link: &Link, signal: &Signal) {
     let mut was = None;
-    while OURS.load(Relaxed) {
+    loop {
         if unsafe { DwmFlush() }.is_err() {
             std::thread::sleep(Duration::from_millis(8));
+        }
+        // A second drag can start before this frame ends. Never follow it.
+        if signal.thread.load(Relaxed) == 0 { break; }
+        if smooth_platform::util::pressed(VK_ESCAPE) {
+            signal.cancel();
+            break;
+        }
+        if !signal.active() {
+            // A slow drop target can keep DoDragDrop busy after button-up.
+            link.send(Msg::Dragged);
+            break;
         }
         let at = Some(cursor());
         if at != was {
@@ -91,17 +140,20 @@ fn watch(link: &Link) {
     }
 }
 
-unsafe fn drag(load: &Load) -> Result<bool> {
+unsafe fn drag(load: &Load, link: &Link, signal: &Arc<Signal>) -> Result<bool> {
     unsafe {
         let data = match load {
             Load::Files(f) => files(f)?,
             Load::Text(t) => text(t)?,
         };
-        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
-        if GetAsyncKeyState(button.0 as i32) >= 0 {
+        if !signal.active() {
             return Ok(false);
         }
-        let source: IDropSource = Source.into();
+        let source: IDropSource = Source(signal.clone()).into();
+        signal.thread.store(GetCurrentThreadId(), Relaxed);
+        let (eyes, watch_signal) = (link.clone(), signal.clone());
+        thread("pointer", move || watch(&eyes, &watch_signal));
+        if !signal.active() { return Ok(false); }
         let mut effect = DROPEFFECT_NONE;
         // Only ever a copy: the picture belongs to the stash, and what was copied stays where it is.
         let r = DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect);
@@ -140,4 +192,20 @@ unsafe fn text(t: &str) -> Result<IDataObject> {
         data.SetData(&format, &medium, true)?;
         Ok(data)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn query_continue_cancels_on_async_escape_and_keeps_drag_while_button_held() {
+    let signal = Arc::new(Signal::default());
+    let source: IDropSource = Source(signal.clone()).into();
+    signal.cancel();
+    assert_eq!(unsafe { source.QueryContinueDrag(false, MK_LBUTTON) }, DRAGDROP_S_CANCEL);
+    assert_eq!(unsafe { source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)) }, DRAGDROP_S_CANCEL);
+    assert_eq!(should_continue(false, false, MK_LBUTTON), S_OK);
+    assert_eq!(should_continue(false, true, MK_LBUTTON), DRAGDROP_S_CANCEL);
+    assert_eq!(should_continue(true, false, MK_LBUTTON), DRAGDROP_S_CANCEL);
+    assert_eq!(should_continue(false, false, MK_LBUTTON | MK_RBUTTON), DRAGDROP_S_CANCEL);
+    assert_eq!(should_continue(false, false, MK_LBUTTON | MK_MBUTTON), DRAGDROP_S_CANCEL);
+    assert_eq!(should_continue(false, false, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_DROP);
 }

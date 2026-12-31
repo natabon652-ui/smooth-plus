@@ -7,11 +7,11 @@ General|Step aside for games|games.step_aside
 General|In full-screen games|games.fullscreen
 General|How long to hold|games.hold
 Bar|Place on the screen|bar.edge
+Bar|Open windows apart from the bar|bar.floating_panels
 Bar|Size of the bar|bar.scale
 Bar|Space between the islands|bar.gap
 Bar|Automatically hide the bar|bar.hide
 Bar|Keep windows clear of the bar|bar.reserve_space
-Bar|Open separate pop-ups|bar.floating_panels
 Islands|In the middle of the screen|bar.centre
 Islands|Order on the bar|bar.order
 Islands|Clock and status|bar.hidden
@@ -89,7 +89,7 @@ Search|Restore all items|search.start_menu_hidden
 Windows|App sets|sets
 Windows|Shortcut|sets
 Windows|Add an app|sets
-Clipboard|Remember what I copy|feeds.clipboard
+Clipboard|Own clipboard (Win+V)|feeds.clipboard
 Clipboard|Win+V|general.clips_key
 Clipboard|Skip keys and tokens|feeds.skip_secrets
 Alerts|Show a screenshot preview|alerts.shots

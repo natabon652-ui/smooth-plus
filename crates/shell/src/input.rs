@@ -4,7 +4,7 @@ use crate::app::{App, Tick};
 use crate::overlay::{Cargo, Panel, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke};
-use crate::ui::Role;
+use crate::ui::{Role, Spot};
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev};
@@ -79,11 +79,23 @@ const WINDOW_DRAG: f32 = 14.0;
 const NOTCH: f32 = 92.0;
 
 impl App {
-    fn index(&self, win: isize) -> Option<usize> {
+    pub(crate) fn index(&self, win: isize) -> Option<usize> {
         self.screens.iter().position(|s| s.input == win || s.settings_hwnd == win)
     }
 
     pub fn input(&mut self, mut e: Ev) {
+        if let Some(t) = &self.taking {
+            match e {
+                Ev::Key(k) if k == VK_ESCAPE.0 => t.signal.cancel(),
+                // If capture was lost and the release came here, OLE cannot safely drop it.
+                Ev::Release(_, Button::Left, ..) if !self.run.hands_off && !crate::take::held() => {
+                    t.signal.cancel();
+                    self.clear_file_hover(None);
+                }
+                _ => {}
+            }
+            return;
+        }
         // Only the settings use window-local coordinates. Bar events already
         // use the owning overlay's pixels.
         if let Ev::Move(h, x, y) | Ev::Press(h, _, x, y) | Ev::Release(h, _, x, y) | Ev::Wheel(h, _, x, y) = &mut e {
@@ -422,7 +434,9 @@ impl App {
             }
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
-        win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
+        if self.taking.is_none() {
+            win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
+        }
         // Pointing chooses in the switcher only after the cursor has moved.
         if let (Some(What::Switcher), Some(Act::Window(w))) = (self.panel(), spot.as_ref().map(|s| &s.act)) {
             if self.switch_cursor.is_none() {
@@ -432,8 +446,8 @@ impl App {
                 }
             }
         }
-        if !self.screens[n].drops.active() {
-            self.previews(hit, spot.map(|s| (s.act, s.tip)));
+        if !self.screens[n].drops.active() && self.taking.is_none() {
+            self.previews(hit, spot);
         }
         self.sync_toast_hold();
     }
@@ -443,16 +457,18 @@ impl App {
     }
 
     /// Tooltips, and pictures of an app's windows when pointing at it.
-    fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
-        if matches!(hit, Some((_, Slot::Desk, _)))
+    fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<Spot>) {
+        let rows = spot.as_ref().is_some_and(Spot::tip_only) && self.shown.tip.as_ref().is_some_and(|p| p.row_tip.is_some());
+        let settings = matches!(hit, Some((_, Slot::Desk, _)))
             && self.shown.tip.as_ref().is_some_and(|p| p.what.is_settings_tip())
-            && spot.as_ref().and_then(|s| s.1.as_ref()).is_some_and(|t| !t.is_empty())
-        {
+            && spot.as_ref().and_then(|s| s.tip.as_ref()).is_some_and(|t| !t.is_empty());
+        if rows || settings {
             self.cancel(Tick::Tip);
             self.show_tip();
             return;
         }
         self.hide_tip();
+        let spot = spot.map(|s| (s.act, s.tip));
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
         let rest = if calling { 1000 } else { 450 };
@@ -485,12 +501,12 @@ impl App {
     fn hide_tip(&mut self) {
         self.cancel(Tick::Tip);
         if let Some(tip) = self.shown.tip.take() {
-            let desk = self.shown.desk.as_ref().is_some_and(|p| p.monitor == tip.monitor);
-            self.dirty |= if desk { topic::SETTINGS_TIP } else { topic::VIEW };
+            self.dirty |= if tip.what.is_settings_tip() { topic::SETTINGS_TIP } else { topic::VIEW };
         }
     }
     /// The pointer has rested on something long enough.
     pub fn show_tip(&mut self) {
+        if self.taking.is_some() { return; }
         let Some((win, slot, Some(place))) = self.hover else { return };
         let Some(n) = self.index(win) else { return };
         if !matches!(self.grab, Grab::None) || self.shown.menu.is_some() {
@@ -515,6 +531,7 @@ impl App {
         if matches!(slot, Slot::Bar(_)) && !self.inside_popup(slot) && !self.st.cfg.bar.labels {
             return;
         }
+        let row_tip = self.screens[n].surface(slot).filter(|_| s.tip_only()).map(|f| f.full(f.rect));
         if let Some(t) = s.tip.filter(|t| !t.is_empty()) {
             self.clear_app_volume();
             if self.soft && !self.inside_popup(slot) {
@@ -541,7 +558,7 @@ impl App {
             } else {
                 What::Tip(t)
             };
-            self.shown.tip = Some(Panel::new(what, mon, r));
+            self.shown.tip = Some(Panel { row_tip, ..Panel::new(what, mon, r) });
             self.dirty |= if slot == Slot::Desk { topic::SETTINGS_TIP } else { topic::VIEW };
         }
     }
@@ -648,6 +665,7 @@ impl App {
             }
             return;
         };
+        if spot.tip_only() { return; }
         let place = place.unwrap();
         // A tray right-click hands focus over on release, after the click is confirmed.
         if button != Button::Right || !matches!(spot.alt, Act::TrayMenu(_)) {
@@ -2195,25 +2213,87 @@ impl App {
         }
     }
 
-    // Dragging from other programs.
+    // Dragging from other programs, and hovering icons with our own items.
+
+    pub(crate) fn set_file_hover(&mut self, icon: Option<(isize, String)>) {
+        if self.file_hover.icon != icon {
+            self.cancel(Tick::FileHover);
+            self.file_hover.icon = icon;
+            if self.file_hover.icon.is_some() {
+                self.after(Tick::FileHover, 600);
+            }
+        }
+    }
+
+    pub(crate) fn clear_file_hover(&mut self, win: Option<isize>) {
+        if self.file_hover.icon.as_ref().is_some_and(|a| win.is_none_or(|h| a.0 == h)) {
+            self.file_hover.icon = None;
+            self.cancel(Tick::FileHover);
+        }
+        if let Some((p_win, ..)) = self.pointer {
+            if win.is_none_or(|h| p_win == h) {
+                if let Some(n) = self.index(p_win) {
+                    self.point(n, None);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn still_taking(&self) -> bool {
+        self.taking.as_ref().is_some_and(|t| self.run.hands_off || t.signal.active())
+    }
+
+    pub(crate) fn hover_taking(&mut self) {
+        if self.taking.is_none() || !matches!(self.grab, Grab::None) {
+            return;
+        }
+        if !self.still_taking() {
+            return self.clear_file_hover(None);
+        }
+        let at = self.pointer();
+        self.last = at;
+        let Some(n) = screen_index_at(self.screens.iter().map(|s| (s.m.x, s.m.y, s.m.w, s.m.h)), at) else {
+            self.clear_file_hover(None);
+            return;
+        };
+        let screen = &self.screens[n];
+        let covered = self.covered.contains(&screen.m.id);
+        if covered {
+            self.clear_file_hover(None);
+            return;
+        }
+        let h = screen.input;
+        let win_at = if self.run.hands_off { Some(h) } else { win::window_at(at.0, at.1) };
+        if screen.side != Side::Here {
+            if can_reveal_under_drag(screen.side, covered, self.at_edge(screen), h, win_at, win::is_topmost) {
+                self.at_the_edge(n);
+            }
+            self.clear_file_hover(None);
+            return;
+        }
+        if win_at != Some(h) {
+            self.clear_file_hover(None);
+            return;
+        }
+        let local = screen.point(at.0 - screen.m.x, at.1 - screen.m.y);
+        let hit = screen.hit(&self.st, local.0, local.1);
+        let icon = self.file_icon(n, hit).map(|id| (h, id));
+        self.point(n, icon.is_some().then_some(local));
+        self.set_file_hover(icon);
+    }
 
     pub fn dragged(&mut self, h: isize, at: Option<(i32, i32)>) {
+        if self.taking.is_some() { return; }
         if at.is_none() {
             self.later(Tick::Unhover, 350);
         }
         let Some(n) = self.index(h) else { return };
         let screen = &self.screens[n];
         let Some((x, y)) = at.filter(|_| screen.drops.active() && !self.covered.contains(&screen.m.id)) else {
-            if self.file_hover.icon.as_ref().is_some_and(|a| a.0 == h) {
-                self.file_hover.icon = None;
-                self.cancel(Tick::FileHover);
-            }
-            if self.pointer.is_some_and(|p| p.0 == h) {
-                self.point(n, None);
-            }
+            self.clear_file_hover(Some(h));
             return;
         };
-        if !matches!(self.grab, Grab::None) || self.taking.is_some() {
+        if !matches!(self.grab, Grab::None) {
             return;
         }
         let local = screen.point(x - screen.m.x, y - screen.m.y);
@@ -2234,13 +2314,7 @@ impl App {
         let icon = if regular { self.file_icon(n, hit).map(|id| (h, id)) } else { None };
         let folder = regular && matches!(hit, Some((Slot::Bar(Island::Folder), _))) && self.is_island(n, Slot::Bar(Island::Folder));
         self.point(n, (icon.is_some() || folder).then_some(local));
-        if self.file_hover.icon != icon {
-            self.cancel(Tick::FileHover);
-            self.file_hover.icon = icon;
-            if self.file_hover.icon.is_some() {
-                self.after(Tick::FileHover, 600);
-            }
-        }
+        self.set_file_hover(icon);
     }
 
     fn file_icon(&self, n: usize, hit: Option<(Slot, Option<Place>)>) -> Option<String> {
@@ -2253,18 +2327,29 @@ impl App {
         let Some((h, id)) = &self.file_hover.icon else { return };
         let Some(n) = self.index(*h) else { return };
         let s = &self.screens[n];
-        if !s.drops.regular_files() || self.covered.contains(&s.m.id) || !matches!(self.grab, Grab::None) {
+        let ours = self.still_taking();
+        if self.taking.is_some() && !ours {
+            return self.clear_file_hover(None);
+        }
+        if !can_raise_under_drag(s.drops.regular_files(), ours, self.covered.contains(&s.m.id), !matches!(self.grab, Grab::None)) {
             return;
         }
         // The layout can change under a stationary pointer during the 600 ms wait.
         let (x, y) = self.pointer();
+        if !self.run.hands_off && ours && win::window_at(x, y) != Some(*h) {
+            return self.clear_file_hover(None);
+        }
         let (x, y) = s.point(x - s.m.x, y - s.m.y);
         if self.file_icon(n, s.hit(&self.st, x, y)).as_ref() != Some(id) {
+            if ours { self.hover_taking(); }
             return;
         }
         let windows: Vec<_> = self.st.windows_on(id, s.m.id).iter().map(|w| w.hwnd).collect();
         if let Some(w) = self.file_hover.window(&windows, self.st.active) {
             wins::activate(w);
+            if ours {
+                self.raise_overlays(w);
+            }
         }
     }
     /// Asked for by a screen reader.
@@ -2328,6 +2413,25 @@ fn wheel_steps(turned: &mut i32, target: &mut Option<String>, now: Option<&str>,
 
 fn can_drag_island(locked: bool, panel_open: bool, side: Side) -> bool {
     !locked && !panel_open && side == Side::Here
+}
+
+fn screen_index_at(mut bounds: impl Iterator<Item = (i32, i32, i32, i32)>, (x, y): (i32, i32)) -> Option<usize> {
+    bounds.position(|(mx, my, mw, mh)| (mx..mx + mw).contains(&x) && (my..my + mh).contains(&y))
+}
+
+fn can_reveal_under_drag(
+    side: Side,
+    covered: bool,
+    at_edge: bool,
+    input: isize,
+    win_at: Option<isize>,
+    topmost: impl FnOnce(isize) -> bool,
+) -> bool {
+    side != Side::Here && !covered && at_edge && (win_at == Some(input) || !win_at.is_some_and(topmost))
+}
+
+fn can_raise_under_drag(regular_files: bool, taking_active: bool, covered: bool, grabbing: bool) -> bool {
+    (regular_files || taking_active) && !covered && !grabbing
 }
 
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
@@ -2395,5 +2499,32 @@ mod tests {
         assert!(!can_drag_island(false, true, Side::Here));
         assert!(!can_drag_island(false, false, Side::Pill));
         assert!(!can_drag_island(false, false, Side::Gone));
+    }
+
+    #[test]
+    fn taking_drag_helpers_respect_monitors_edges_coverage_and_occlusion() {
+        let screens = [(-2560, -180, 2560, 1440), (0, 0, 1920, 1080)];
+        assert_eq!(screen_index_at(screens.into_iter(), (-10, 20)), Some(0));
+        assert_eq!(screen_index_at(screens.into_iter(), (0, 0)), Some(1));
+        assert_eq!(screen_index_at(screens.into_iter(), (1919, 1079)), Some(1));
+        assert_eq!(screen_index_at(screens.into_iter(), (1920, 100)), None);
+
+        // Auto-hidden bars reveal at the edge unless covered or occluded by another topmost window.
+        for side in [Side::Panel, Side::Pill, Side::Gone] {
+            assert!(can_reveal_under_drag(side, false, true, 17, Some(17), |_| true));
+            assert!(can_reveal_under_drag(side, false, true, 17, Some(99), |_| false));
+            assert!(can_reveal_under_drag(side, false, true, 17, None, |_| false));
+            assert!(!can_reveal_under_drag(side, false, true, 17, Some(99), |_| true));
+            assert!(!can_reveal_under_drag(side, true, true, 17, Some(17), |_| false));
+            assert!(!can_reveal_under_drag(side, false, false, 17, Some(17), |_| false));
+        }
+        assert!(!can_reveal_under_drag(Side::Here, false, true, 17, Some(17), |_| false));
+
+        // Foreign drags require regular files; our own drags allow text, pictures and files too.
+        assert!(can_raise_under_drag(true, false, false, false));
+        assert!(!can_raise_under_drag(false, false, false, false));
+        assert!(can_raise_under_drag(false, true, false, false));
+        assert!(!can_raise_under_drag(false, true, true, false));
+        assert!(!can_raise_under_drag(false, true, false, true));
     }
 }

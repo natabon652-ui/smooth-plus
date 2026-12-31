@@ -37,6 +37,8 @@ pub struct Panel {
     pub monitor: isize,
     /// What it belongs to: an island, a button, the point of a click.
     pub from: Rect,
+    /// Bounds of the panel whose passive rows share one moving hint.
+    pub row_tip: Option<Rect>,
     /// The island that is or is in, and the offset from its top left corner.
     pub on: Option<(Island, f32, f32)>,
     /// The island it has grown out of. That does not change while it is open.
@@ -46,7 +48,7 @@ pub struct Panel {
 }
 impl Panel {
     pub fn new(what: What, monitor: isize, from: Rect) -> Panel {
-        Panel { what, monitor, from, on: None, grows: None, hosts: None }
+        Panel { what, monitor, from, row_tip: None, on: None, grows: None, hosts: None }
     }
     /// Remember the island it belongs to, going by where the islands are now.
     pub fn hold(&mut self, places: impl IntoIterator<Item = (Island, Rect)>) {
@@ -211,6 +213,95 @@ pub enum Slot {
     Desk,
 }
 
+/// Display windows covering one screen, ordered bottom to top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WindowLayer {
+    Bar,
+    Popup,
+    Over,
+}
+
+const DISPLAY_LAYERS: [WindowLayer; 3] = [WindowLayer::Bar, WindowLayer::Popup, WindowLayer::Over];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceTarget {
+    Desk,
+    Layer(WindowLayer),
+}
+
+/// Which display window owns a floating popup or panel.
+/// Move additional popups off `WindowLayer::Bar` by listing them here.
+pub(crate) fn popup_layer(what: &What) -> WindowLayer {
+    match what {
+        What::Windows(_) => WindowLayer::Popup,
+        What::Menu(_) | What::Tip(_) | What::SettingsTip(..) | What::AppVolume => WindowLayer::Over,
+        _ => WindowLayer::Bar,
+    }
+}
+
+fn surface_target(what: &What, hosted: bool) -> SurfaceTarget {
+    if matches!(what, What::Settings(_)) {
+        SurfaceTarget::Desk
+    } else if hosted {
+        SurfaceTarget::Layer(WindowLayer::Bar)
+    } else {
+        SurfaceTarget::Layer(popup_layer(what))
+    }
+}
+
+fn surface_layer(s: &Surface) -> Option<WindowLayer> {
+    match surface_target(&s.what, s.hosts().is_some()) {
+        SurfaceTarget::Layer(layer) => Some(layer),
+        SurfaceTarget::Desk => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LayerState {
+    active: bool,
+    leaving: bool,
+    thumbs: bool,
+}
+impl LayerState {
+    fn any(self) -> bool {
+        self.active || self.leaving || self.thumbs
+    }
+}
+
+fn layer_window_visible(layer: WindowLayer, side: Side, hide_pending: bool, state: LayerState) -> bool {
+    match layer {
+        WindowLayer::Bar => side != Side::Gone || hide_pending || state.any(),
+        WindowLayer::Popup | WindowLayer::Over => state.any(),
+    }
+}
+
+fn tip_visible(what: &What, side: Side, desk_off: bool) -> bool {
+    if what.is_settings_tip() { !desk_off } else { side != Side::Gone }
+}
+
+fn raise_layers_order(layers: &win::Layers, side: Side, kept_off: bool, visible: [bool; 3]) -> Vec<isize> {
+    if side != Side::Gone {
+        return vec![layers.show, layers.popup, layers.over, layers.input];
+    }
+    if kept_off {
+        return vec![];
+    }
+    let mut out = Vec::with_capacity(4);
+    for (on, hwnd) in visible.into_iter().zip([layers.show, layers.popup, layers.over]) {
+        if on {
+            out.push(hwnd);
+        }
+    }
+    out.push(layers.input);
+    out
+}
+
+struct Leaving {
+    surface: Surface,
+    carrier: Option<Carrier>,
+    target: SurfaceTarget,
+}
+
 pub struct Overlay {
     pub m: Monitor,
     pub edge: Edge,
@@ -219,7 +310,9 @@ pub struct Overlay {
     pub scale: f32,
     pub ctx: Ctx,
     pub show: isize,
-    /// Click-through layer above `show` (and its DWM thumbnails) for tooltips and context menus.
+    /// Click-through layer above `show` for window previews and future popups.
+    pub popup: isize,
+    /// Click-through layer above `popup` (and its DWM thumbnails) for tooltips and context menus.
     pub over: isize,
     pub input: isize,
     pub drops: Rc<crate::drop::Bar>,
@@ -231,11 +324,13 @@ pub struct Overlay {
     settings_region: Vec<(i32, i32, i32, i32, i32)>,
     gfx: Rc<Gfx>,
     _target: DesktopWindowTarget,
+    _popup_target: DesktopWindowTarget,
     _over_target: DesktopWindowTarget,
-    /// The settings, the islands, what opens above them, and tooltips/menus above DWM thumbnails.
+    /// The settings, the islands, what opens above them, isolated popups, and tooltips/menus above DWM thumbnails.
     desks: ContainerVisual,
     bars: ContainerVisual,
     panels: ContainerVisual,
+    popup_panels: ContainerVisual,
     over_panels: ContainerVisual,
     touch: Touch,
     style: GlassStyle,
@@ -243,8 +338,10 @@ pub struct Overlay {
     lens: Lens,
     /// Are the icons under it larger now?
     lensed: Cell<bool>,
-    thumbs: Thumbs,
-    thumbs_at: Option<Instant>,
+    bar_thumbs: Thumbs,
+    bar_thumbs_at: Option<Instant>,
+    popup_thumbs: Thumbs,
+    popup_thumbs_at: Option<Instant>,
     strip: Option<Strip>,
     // Available bounds for the row in local units, excluding neighbouring docks.
     strip_room: Option<Rect>,
@@ -261,7 +358,7 @@ pub struct Overlay {
     /// The picture under the pointer, and the outline and the shade of the place the window goes to.
     cargo: Option<Surface>,
     target: Option<[Frame; 2]>,
-    leaving: Vec<(Surface, Option<Carrier>)>,
+    leaving: Vec<Leaving>,
     /// Drag previews fading out after a drop, and when to remove them.
     fading_drags: Vec<(ContainerVisual, Instant)>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
@@ -332,27 +429,32 @@ fn row_bounds(edge: Edge, screen: RECT, strip: RECT, hidden: impl FnOnce(RECT) -
 
 impl Overlay {
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
-        let (show, over, input) = win::pair(m.x, m.y, m.w, m.h)?;
+        let layers = win::pair(m.x, m.y, m.w, m.h)?;
         let settings_hwnd = win::settings_window(m.x, m.y, m.w, m.h).inspect_err(|_| {
-            win::destroy(input);
-            win::destroy(over);
-            win::destroy(show);
+            win::destroy(layers.input);
+            win::destroy(layers.over);
+            win::destroy(layers.popup);
+            win::destroy(layers.show);
         })?;
-        Self::inside(gfx, st, m, show, over, input, settings_hwnd).inspect_err(|_| {
+        Self::inside(gfx, st, m, layers, settings_hwnd).inspect_err(|_| {
             win::destroy(settings_hwnd);
-            win::destroy(input);
-            win::destroy(over);
-            win::destroy(show);
+            win::destroy(layers.input);
+            win::destroy(layers.over);
+            win::destroy(layers.popup);
+            win::destroy(layers.show);
         })
     }
-    fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, over: isize, input: isize, settings_hwnd: isize) -> Result<Overlay> {
+    fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, layers: win::Layers, settings_hwnd: isize) -> Result<Overlay> {
         let scale = m.scale * st.cfg.general.size.factor();
         let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
-        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
+        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(layers.show), false)? };
         let root = c.CreateContainerVisual()?;
         target.SetRoot(&root)?;
-        let over_target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(over), false)? };
+        let popup_target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(layers.popup), false)? };
+        let popup_panels = c.CreateContainerVisual()?;
+        popup_target.SetRoot(&popup_panels)?;
+        let over_target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(layers.over), false)? };
         let over_panels = c.CreateContainerVisual()?;
         over_target.SetRoot(&over_panels)?;
         let (desks, bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?, c.CreateContainerVisual()?);
@@ -374,12 +476,14 @@ impl Overlay {
             round,
             changing_theme: false,
             scale,
-            show,
-            over,
-            input,
+            show: layers.show,
+            popup: layers.popup,
+            over: layers.over,
+            input: layers.input,
             drops: Rc::default(),
             gfx: gfx.clone(),
             _target: target,
+            _popup_target: popup_target,
             _over_target: over_target,
             settings_hwnd,
             _settings_target: settings_target,
@@ -390,14 +494,17 @@ impl Overlay {
             desks,
             bars,
             panels,
+            popup_panels,
             over_panels,
             touch,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st, m.id))?,
             wall: None,
             lens: Lens::new(gfx)?,
             lensed: Cell::new(false),
-            thumbs: Thumbs::new(show),
-            thumbs_at: None,
+            bar_thumbs: Thumbs::new(layers.show),
+            bar_thumbs_at: None,
+            popup_thumbs: Thumbs::new(layers.popup),
+            popup_thumbs_at: None,
             strip: None,
             strip_room: None,
             bar: vec![],
@@ -422,10 +529,73 @@ impl Overlay {
             vanished: false,
             hide_at: None,
         };
-        win::visible(show, true);
-        win::visible(over, true);
-        win::visible(input, true);
+        win::visible(layers.show, true);
+        win::visible(layers.input, true);
         Ok(o)
+    }
+    pub fn owns_overlay(&self, h: isize) -> bool {
+        self.input == h || self.show == h || self.popup == h || self.over == h
+    }
+    pub fn owns_window(&self, h: isize) -> bool {
+        self.owns_overlay(h) || self.settings_hwnd == h
+    }
+    fn layer_struct(&self) -> win::Layers {
+        win::Layers { show: self.show, popup: self.popup, over: self.over, input: self.input }
+    }
+    fn layer_windows(&self) -> [isize; 4] {
+        [self.show, self.popup, self.over, self.input]
+    }
+    fn layer_container(&self, layer: WindowLayer) -> &ContainerVisual {
+        match layer {
+            WindowLayer::Bar => &self.panels,
+            WindowLayer::Popup => &self.popup_panels,
+            WindowLayer::Over => &self.over_panels,
+        }
+    }
+    fn layer_hwnd(&self, layer: WindowLayer) -> isize {
+        match layer {
+            WindowLayer::Bar => self.show,
+            WindowLayer::Popup => self.popup,
+            WindowLayer::Over => self.over,
+        }
+    }
+    fn thumbs_mut(&mut self, layer: WindowLayer) -> Option<(&mut Thumbs, &mut Option<Instant>)> {
+        match layer {
+            WindowLayer::Bar => Some((&mut self.bar_thumbs, &mut self.bar_thumbs_at)),
+            WindowLayer::Popup => Some((&mut self.popup_thumbs, &mut self.popup_thumbs_at)),
+            WindowLayer::Over => None,
+        }
+    }
+    fn cargo_layer(&self) -> Option<WindowLayer> {
+        self.cargo.as_ref().and_then(surface_layer)
+    }
+    fn layer_state(&self, layer: WindowLayer) -> LayerState {
+        let mut active = [&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo]
+            .into_iter()
+            .flatten()
+            .any(|s| surface_layer(s) == Some(layer));
+        if layer == WindowLayer::Bar {
+            active |= self.held.is_some() || self.shot_flight.is_some() || !self.fading_drags.is_empty();
+        }
+        let leaving = self.leaving.iter().any(|l| l.target == SurfaceTarget::Layer(layer));
+        let thumbs = match layer {
+            WindowLayer::Bar => self.bar_thumbs_at.is_some() || self.bar_thumbs.active(),
+            WindowLayer::Popup => self.popup_thumbs_at.is_some() || self.popup_thumbs.active(),
+            WindowLayer::Over => false,
+        };
+        LayerState { active, leaving, thumbs }
+    }
+    fn sync_windows(&mut self) {
+        let layers = self.layer_windows();
+        for layer in DISPLAY_LAYERS {
+            let hwnd = self.layer_hwnd(layer);
+            let want = layer_window_visible(layer, self.side, self.hide_at.is_some(), self.layer_state(layer));
+            if want == win::is_visible(hwnd) { continue; }
+            if want && matches!(layer, WindowLayer::Popup | WindowLayer::Over) {
+                win::ensure_order(&self.m, &layers);
+            }
+            win::display_layer(hwnd, want);
+        }
     }
     fn shadow(st: &State, monitor: isize) -> Shade {
         let look = st.look_on(monitor);
@@ -560,9 +730,24 @@ impl Overlay {
         }
     }
     pub fn reset_pictures(&mut self, motion: Motion) {
-        self.thumbs.clear();
-        self.thumbs = Thumbs::new(self.show);
-        self.pictures(motion, self.picture_card());
+        self.bar_thumbs.clear();
+        self.popup_thumbs.clear();
+        self.bar_thumbs = Thumbs::new(self.show);
+        self.popup_thumbs = Thumbs::new(self.popup);
+        let cargo_layer = self.cargo_layer();
+        for layer in [WindowLayer::Bar, WindowLayer::Popup] {
+            if cargo_layer == Some(layer) {
+                let list = self.wanted_pictures_on(layer);
+                let radius = self.picture_corner();
+                if let Some((thumbs, at)) = self.thumbs_mut(layer) {
+                    *at = None;
+                    thumbs.show(&list, radius);
+                }
+            } else {
+                self.pictures_on(layer, motion, self.picture_card_on(layer));
+            }
+        }
+        self.sync_windows();
     }
     pub fn forget_strip(&mut self) {
         self.strip = None;
@@ -584,7 +769,10 @@ impl Overlay {
         let (mut panel, mut menu, mut tip) = (
             mine(&shown.panel),
             mine(&shown.menu),
-            mine(&shown.picker).or_else(|| mine(&shown.app_volume)).or_else(|| mine(&shown.tip)),
+            mine(&shown.picker)
+                .or_else(|| mine(&shown.app_volume))
+                .or_else(|| mine(&shown.tip))
+                .filter(|p| tip_visible(&p.what, self.side, shown.desk_off)),
         );
         let room = self.row_room();
         let mut row = Ctx { w: room.w, h: room.h, ..self.ctx };
@@ -711,7 +899,7 @@ impl Overlay {
         let was: Vec<(Island, Rect)> = if arrives {
             let (now, k) = (Instant::now(), 1.0 / self.scale);
             // An island with a window around it reaches as far as that does.
-            let around = |i| self.pop.iter().chain(self.leaving.iter().map(|l| &l.0)).find(|s| s.hosts() == Some(i));
+            let around = |i| self.pop.iter().chain(self.leaving.iter().map(|l| &l.surface)).find(|s| s.hosts() == Some(i));
             self.bar.iter().map(|(i, s)| (*i, px(around(*i).unwrap_or(s).glass.shape(now).rect, k))).collect()
         } else {
             vec![]
@@ -720,13 +908,13 @@ impl Overlay {
         if let Some((i, _)) = grown {
             if let Some(s) = self.pop.take_if(|s| s.hosts() == Some(i)) {
                 s.fade_page(&cx)?;
-                self.leaving.push((s, None));
+                self.leaving.push(Leaving { surface: s, carrier: None, target: SurfaceTarget::Layer(WindowLayer::Bar) });
             }
-            for (s, _) in self.leaving.iter_mut().filter(|l| l.0.hosts() == Some(i)) {
+            for l in self.leaving.iter_mut().filter(|l| l.surface.hosts() == Some(i)) {
                 if let Some((_, own)) = self.bar.iter().find(|b| b.0 == i) {
-                    own.glass.move_to(s.glass.shape(Instant::now()), None)?;
+                    own.glass.move_to(l.surface.glass.shape(Instant::now()), None)?;
                 }
-                s.part(motion.content_out())?;
+                l.surface.part(motion.content_out())?;
             }
         }
         let mut old = std::mem::take(&mut self.bar);
@@ -785,7 +973,7 @@ impl Overlay {
         for (i, s) in old {
             s.glass.pop_out(motion.popover())?;
             let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
-            self.leaving.push((s, c));
+            self.leaving.push(Leaving { surface: s, carrier: c, target: SurfaceTarget::Layer(WindowLayer::Bar) });
         }
 
         if first {
@@ -808,7 +996,10 @@ impl Overlay {
                 What::Tip(_) if picker.as_ref() == Some(p) => layout::above(st, cx.ctx, p.from, s, 9.0),
                 What::Tip(_) | What::SettingsTip(..) | What::AppVolume => {
                     let gap = if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 9.0 + 10.0 * cx.ctx.zoom } else { 9.0 };
-                    layout::by_button(st, cx.ctx, p.from, s, gap)
+                    match p.row_tip {
+                        Some(panel) => layout::by_row(st, cx.ctx, panel, p.from, s, gap),
+                        None => layout::by_button(st, cx.ctx, p.from, s, gap),
+                    }
                 }
                 w if panel_owner(st, w).is_some() => {
                     let depth = places.iter().map(|(_, r)| side.along(r.h, r.w)).fold(0.0, f32::max);
@@ -829,33 +1020,29 @@ impl Overlay {
         if self.pop.as_ref().is_some_and(|s| s.hosts() != host.map(|h| h.0) || host.is_some() && s.beside() != beside) {
             // From one that hosts an island to one that does not, or another one: not the same glass.
             let s = self.pop.take().unwrap();
-            if s.hosts().is_none() {
-                s.hide_popup(motion)?;
-            } else {
-                s.fade_page(&cx)?;
-                s.glass.hide_after(back(one));
-            }
-            self.leaving.push((s, None));
+            Self::retire_surface(&mut self.leaving, &cx, motion, s, one)?;
         }
-        let before = self.picture_card();
+        let before = [self.picture_card_on(WindowLayer::Bar), self.picture_card_on(WindowLayer::Popup)];
         let desk = mine(&shown.desk).filter(|_| !shown.desk_off);
         let slots = [
-            (&mut self.desk, desk, (0.5, 0.5), &self.desks),
-            (&mut self.pop, floating(&panel, false), edge, &self.panels),
-            (&mut self.sheet, floating(&panel, true), (0.5, 0.5), &self.panels),
-            (&mut self.menu, menu, (0.0, 0.0), &self.over_panels),
-            (&mut self.tip, tip, edge, &self.over_panels),
+            (&mut self.desk, desk, (0.5, 0.5)),
+            (&mut self.pop, floating(&panel, false), edge),
+            (&mut self.sheet, floating(&panel, true), (0.5, 0.5)),
+            (&mut self.menu, menu, (0.0, 0.0)),
+            (&mut self.tip, tip, edge),
         ];
-        for (slot, want, anchor, layer) in slots {
-            // A confirmation opened by a menu item gets its own origin. Do
-            // not teleport the previous menu to the new rectangle.
+        for (slot, want, anchor) in slots {
+            // A confirmation opened by a menu item, a hint at a new origin, or a popup changing display window
+            // gets a fresh surface in its target layer rather than teleporting the old one across windows.
             if let (Some(old), Some(next)) = (slot.as_ref(), want.as_ref()) {
+                let hosted = old.hosts().is_some();
+                let layer_changed = surface_target(&old.what, hosted) != surface_target(&next.what, hosted);
                 let menu = matches!(next.what, What::Menu(_));
-                let hint = matches!(next.what, What::Tip(_)) && old.popup_origin.is_some();
+                let hint = matches!(next.what, What::Tip(_)) && old.popup_origin.is_some() && next.row_tip.is_none();
                 let changes_tip_style = old.what.is_settings_tip() != next.what.is_settings_tip();
-                if changes_tip_style || (menu || hint) && old.what != next.what && (menu || old.popup_origin != popup_origin(next)) {
-                    old.hide_popup(motion)?;
-                    self.leaving.push((slot.take().unwrap(), None));
+                if layer_changed || changes_tip_style || old.row_tip != next.row_tip.is_some() || (menu || hint) && old.what != next.what && (menu || old.popup_origin != popup_origin(next)) {
+                    let s = slot.take().unwrap();
+                    Self::retire_surface(&mut self.leaving, &cx, motion, s, one)?;
                 }
             }
             match (slot.as_mut(), want) {
@@ -865,7 +1052,7 @@ impl Overlay {
                         s.popup_origin = popup_origin(&p);
                     }
                     // With an island on it, its neighbours move along.
-                    let on = if s.hosts().is_some() { one } else { motion.follow().filter(|_| s.what == p.what || p.what.is_settings_tip()).or(motion.panel()) };
+                    let on = if s.hosts().is_some() { one } else { motion.follow().filter(|_| s.what == p.what || p.what.is_settings_tip() || s.row_tip).or(motion.panel()) };
                     s.update(&cx, &self.style, &p.what, r, dirty, on)?;
                 }
                 (None, Some(p)) => {
@@ -874,13 +1061,14 @@ impl Overlay {
                     let carrier = self.carriers.iter().find(|c| Some(c.0) == island);
                     let head = carrier.filter(|_| !beside).map_or(0.0, |c| if side.far() { -layout::head(cx.ctx, c.0) } else { layout::head(cx.ctx, c.0) });
                     let mut s = Surface::new(&cx, &self.style, size, &p.what, r, anchor, head)?;
+                    s.row_tip = p.row_tip.is_some();
                     if let (Some((i, c)), Some((_, own))) = (carrier, self.bar.iter().find(|b| Some(b.0) == island)) {
                         s.host(*i, beside);
                         // It lies flat on the panel.
                         own.glass.lift_axis(0.0, motion.feedback(), side.vertical())?;
                         // One that is just going back turns around.
                         let now = Instant::now();
-                        let old = self.leaving.iter().rposition(|(s, _)| s.hosts() == Some(*i)).map(|k| self.leaving.remove(k).0);
+                        let old = self.leaving.iter().rposition(|l| l.surface.hosts() == Some(*i)).map(|k| self.leaving.remove(k).surface);
                         let from = old.as_ref().map_or(own.glass.shape(now), |o| o.glass.shape(now));
                         if let Some(o) = old {
                             c.visual.Children()?.Remove(&o.glass.root)?;
@@ -903,7 +1091,13 @@ impl Overlay {
                         *slot = Some(s);
                         continue;
                     }
-                    layer.Children()?.InsertAtTop(&s.glass.root)?;
+                    let container = match surface_target(&p.what, false) {
+                        SurfaceTarget::Desk => &self.desks,
+                        SurfaceTarget::Layer(WindowLayer::Bar) => &self.panels,
+                        SurfaceTarget::Layer(WindowLayer::Popup) => &self.popup_panels,
+                        SurfaceTarget::Layer(WindowLayer::Over) => &self.over_panels,
+                    };
+                    container.Children()?.InsertAtTop(&s.glass.root)?;
                     s.popup_origin = popup_origin(&p);
                     let at = if anchor == (0.5, 0.5) {
                         (r.cx(), r.cy())
@@ -917,47 +1111,47 @@ impl Overlay {
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
-                    if s.hosts().is_some() {
-                        s.fade_page(&cx)?;
-                        s.glass.hide_after(back(one));
-                    } else {
-                        s.hide_popup(motion)?;
-                    }
-                    self.leaving.push((s, None));
+                    Self::retire_surface(&mut self.leaving, &cx, motion, s, one)?;
                 }
                 (None, None) => {}
             }
         }
         // Wherever the island goes meanwhile, the glass goes back to it. If it has gone too, for want of room, they go
         // together.
-        for (s, _) in &mut self.leaving {
-            let Some(i) = s.hosts() else { continue };
+        for l in &mut self.leaving {
+            let Some(i) = l.surface.hosts() else { continue };
             match places.iter().find(|p| p.0 == i) {
-                Some((_, r)) => s.fold(&cx, *r, one)?,
-                None => s.vanish(motion.popover())?,
+                Some((_, r)) => l.surface.fold(&cx, *r, one)?,
+                None => l.surface.vanish(motion.popover())?,
             }
         }
         self.frame()?;
-        self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
+        if let Some(res) = self.haul_inner(st, motion, shown.cargo.as_ref(), dirty) {
+            res?;
+        }
         // Check the release frame too: several input events can precede one repaint.
-        for (s, _) in &self.leaving {
-            let Some(id) = &s.melting_pin else { continue };
+        for l in &self.leaving {
+            let Some(id) = &l.surface.melting_pin else { continue };
             if motion.reduced || !matches!(&shown.panel, Some(p) if p.what == What::Start)
                 || st.folder.is_some() || st.letters || !st.draft(Field::Search).is_empty()
                 || st.lifted.as_ref() == Some(id) || views::start::is_pinned(st, id) {
-                s.glass.hide()?;
+                l.surface.glass.hide()?;
             }
         }
-        if self.cargo.is_none() {
-            self.pictures(motion, before);
+        let cargo_layer = self.cargo_layer();
+        for (layer, prev) in [WindowLayer::Bar, WindowLayer::Popup].into_iter().zip(before) {
+            if cargo_layer != Some(layer) {
+                self.pictures_on(layer, motion, prev);
+            }
         }
         self.position_settings(shown.desk_at)?;
         self.mask(st);
+        self.sync_windows();
         Ok(())
     }
     /// Islands have glass of their own, except while they lie on that of a panel.
     fn frame(&self) -> Result<()> {
-        let hosted = |i, beside| self.pop.iter().chain(self.leaving.iter().map(|l| &l.0)).any(|s| s.hosts() == Some(i) && s.beside() == beside);
+        let hosted = |i, beside| self.pop.iter().chain(self.leaving.iter().map(|l| &l.surface)).any(|s| s.hosts() == Some(i) && s.beside() == beside);
         self.bar.iter().try_for_each(|(i, s)| {
             if s.glass.joined() && !hosted(*i, true) {
                 s.glass.unjoin()?;
@@ -1007,21 +1201,48 @@ impl Overlay {
     pub fn concerns(&self, c: &Cargo) -> bool {
         c.to.is_some_and(|l| l.monitor == self.m.id) || self.card(c).is_some()
     }
+    fn queue_leaving(leaving: &mut Vec<Leaving>, s: Surface, target: SurfaceTarget) {
+        if s.glass.leaving() {
+            leaving.push(Leaving { surface: s, carrier: None, target });
+        } else {
+            let _ = s.glass.root.Parent().and_then(|p| p.Children()).and_then(|k| k.Remove(&s.glass.root));
+        }
+    }
+    fn retire_surface(leaving: &mut Vec<Leaving>, cx: &Cx, motion: Motion, s: Surface, one: Option<Spring>) -> Result<()> {
+        let hosted = s.hosts().is_some();
+        let target = surface_target(&s.what, hosted);
+        if hosted {
+            s.fade_page(cx)?;
+            s.glass.hide_after(back(one));
+        } else {
+            s.hide_popup(motion)?;
+        }
+        Self::queue_leaving(leaving, s, target);
+        Ok(())
+    }
     /// The pointer moves with a window, or without one again. Screens next to each other each show
     /// their part of the picture.
     pub fn haul(&mut self, st: &State, motion: Motion, cargo: Option<&Cargo>, dirty: u32) -> Result<()> {
+        if let Some(out) = self.haul_inner(st, motion, cargo, dirty) {
+            self.sync_windows();
+            out
+        } else {
+            Ok(())
+        }
+    }
+    fn haul_inner(&mut self, st: &State, motion: Motion, cargo: Option<&Cargo>, dirty: u32) -> Option<Result<()>> {
         // Use the very same card at button-up, even if the last move hasn't been painted yet.
         // Its coordinates are independent of Start's bounds, body clip and scroll range.
         let melt = st.pin_melt.as_ref().filter(|m| cargo.is_none() && !motion.reduced
-            && !self.leaving.iter().any(|(s, _)| s.melting_pin.as_ref() == Some(&m.app)));
+            && !self.leaving.iter().any(|l| l.surface.melting_pin.as_ref() == Some(&m.app)));
         let released = melt.map(|m| Cargo::pin(m.at));
         let cargo = cargo.or(released.as_ref());
         if cargo.is_none() && self.cargo.is_none() && self.target.is_none() {
-            return Ok(());
+            return None;
         }
         let sh = self.gfx.shared.clone();
         let _scr = st.on_screen(self.m.id);
-        sh.with_corners(self.round, || {
+        let out = sh.with_corners(self.round, || {
             let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, base: self.scale, lens: &self.lens, changing_theme: self.changing_theme, pal: None };
             let size = (self.m.w as f32, self.m.h as f32);
             let card = cargo.and_then(|c| Some((if c.app { What::Lifted } else { What::Carried(c.win) }, self.card(c)?)));
@@ -1030,30 +1251,42 @@ impl Overlay {
                 (None, Some((what, r))) => {
                     // At once: it takes the place of what the pointer was on.
                     let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0), 0.0)?;
-                    self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                    let layer = popup_layer(what);
+                    self.layer_container(layer).Children()?.InsertAtTop(&s.glass.root)?;
                     s.glass.show()?;
-                    self.thumbs.still();
+                    if let Some((thumbs, _)) = self.thumbs_mut(layer) {
+                        thumbs.still();
+                    }
                     self.cargo = Some(s);
                 }
                 (Some(_), None) => {
                     let s = self.cargo.take().unwrap();
+                    let layer = popup_layer(&s.what);
                     let out = if st.cargo_instant.take() || melt.is_some() { Duration::ZERO } else { motion.popover() };
                     s.glass.pop_out(out)?;
-                    self.leaving.push((s, None));
-                    self.thumbs.clear();
+                    Self::queue_leaving(&mut self.leaving, s, SurfaceTarget::Layer(layer));
+                    if let Some((thumbs, _)) = self.thumbs_mut(layer) {
+                        thumbs.clear();
+                    }
                 }
                 (None, None) => {}
             }
             if let Some(m) = melt {
                 if let Some(mut s) = self.cargo.take() {
+                    let layer = popup_layer(&s.what);
                     s.release_pin(&m.app, motion)?;
-                    self.leaving.push((s, None));
-                    self.thumbs.clear();
+                    Self::queue_leaving(&mut self.leaving, s, SurfaceTarget::Layer(layer));
+                    if let Some((thumbs, _)) = self.thumbs_mut(layer) {
+                        thumbs.clear();
+                    }
                 }
-            } else if self.cargo.is_some() {
-                self.thumbs_at = None;
-                let list = self.wanted_pictures();
-                self.thumbs.show(&list, self.gfx.shared.glass_corner(9.0 * self.scale));
+            } else if let Some(layer) = self.cargo_layer() {
+                let list = self.wanted_pictures_on(layer);
+                let radius = self.picture_corner();
+                if let Some((thumbs, at)) = self.thumbs_mut(layer) {
+                    *at = None;
+                    thumbs.show(&list, radius);
+                }
             }
 
             let k = self.scale;
@@ -1084,7 +1317,8 @@ impl Overlay {
                 (None, None) => {}
             }
             Ok(())
-        })
+        });
+        Some(out)
     }
     /// The open popover and what is between it and the edge, on the desktop.
     pub fn nest(&self, _st: &State) -> Option<Rect> {
@@ -1100,51 +1334,61 @@ impl Overlay {
     }
     /// Live pictures of windows belong to the compositor, not to our glass, so they are placed by hand.
     /// They ride on the card they belong to: `before` is the one that was open until now.
-    fn pictures(&mut self, motion: Motion, before: Option<Card>) {
-        let list = self.wanted_pictures();
-        let now = self.picture_card();
-        if self.sheet.is_some() && before.is_some() {
-            self.thumbs.clear();
+    fn pictures_on(&mut self, layer: WindowLayer, motion: Motion, before: Option<Card>) {
+        let list = self.wanted_pictures_on(layer);
+        let now = self.picture_card_on(layer);
+        let sheet_here = self.sheet.as_ref().is_some_and(|s| surface_layer(s) == Some(layer));
+        let radius = self.picture_corner();
+        let k = self.scale;
+        let Some((thumbs, thumbs_at)) = self.thumbs_mut(layer) else { return };
+        if sheet_here && before.is_some() {
+            thumbs.clear();
         }
-        if self.sheet.is_none() && now.as_ref().map(|c| &c.0) != before.as_ref().map(|c| &c.0) {
-            self.thumbs_at = None;
+        if !sheet_here && now.as_ref().map(|c| &c.0) != before.as_ref().map(|c| &c.0) {
+            *thumbs_at = None;
             match (&before, &now) {
                 // The card shrinks into what it came out of.
-                (Some((_, _, Some(to))), None) => return self.thumbs.leave(Some(*to), motion.feedback(), motion.popover()),
-                (Some(_), Some(_)) => self.thumbs.leave(None, None, motion.content_out()),
-                _ => self.thumbs.drop_shown(),
+                (Some((_, _, Some(to))), None) => return thumbs.leave(Some(*to), motion.feedback(), motion.popover()),
+                (Some(_), Some(_)) => thumbs.leave(None, None, motion.content_out()),
+                _ => thumbs.drop_shown(),
             }
-            let k = self.scale;
             let (way, on, time, delay) = match (&before, &now) {
                 (None, Some((_, _, Some((x, y))))) => (Way::Point(*x, *y), motion.feedback(), motion.popover(), Duration::ZERO),
                 (Some((_, a, _)), Some((_, b, _))) => (Way::Shift((a.x - b.x) * k, (a.y - b.y) * k), motion.panel(), motion.content_in(), motion.content_out()),
                 _ => (Way::Shift(0.0, 0.0), None, Duration::ZERO, Duration::ZERO),
             };
-            let radius = self.picture_corner();
-            if list.is_empty() || self.thumbs.enter(&list, radius, way, on, time, delay) {
+            if list.is_empty() || thumbs.enter(&list, radius, way, on, time, delay) {
                 return;
             }
         }
         if list.is_empty() {
-            self.thumbs.drop_shown();
-            self.thumbs_at = None;
+            thumbs.drop_shown();
+            *thumbs_at = None;
         } else {
-            let at = Instant::now() + if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover() };
+            let at = Instant::now() + if sheet_here { motion.content_out() / 2 } else { motion.popover() };
             // A stream of updates should not keep pushing the first frame back.
-            self.thumbs_at = Some(self.thumbs_at.map_or(at, |pending| pending.min(at)));
+            *thumbs_at = Some(thumbs_at.map_or(at, |pending| pending.min(at)));
         }
     }
-    /// The card with pictures of windows that is open next to the bar.
-    fn picture_card(&self) -> Option<Card> {
-        self.pop.as_ref().filter(|s| s.hosts().is_none() && matches!(s.what, What::Windows(_))).map(|s| (s.what.clone(), s.rect, s.popup_origin))
+    /// The card with pictures of windows that is open on `layer`.
+    fn picture_card_on(&self, layer: WindowLayer) -> Option<Card> {
+        self.pop
+            .as_ref()
+            .filter(|s| s.hosts().is_none() && surface_layer(s) == Some(layer) && matches!(s.what, What::Windows(_)))
+            .map(|s| (s.what.clone(), s.rect, s.popup_origin))
     }
     fn picture_corner(&self) -> f32 {
         let sh = self.gfx.shared.clone();
         sh.with_corners(self.round, || sh.glass_corner(9.0 * self.scale))
     }
-    fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
+    fn wanted_pictures_on(&self, layer: WindowLayer) -> Vec<(isize, Rect)> {
         let k = self.scale;
-        [&self.sheet, &self.pop, &self.cargo].into_iter().flatten().flat_map(|s| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k)))).collect()
+        [&self.sheet, &self.pop, &self.cargo]
+            .into_iter()
+            .flatten()
+            .filter(|s| surface_layer(s) == Some(layer))
+            .flat_map(|s| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k))))
+            .collect()
     }
 
     /// Take clicks exactly where there is glass.
@@ -1448,12 +1692,12 @@ impl Overlay {
     fn wake(&mut self) {
         self.hide_at = None;
         win::visible(self.show, true);
-        win::visible(self.over, true);
         self.raise_layers();
     }
     /// Leave the edge to what is full screen: neither the pointer nor clicks end up with us there.
-    pub fn keep_off(&mut self, st: &State, on: bool) {
+    pub fn keep_off(&mut self, st: &State, motion: Motion, on: bool) {
         if std::mem::replace(&mut self.kept_off, on) != on {
+            if on { self.let_go(motion, false); }
             self.mask(st);
         }
     }
@@ -1486,11 +1730,12 @@ impl Overlay {
     }
     /// Something of the stash hangs on the pointer. Screens next to each other show their part of it.
     pub fn hold(&mut self, motion: Motion, b: &Bitmap, size: (f32, f32), at: (i32, i32), lean: f32) -> Result<()> {
+        if self.kept_off || !self.touches(size, at) {
+            self.let_go(motion, false);
+            return Ok(());
+        }
         let k = self.scale;
         if self.held.is_none() {
-            if !self.touches(size, at) {
-                return Ok(());
-            }
             let (w, h) = ((size.0 * k).round(), (size.1 * k).round());
             // By its lower part, so that the place it goes to can be seen.
             let v = Held::new(&self.gfx, b, (w, h), (w / 2.0, h * 0.86), k, motion.follow())?;
@@ -1566,35 +1811,47 @@ impl Overlay {
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.desk, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             soon(s.tick(now));
         }
-        self.leaving.retain_mut(|(s, c)| {
-            let t = s.tick(now);
+        self.leaving.retain_mut(|l| {
+            let t = l.surface.tick(now);
             soon(t);
             // A surface on its way out lives until its glass is hidden.
-            let keep = s.glass.leaving();
+            let keep = l.surface.glass.leaving();
             if !keep {
-                let _ = match c {
+                let _ = match &l.carrier {
                     Some(c) => self.bars.Children().and_then(|k| k.Remove(&c.visual)),
-                    None => s.glass.root.Parent().and_then(|p| p.Children()).and_then(|k| k.Remove(&s.glass.root)),
+                    None => l.surface.glass.root.Parent().and_then(|p| p.Children()).and_then(|k| k.Remove(&l.surface.glass.root)),
                 };
             }
             keep
         });
         if self.desk.is_none() && !self.settings_region.is_empty()
-            && !self.leaving.iter().any(|(s, _)| matches!(s.what, What::Settings(_))) {
+            && !self.leaving.iter().any(|l| matches!(l.surface.what, What::Settings(_))) {
             win::visible(self.settings_hwnd, false);
             self.settings_region.clear();
             self.desk_bounds = None;
             win::region(self.settings_hwnd, &[]);
         }
         let _ = self.frame();
-        if self.thumbs_at.is_some_and(|t| now >= t) {
-            self.thumbs_at = None;
-            let list = self.wanted_pictures();
-            let r = self.picture_corner();
-            self.thumbs.show(&list, r);
+        for layer in [WindowLayer::Bar, WindowLayer::Popup] {
+            let due = match layer {
+                WindowLayer::Bar => self.bar_thumbs_at,
+                WindowLayer::Popup => self.popup_thumbs_at,
+                WindowLayer::Over => None,
+            }
+            .is_some_and(|t| now >= t);
+            if due {
+                let list = self.wanted_pictures_on(layer);
+                let r = self.picture_corner();
+                if let Some((thumbs, at)) = self.thumbs_mut(layer) {
+                    *at = None;
+                    thumbs.show(&list, r);
+                }
+            }
+            if let Some((thumbs, at)) = self.thumbs_mut(layer) {
+                soon(*at);
+                soon(thumbs.tick(now));
+            }
         }
-        soon(self.thumbs_at);
-        soon(self.thumbs.tick(now));
         let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {
             if now >= *t {
@@ -1605,8 +1862,6 @@ impl Overlay {
         soon(self.fading_drags.iter().map(|f| f.1).min());
         if self.hide_at.is_some_and(|t| now >= t) {
             self.hide_at = None;
-            win::visible(self.show, false);
-            win::visible(self.over, false);
         }
         if let Some((end, left)) = self.nav_clip {
             if now < end {
@@ -1620,29 +1875,36 @@ impl Overlay {
             }
         }
         soon(self.hide_at);
+        self.sync_windows();
         next
     }
     pub fn raise(&self) {
-        if self.side != Side::Gone {
-            self.raise_layers();
-        } else if !self.kept_off {
-            win::raise(&self.m, &[self.input]);
+        let layers = raise_layers_order(
+            &self.layer_struct(),
+            self.side,
+            self.kept_off,
+            [win::is_visible(self.show), win::is_visible(self.popup), win::is_visible(self.over)],
+        );
+        if !layers.is_empty() {
+            win::raise(&self.m, &layers);
         }
     }
     fn raise_layers(&self) {
-        win::raise(&self.m, &[self.show, self.over, self.input]);
+        win::raise(&self.m, &self.layer_windows());
     }
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
-        self.thumbs.clear();
+        self.bar_thumbs.clear();
+        self.popup_thumbs.clear();
         self.strip = None;
         win::destroy(self.settings_hwnd);
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);
         win::destroy(self.input);
         win::destroy(self.over);
+        win::destroy(self.popup);
         win::destroy(self.show);
     }
 }
@@ -1797,5 +2059,91 @@ mod tests {
         assert_eq!(Side::of(Scene { news: true, middle: true, ..away }), Side::Pill);
         assert_eq!(Side::of(Scene { middle: true, ..away }), Side::Panel);
         assert!(Side::Pill.shows(Island::Pill) && !Side::Pill.shows(Island::Apps));
+    }
+
+    #[test]
+    fn popup_goes_to_its_own_layer_only_for_previews_and_tips() {
+        assert_eq!(popup_layer(&What::Windows("app".into())), WindowLayer::Popup);
+        assert_eq!(popup_layer(&What::Tip("hint".into())), WindowLayer::Over);
+        assert_eq!(popup_layer(&What::SettingsTip("hint".into(), 1)), WindowLayer::Over);
+        assert_eq!(popup_layer(&What::AppVolume), WindowLayer::Over);
+        assert_eq!(popup_layer(&What::Menu(Menu::NotesBar)), WindowLayer::Over);
+        for bar_what in [
+            What::Start,
+            What::Home,
+            What::Clips,
+            What::Shot,
+            What::Code,
+            What::Notes,
+            What::Update,
+            What::Weather,
+            What::Downloads,
+            What::Quick(Quick::Main),
+            What::Widget(Island::Apps),
+            What::Switcher,
+            What::Carried(1),
+            What::Lifted,
+            What::Welcome(0),
+        ] {
+            assert_eq!(popup_layer(&bar_what), WindowLayer::Bar, "{bar_what:?}");
+        }
+        assert_eq!(surface_target(&What::Windows("app".into()), false), SurfaceTarget::Layer(WindowLayer::Popup));
+        assert_eq!(surface_target(&What::Settings(Page::General), false), SurfaceTarget::Desk);
+        assert_eq!(surface_target(&What::Home, true), SurfaceTarget::Layer(WindowLayer::Bar));
+        assert_eq!(surface_target(&What::Tip("hint".into()), false), SurfaceTarget::Layer(WindowLayer::Over));
+    }
+
+    #[test]
+    fn display_layers_are_ordered_below_input() {
+        assert_eq!(DISPLAY_LAYERS, [WindowLayer::Bar, WindowLayer::Popup, WindowLayer::Over]);
+        assert!(WindowLayer::Bar < WindowLayer::Popup && WindowLayer::Popup < WindowLayer::Over);
+        let layers = win::Layers { show: 1, popup: 2, over: 3, input: 4 };
+        for side in [Side::Here, Side::Pill, Side::Panel] {
+            assert_eq!(raise_layers_order(&layers, side, false, [false, false, false]), vec![1, 2, 3, 4]);
+            assert_eq!(raise_layers_order(&layers, side, true, [true, true, false]), vec![1, 2, 3, 4]);
+        }
+        assert!(raise_layers_order(&layers, Side::Gone, true, [true, true, true]).is_empty());
+        assert_eq!(raise_layers_order(&layers, Side::Gone, false, [false, false, false]), vec![4]);
+        assert_eq!(raise_layers_order(&layers, Side::Gone, false, [true, true, false]), vec![1, 2, 4]);
+        assert_eq!(raise_layers_order(&layers, Side::Gone, false, [false, true, true]), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn popup_and_over_windows_stay_hidden_while_empty() {
+        let empty = LayerState::default();
+        for layer in [WindowLayer::Popup, WindowLayer::Over] {
+            for side in [Side::Here, Side::Pill, Side::Panel, Side::Gone] {
+                assert!(!layer_window_visible(layer, side, false, empty));
+                assert!(!layer_window_visible(layer, side, true, empty));
+            }
+            assert!(layer_window_visible(layer, Side::Here, false, LayerState { active: true, ..empty }));
+            assert!(layer_window_visible(layer, Side::Gone, false, LayerState { leaving: true, ..empty }));
+            assert!(layer_window_visible(layer, Side::Here, false, LayerState { thumbs: true, ..empty }));
+        }
+        for side in [Side::Here, Side::Pill, Side::Panel] {
+            assert!(layer_window_visible(WindowLayer::Bar, side, false, empty));
+        }
+        assert!(layer_window_visible(WindowLayer::Bar, Side::Gone, true, empty));
+        assert!(layer_window_visible(WindowLayer::Bar, Side::Gone, false, LayerState { leaving: true, ..empty }));
+        assert!(!layer_window_visible(WindowLayer::Bar, Side::Gone, false, empty));
+    }
+
+    #[test]
+    fn settings_tips_stay_visible_when_bar_is_gone() {
+        let bar_tip = What::Tip("hint".into());
+        let volume = What::AppVolume;
+        let settings_tip = What::SettingsTip("hint".into(), 1);
+        for side in [Side::Here, Side::Pill, Side::Panel] {
+            for desk_off in [false, true] {
+                assert!(tip_visible(&bar_tip, side, desk_off));
+                assert!(tip_visible(&volume, side, desk_off));
+            }
+        }
+        assert!(!tip_visible(&bar_tip, Side::Gone, false));
+        assert!(!tip_visible(&volume, Side::Gone, false));
+        for side in [Side::Here, Side::Pill, Side::Panel, Side::Gone] {
+            assert!(tip_visible(&settings_tip, side, false));
+            assert!(!tip_visible(&settings_tip, side, true));
+        }
     }
 }

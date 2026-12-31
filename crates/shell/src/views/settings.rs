@@ -17,8 +17,8 @@ pub const H: f32 = 706.0;
 /// Empty space in the heading is also the drag handle.
 pub const HEAD: f32 = 68.0;
 const ROW_PAD: f32 = 16.0;
-const ROW_RADIUS: f32 = 13.0;
-const ROW_CLEAR: f32 = 4.0;
+const ROW_RADIUS: f32 = 12.0;
+const ROW_CLEAR: f32 = 6.0;
 pub const LIST_BOTTOM: f32 = 12.0;
 
 pub fn narrow(w: f32, h: f32) -> bool {
@@ -707,6 +707,10 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
         self.skin().map_or(ROW_RADIUS, |s| s.row_hover_radius)
     }
 
+    fn row_hover(&self, r: Rect) -> Rect {
+        r.inset(ROW_CLEAR, ROW_CLEAR)
+    }
+
     fn flush_card(&mut self) {
         if let Some(c) = self.card_tail.take() {
             self.cards.push(c);
@@ -743,6 +747,11 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
             let path = format!("{group} › {tab}");
             let options = if title == tr("Message counts on icons") {
                 &["уведомления", "сообщения", "badge", "notifications"][..]
+            } else if title == tr("Own clipboard (Win+V)") {
+                &["Remember what I copy", "Запоминать скопированное"][..]
+            } else if title == tr("Open windows apart from the bar") {
+                &["Open separate pop-ups", "Открывать окна отдельно", "More", "всплывающие",
+                  "Open panels without moving the icons on the bar", "Открывать окна, не сдвигая значки на панели"][..]
             } else { options };
             let entry = smooth_core::find::Entry::new(title, sub, options, &[group, tab, &self.heading]);
             self.entries.push(Setting { page: self.page, row: self.row_number, fold: self.fold_key, title: title.into(), path, entry });
@@ -863,26 +872,29 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
             } else {
                 (c.card, Some(c.line), c.line)
             };
-            // The final group extends to the measured bottom of the list.
+            // The final group is one plate, even when ordinary rows are separate tiles.
             let mut background = header;
+            if open { background.h += (self.a.h - LIST_BOTTOM).max(0.0); }
             if let Some(s) = self.skin().filter(|s| s.rows == Rows::Tiles) {
-                s.row_tile(self.ui.p, header);
+                s.row_tile(self.ui.p, background);
             } else {
-                if open { background.h += (self.a.h - LIST_BOTTOM).max(0.0); }
                 self.ui.p.fill(background, card_rad, fill);
                 if let Some(st_col) = stroke {
                     self.ui.p.stroke(background, card_rad, 1.0, st_col);
                 }
-                if open {
-                    let top_line = rect(header.x + ROW_PAD, header.bottom().round(), header.w - ROW_PAD * 2.0, 1.0);
-                    self.ui.p.fill(top_line, 0.0, div);
-                }
+            }
+            if open {
+                let top_line = rect(header.x + ROW_PAD, header.bottom().round(), header.w - ROW_PAD * 2.0, 1.0);
+                self.ui.p.fill(top_line, 0.0, div);
             }
             let mut r = header.inset(ROW_PAD, 0.0);
             self.ui.out.fold_arrow = Some((r.cut_right(24.0).center(24.0, 24.0), open));
             self.ui.text(title, r.cut_top(35.0), if self.narrow() { 14.5 } else { 16.0 }, 600, c.text);
             self.ui.text(note, r.cut_top(18.0), 12.5, 400, c.dim);
-            let spot = self.ui.spot(header, title, card_rad, Act::FoldSetting(self.page, key));
+            let rad = self.row_radius();
+            let hover = self.row_hover(header);
+            let spot = self.ui.spot(header, title, rad, Act::FoldSetting(self.page, key));
+            spot.glow_rect = Some(hover);
             let state = if open { tr("Expanded") } else { tr("Collapsed") };
             spot.detail = format!("{state}, {note}");
         }
@@ -944,7 +956,7 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
     }
 
     fn surface(&mut self, r: Rect) {
-        if let Some(s) = self.skin().filter(|s| s.rows == Rows::Tiles) {
+        if let Some(s) = self.skin().filter(|s| s.rows == Rows::Tiles && self.fold_key.is_none()) {
             s.row_tile(self.ui.p, rect(self.card_x, r.y, self.card_w, r.h));
             return;
         }
@@ -959,14 +971,16 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
         if self.collecting() { self.record(Rect::default(), title, sub, &[]); return None; }
         let size = if self.narrow() { 14.5 } else { 16.0 };
         let w = (self.a.w - 2.0 * ROW_PAD - ctl - 14.0).max(1.0);
-        let title_h = if self.ui.p.measure(title, size, 600) > w {
+        let wrap_title = self.ui.p.measure(title, size, 600) > w;
+        let title_h = if wrap_title {
             self.ui.p.height(title, size, 600, w).ceil().max(23.0)
         } else { 23.0 };
-        let sub_h = if sub.is_empty() { 0.0 } else if self.ui.p.measure(sub, 12.5, 400) > w {
+        let wrap_sub = !sub.is_empty() && self.ui.p.measure(sub, 12.5, 400) > w;
+        let sub_h = if sub.is_empty() { 0.0 } else if wrap_sub {
             self.ui.p.height(sub, 12.5, 400, w).ceil().max(18.0) + 3.0
         } else { 21.0 };
         let h = title_h + sub_h;
-        let r = self.a.cut_top((h + 18.0).max(55.0));
+        let r = self.a.cut_top((h + 18.0).max(58.0));
         self.record(r, title, sub, &[]);
         if !self.collecting() && self.dry {
             self.track_card(r);
@@ -979,11 +993,11 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
         let text = rect(x, y, w, h);
         self.ui.p.clip(text);
         self.ui.p.text(title, rect(x, y, w, title_h), smooth_compose::TextStyle {
-            size, weight: 600, align: smooth_compose::Align::Left, color: c.text, wrap: title_h > 23.0,
+            size, weight: 600, align: smooth_compose::Align::Left, color: c.text, wrap: wrap_title,
         });
         if sub_h > 0.0 {
             self.ui.p.text(sub, rect(x, y + title_h + 3.0, w, sub_h - 3.0), smooth_compose::TextStyle {
-                size: 12.5, weight: 400, align: smooth_compose::Align::Left, color: c.dim, wrap: sub_h > 21.0,
+                size: 12.5, weight: 400, align: smooth_compose::Align::Left, color: c.dim, wrap: wrap_sub,
             });
         }
         self.ui.p.unclip();
@@ -1017,8 +1031,9 @@ impl<'u, 'a, 'p> List<'u, 'a, 'p> {
     fn switch(&mut self, title: &str, sub: &str, on: bool, default: bool, act: Act) {
         if let Some(r) = self.card(title, sub, 62.0) {
             let rad = self.row_radius();
-            // The light under the pointer keeps clear of the lines between rows.
-            self.ui.toggle(r.inset(0.0, ROW_CLEAR), ROW_PAD, rad, on, title, act);
+            let hover = self.row_hover(r);
+            let spot = self.ui.toggle(r, ROW_PAD, rad, on, title, act);
+            spot.glow_rect = Some(hover);
             mark_switch(&mut self.ui, default);
         }
     }
@@ -1926,6 +1941,11 @@ fn rows(l: &mut List, p: Page) {
         Page::Bar => {
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge;
                 tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top, tr("Left") => Edge::Left, tr("Right") => Edge::Right));
+            l.toggle(
+                tr("Open windows apart from the bar"),
+                tr("Windows appear next to the bar. When off, they slide out of the islands and can push the neighbours aside"),
+                cfg.bar.floating_panels, defaults().bar.floating_panels, |c| c.bar.floating_panels ^= true,
+            );
             let (from, to) = Bar::SCALE;
             l.slide(tr("Size of the bar"), tr("Windows have their own size: Appearance → Colors and shape"), (cfg.bar.scale - from) / (to - from), &hundredths(cfg.bar.scale), Slide::Scale);
             let (from, to) = Bar::GAP;
@@ -1951,9 +1971,6 @@ fn rows(l: &mut List, p: Page) {
                 );
             }
             l.boundary(2);
-            l.fold("more", tr("More"), tr("Open separate pop-ups"), |l| {
-                l.toggle(tr("Open separate pop-ups"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, defaults().bar.floating_panels, |c| c.bar.floating_panels ^= true);
-            });
         }
         Page::Monitors => {
             l.section(tr("Multiple displays"));
@@ -2348,10 +2365,16 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::Clipboard => {
             l.section(tr("Clipboard history"));
-            l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, defaults().feeds.clipboard, |c| c.feeds.clipboard ^= true);
+            l.toggle(
+                tr("Own clipboard (Win+V)"),
+                tr("When off, Win+V opens the regular Windows clipboard. Passwords from password managers are not saved"),
+                cfg.feeds.clipboard,
+                defaults().feeds.clipboard,
+                |c| c.feeds.clipboard ^= true,
+            );
             l.toggle(
                 "Win+V",
-                if cfg.feeds.clipboard { tr("What you copied, with pictures and a search") } else { tr("Turn on clipboard history above.") },
+                if cfg.feeds.clipboard { tr("What you copied, with pictures and a search") } else { tr("Turn on “Own clipboard (Win+V)” above.") },
                 cfg.general.clips_key,
                 defaults().general.clips_key,
                 |c| c.general.clips_key ^= true,
@@ -2367,7 +2390,7 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Screenshots"));
             l.toggle(
                 tr("Recognize text in screenshots"),
-                if cfg.feeds.clipboard { tr("Search in Win+V. Windows reads screenshots offline on this PC.") } else { tr("Requires “Remember what I copy”") },
+                if cfg.feeds.clipboard { tr("Search in Win+V. Windows reads screenshots offline on this PC.") } else { tr("Requires “Own clipboard (Win+V)”") },
                 cfg.feeds.screenshot_ocr,
                 defaults().feeds.screenshot_ocr,
                 |c| c.feeds.screenshot_ocr ^= true,
@@ -3437,6 +3460,26 @@ mod navigation_tests {
     }
 
     #[test]
+    fn floating_windows_follow_bar_position_and_keep_the_old_search_terms() {
+        let st = rich_settings();
+        for ru in [false, true] {
+            smooth_core::i18n::set_russian_here(Some(ru));
+            let title = if ru { "Открывать окна отдельно от панели" } else { "Open windows apart from the bar" };
+            let mut list = List::collect(&st, Page::Bar);
+            rows(&mut list, Page::Bar);
+            assert_eq!(list.entries[0].title, tr("Place on the screen"));
+            assert_eq!(list.entries[1].title, title);
+            assert!(list.entries.iter().all(|e| e.fold.is_none()));
+            for query in [title, "Open separate pop-ups", "Открывать окна отдельно", "дополнительно", "More",
+                "выезжают", "всплывающие", "pop-ups", "without moving the icons", "не сдвигая значки"] {
+                assert!(matches(&st, query).iter().any(|e| e.page == Page::Bar && e.title == title && e.row == 1),
+                    "ru={ru} query={query:?}");
+            }
+        }
+        smooth_core::i18n::set_russian_here(None);
+    }
+
+    #[test]
     fn taskbar_gap_hint_depends_on_the_hidden_bar_settings() {
         let mut st = rich_settings();
         let title = tr("The hidden Windows taskbar still holds an empty strip.");
@@ -3522,7 +3565,7 @@ mod navigation_tests {
                     Page::Keys => Some("keys"),
                     Page::Search => Some("start"),
                     Page::Backup => Some("online"),
-                    Page::Islands | Page::Bar | Page::Icons | Page::Colors | Page::Motion | Page::Alerts | Page::Ai => Some("more"),
+                    Page::Islands | Page::Icons | Page::Colors | Page::Motion | Page::Alerts | Page::Ai => Some("more"),
                     _ => None,
                 });
                 let mut ui = Ui::new(p, &st, ctx);
@@ -3764,7 +3807,6 @@ mod navigation_tests {
                 (Page::Search, "start", "Event Viewer"),
                 (Page::Keys, "keys", "Volume mixer"),
                 (Page::Islands, "more", "In the middle of the screen"),
-                (Page::Bar, "more", "Open separate pop-ups"),
                 (Page::Icons, "more", "Middle-click to close an app"),
                 (Page::Colors, "more", "Typeface"),
                 (Page::Motion, "more", "Animation speed"),
@@ -4163,6 +4205,174 @@ mod navigation_tests {
                     assert_eq!(c.look.settings_skin, kind);
                 }
             }).unwrap();
+        }
+        smooth_core::i18n::set_russian_here(None);
+    }
+
+    #[test]
+    fn row_hover_frames_keep_clear_of_card_edges_dividers_and_controls_in_all_skins() {
+        use crate::surface::{px, Cx, Surface};
+        use smooth_compose::{glass::Shade, parts::Lens, Backdrop, GlassStyle};
+        use windows::Win32::System::WinRT::*;
+        let (_q, gfx) = unsafe {
+            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+            let q = CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+            .unwrap();
+            (q, smooth_compose::Gfx::new().unwrap())
+        };
+        let lens = Lens::new(&gfx).unwrap();
+        let mut st = rich_settings();
+        st.cfg.bar.hide = Hide::Never;
+        st.settings_view.toggle(Page::Search, "start");
+
+        for kind in SettingsSkin::ALL {
+            for dark in [false, true] {
+                st.cfg.look.theme = if dark { Theme::Dark } else { Theme::Light };
+                st.cfg.look.settings_skin = kind;
+                let skin = Rc::new(st.skin_for(0));
+                let style = GlassStyle::new(&gfx, Backdrop::Solid, 1.0, Shade { on: false, strength: 1.0, soft: 0.5 }).unwrap();
+                for (scale, (win_w, win_h)) in [(1.0, (W, H)), (1.5, (776.0, 510.0)), (2.0, (W, H))] {
+                    let ctx = Ctx { apps: 4, monitor: 0, w: win_w + 40.0, h: win_h + 100.0, zoom: 1.0 };
+                    let cx = Cx { gfx: &gfx, st: &st, motion: Default::default(), ctx, scale, base: scale, lens: &lens, changing_theme: false, pal: None };
+                    for page in [Page::Search, Page::Bar, Page::Clipboard, Page::Confirm] {
+                        let what = What::Settings(page);
+                        let mut surf = Surface::new(&cx, &style, (ctx.w * scale, ctx.h * scale), &what, rect(0.0, 0.0, win_w, win_h), (0.5, 0.5), 0.0).unwrap();
+                        let (body_area, _) = surf.page.out.body.unwrap();
+                        if page == Page::Bar {
+                            let switch = surf.page.order().into_iter().find(|&place| {
+                                surf.page.spot(place).is_some_and(|s| s.label == tr("Open windows apart from the bar"))
+                            }).unwrap();
+                            let r = surf.page.place(switch).unwrap();
+                            assert!(r.y >= body_area.y && r.bottom() <= body_area.bottom(), "{kind:?} {scale}");
+                        }
+                        let mut prev_spot: Option<Spot> = None;
+                        let mut checked = 0usize;
+                        for place in surf.page.order() {
+                            let Some(spot) = surf.page.spot(place).cloned() else { continue };
+                            if !matches!(place, crate::surface::Place::Body(_))
+                                || (!matches!(spot.role, Role::Toggle(_)) && !matches!(spot.act, Act::FoldSetting(..)))
+                            {
+                                continue;
+                            }
+                            let hr = spot.hover_rect();
+                            assert!(spot.r.w >= body_area.w - 18.1, "{kind:?} {page:?} clickable width shrank: {}", spot.r.w);
+                            assert!((hr.x - (spot.r.x + ROW_CLEAR)).abs() < 0.01);
+                            assert!((hr.y - (spot.r.y + ROW_CLEAR)).abs() < 0.01);
+                            assert!((spot.r.right() - hr.right() - ROW_CLEAR).abs() < 0.01);
+                            assert!((spot.r.bottom() - hr.bottom() - ROW_CLEAR).abs() < 0.01);
+                            assert_eq!(spot.glow, Some(skin.row_hover_radius), "{kind:?} {page:?}");
+                            // Default-setting dot (bottom = cy + 21.9) and wrapped text (9px padding) stay inside hover rect.
+                            if matches!(spot.role, Role::Toggle(_)) {
+                                assert!(spot.r.cy() + 21.9 < hr.bottom(), "{kind:?} {page:?} dot touches hover bottom");
+                            }
+                            // In Tiles (Windows) look, hover stays strictly inside the row_tile (inset 2 px vertically).
+                            if skin.rows == Rows::Tiles {
+                                let tile = spot.r.inset(0.0, 2.0);
+                                assert!(hr.y >= tile.y + 3.9 && hr.bottom() <= tile.bottom() - 3.9);
+                            }
+                            // Adjacent rows leave comfortable room across dividers and share one gliding hover plate.
+                            if let Some(prev) = prev_spot.as_ref().filter(|p| (spot.r.y - p.r.bottom()).abs() < 0.25) {
+                                let prev_hr = prev.hover_rect();
+                                assert!(hr.y - prev_hr.bottom() >= ROW_CLEAR * 2.0 - 0.01);
+                                assert!(prev.r.bottom() - 1.0 - prev_hr.bottom() >= ROW_CLEAR - 1.01);
+                            }
+                            let mut page_r = surf.page.place(place).unwrap();
+                            if page_r.y < body_area.y || page_r.bottom() > body_area.bottom() {
+                                surf.page.scroll_to(&cx, &what, (spot.r.cy() - body_area.h * 0.5).max(0.0)).unwrap();
+                                page_r = surf.page.place(place).unwrap();
+                            }
+                            if page_r.y >= body_area.y && page_r.bottom() <= body_area.bottom() {
+                                assert_eq!(surf.page.hit(page_r.cx(), page_r.cy()), Some(place));
+                                // Clicking right at the card's outer edges within the row still hits the row.
+                                assert_eq!(surf.page.hit(page_r.x + 1.0, page_r.y + 1.0), Some(place));
+                                assert_eq!(surf.page.hit(page_r.right() - 1.0, page_r.bottom() - 1.0), Some(place));
+                                surf.page.hover(&cx, Some(place)).unwrap();
+                                assert_eq!(surf.page.body_hover_rect(), Some(px(hr, scale)));
+                                checked += 1;
+                            }
+                            prev_spot = Some(spot);
+                        }
+                        assert!(checked >= 2, "{kind:?} {page:?} expected visible hoverable rows");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn own_clipboard_renames_switch_wraps_in_narrow_window_and_matches_old_search_words() {
+        use windows::Win32::System::WinRT::*;
+        let (_q, gfx) = unsafe {
+            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+            let q = CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+            .unwrap();
+            (q, smooth_compose::Gfx::new().unwrap())
+        };
+        for ru in [false, true] {
+            smooth_core::i18n::set_russian_here(Some(ru));
+            let mut st = rich_settings();
+            let expected_title = if ru { "Свой буфер обмена (Win+V)" } else { "Own clipboard (Win+V)" };
+            for query in ["Remember what I copy", "Запоминать скопированное", "Own clipboard", "Свой буфер обмена", "Win+V"] {
+                let hits = super::matches(&st, query);
+                assert!(
+                    hits.iter().any(|e| e.page == Page::Clipboard && e.title == tr("Own clipboard (Win+V)")),
+                    "ru={ru} query={query:?} missed Own clipboard"
+                );
+            }
+            for enabled in [true, false] {
+                st.cfg.feeds.clipboard = enabled;
+                for kind in SettingsSkin::ALL {
+                    st.cfg.look.settings_skin = kind;
+                    let skin = Rc::new(st.skin_for(0));
+                    for (w, h) in [(776.0, 510.0), (W, H)] {
+                        let ctx = Ctx { apps: 4, monitor: 0, w: w + 40.0, h: h + 100.0, zoom: 1.0 };
+                        let body_w = w - inset(w, h) - 2.0 * if narrow(w, h) { 18.0 } else { 32.0 };
+                        gfx.offscreen(w as u32, h as u32, 1.0, |p| {
+                            let mut ui = Ui::new(p, &st, ctx);
+                            ui.use_skin(skin.clone());
+                            let mut list = List::new(&mut ui, Page::Clipboard, rect(0.0, 0.0, body_w, 1e5), false);
+                            rows(&mut list, Page::Clipboard);
+                            let expected_sub = if ru {
+                                "Если выключить, Win+V откроет обычный буфер Windows. Пароли из менеджеров паролей не сохраняются"
+                            } else {
+                                "When off, Win+V opens the regular Windows clipboard. Passwords from password managers are not saved"
+                            };
+                            assert_eq!(tr("Own clipboard (Win+V)"), expected_title);
+                            assert_eq!(
+                                tr("When off, Win+V opens the regular Windows clipboard. Passwords from password managers are not saved"),
+                                expected_sub
+                            );
+                            let spot = list.ui.out.spots.iter().find(|s| s.label == expected_title).unwrap();
+                            let text_w = body_w - 2.0 * ROW_PAD - 62.0 - 14.0;
+                            let line_w = list.ui.p.measure(expected_sub, 12.5, 400);
+                            if narrow(w, h) {
+                                assert!(line_w > text_w, "expected wrapped subtitle at narrow body_w={body_w}");
+                            }
+                            if line_w > text_w {
+                                let wrapped_h = list.ui.p.height(expected_sub, 12.5, 400, text_w).ceil();
+                                assert!(spot.r.h >= wrapped_h + 23.0 + 3.0 + 18.0 - 0.1, "ru={ru} {kind:?} body_w={body_w} spot.h={} wrapped={wrapped_h}", spot.r.h);
+                            } else {
+                                assert!(spot.r.h >= 62.0 - 0.1);
+                            }
+                            assert!(!spot.label.contains("Remember") && !spot.label.contains("Запоминать"));
+                        }).unwrap();
+                    }
+                }
+            }
+            for old in ["Remember what I copy", "Запоминать скопированное"] {
+                for key in ["Own clipboard (Win+V)", "Requires “Own clipboard (Win+V)”", "Turn on “Own clipboard (Win+V)” under Clipboard", "Turn on “Own clipboard (Win+V)” above."] {
+                    assert!(tr(key).contains(expected_title), "{key} does not name the switch");
+                    assert!(!tr(key).contains(old), "{key} still mentions {old}");
+                }
+            }
         }
         smooth_core::i18n::set_russian_here(None);
     }

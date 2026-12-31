@@ -945,7 +945,7 @@ impl Glass {
     pub fn tick(&self, now: Instant) -> Result<Option<Instant>> {
         let mut next = self.before.borrow().as_ref().map(|b| b.1);
         if next.is_some_and(|t| now >= t) {
-            self.keep(Duration::ZERO)?;
+            let _ = self.keep(Duration::ZERO);
             next = None;
         }
         match self.fade_until.get() {

@@ -256,6 +256,21 @@ pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect 
     let y = if edge.far() { from.y.min(depth - bar + 3.0) - gap - h } else { from.bottom().max(bar - 3.0) + gap };
     axes(edge, rect(x, y.clamp(MARGIN, (depth - h - MARGIN).max(MARGIN)), w, h))
 }
+/// Keep the neighbouring rows readable. On a narrow screen use the usual button placement.
+pub fn by_row(st: &State, ctx: Ctx, panel: Rect, row: Rect, size: (f32, f32), gap: f32) -> Rect {
+    let edge = st.edge_on(ctx.monitor);
+    let left = if edge == Edge::Left { strip(ctx) } else { MARGIN };
+    let right = ctx.w - if edge == Edge::Right { strip(ctx) } else { MARGIN };
+    let (w, h) = size;
+    let x = if panel.x - left > right - panel.right() { panel.x - gap - w } else { panel.right() + gap };
+    let y = row.cy() - h * 0.5;
+    if x >= left && x + w <= right && y >= MARGIN && y + h <= ctx.h - MARGIN {
+        rect(x, y, w, h)
+    } else {
+        by_button(st, ctx, row, size, gap)
+    }
+}
+
 /// Prefer the side facing into the screen. If there is no room, try
 /// beside the button before ever allowing the popup to cover its source.
 pub fn by_button(st: &State, ctx: Ctx, from: Rect, size: (f32, f32), gap: f32) -> Rect {

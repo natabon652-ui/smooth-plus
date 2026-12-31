@@ -432,6 +432,25 @@ pub fn run(args: &[String]) -> Result<()> {
             st.pals.insert(m.id, st.palette_of(&look));
         }
         let name = args.first().map_or("bar", |s| s.as_str());
+        if name == "sky-icons" {
+            let icons = [
+                (Sky::Clear, true), (Sky::Clear, false), (Sky::Partly, true), (Sky::Partly, false),
+                (Sky::Cloudy, true), (Sky::Fog, true), (Sky::Rain, true), (Sky::Snow, true), (Sky::Storm, true),
+            ];
+            let (w, h) = ((608. * scale).ceil() as u32, (288. * scale).ceil() as u32);
+            let bgra = gfx.offscreen(w, h, scale, |p| {
+                for (y, dark) in [(0., true), (144., false)] {
+                    p.fill(rect(0., y, 608., 144.), 0., rgb(if dark { 0x222b3c } else { 0xedf2f8 }));
+                    for (i, (sky, day)) in icons.into_iter().enumerate() {
+                        for (top, size) in [(16., 42.), (76., 17.), (110., 15.)] {
+                            let r = rect(16. + i as f32 * 64., y + top, 64., size);
+                            views::sky::sky_icon(p, sky, day, r.center(size, size), dark);
+                        }
+                    }
+                }
+            })?;
+            return os::image::save_png(std::path::Path::new(args.get(1).map_or("out.png", String::as_str)), &Pixels { w, h, bgra });
+        }
         if name == "note-area" {
             let text = match val("text") {
                 Some(path) => std::fs::read_to_string(path).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?,
@@ -994,6 +1013,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "sound" => What::Quick(Quick::Sound),
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
+        "weather-tip" => {
+            let &(_, low, high, sky) = st.weather.as_ref()?.days.iter().find(|d| d.3 == Sky::Snow)?;
+            return Some(vec![What::Weather, What::Tip(views::widgets::day_tip(st, low, high, sky))]);
+        }
         "downloads" => What::Downloads,
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
@@ -1552,7 +1575,6 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
     })
 }
 
-/// A made-up day, so that every view has something to show.
 /// Offscreen geometry sample using the real button spot and motion spring.
 /// The live fade and backdrop are composed by Windows.
 fn popup_sample(gfx: &Rc<Gfx>, st: &State, mut ctx: Ctx, scale: f32, owner: &What, child: &What, (ms, closing): (f32, bool)) -> Result<(u32, u32, Vec<u8>)> {
@@ -1585,9 +1607,13 @@ fn popup_sample(gfx: &Rc<Gfx>, st: &State, mut ctx: Ctx, scale: f32, owner: &Wha
             _ => matches!(&s.act, Act::Open(w) if w == child),
         }).expect("popup source");
         let from = source.r.offset(r.x, r.y);
-        p.fill(from, 12.0, pal.glow);
+        if !source.tip_only() { p.fill(from, 12.0, pal.glow); }
         let gap = if matches!(child, What::Tip(_)) { 9.0 } else { 7.0 };
-        let to = layout::by_button(st, ctx, from, size, gap);
+        let to = if source.tip_only() {
+            layout::by_row(st, ctx, r, from, size, gap)
+        } else {
+            layout::by_button(st, ctx, from, size, gap)
+        };
         if k > 0.001 {
             let frame = rect(from.cx() + (to.x - from.cx()) * k, from.cy() + (to.y - from.cy()) * k, to.w * k, to.h * k);
             p.zoomed(frame, k, |p| {
@@ -1602,6 +1628,7 @@ fn popup_sample(gfx: &Rc<Gfx>, st: &State, mut ctx: Ctx, scale: f32, owner: &Wha
     Ok((pw, ph, pixels))
 }
 
+/// A made-up day, so that every view has something to show.
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
@@ -1805,7 +1832,16 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sky: Sky::Partly,
         day: true,
         hours: (0..24).map(|i| (((16 + i) % 24) as u8, 17.0 - i as f32 * 0.4, if i % 5 == 3 { Sky::Rain } else { Sky::Partly }, i as f32 * 7.0 % 60.0)).collect(),
-        days: (0..7).map(|i| (day.add(i), 6.0 + i as f32, 15.0 + (i % 3) as f32 * 2.0, [Sky::Partly, Sky::Rain, Sky::Clear][i as usize % 3])).collect(),
+        days: (0..7).map(|i| {
+            let (lo, hi, sky) = match i {
+                0 => (6., 17., Sky::Partly),
+                1 => (3., 12., Sky::Rain),
+                2 => (-4., 1., Sky::Snow),
+                3 => (-6., 2., Sky::Cloudy),
+                _ => (-3., 5., Sky::Clear),
+            };
+            (day.add(i), lo, hi, sky)
+        }).collect(),
     });
     let win = |label: &str, used, left, length| Window { label: label.into(), used, resets_at: utc + left, length };
     let plan = |id: &str, name: &str, maker: &str, windows, ago| Plan { id: id.into(), name: name.into(), maker: maker.into(), windows, seen: utc - ago, spare: 0 };
@@ -1839,6 +1875,96 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     st
+}
+
+#[test]
+fn sky_icons_draw_inside_their_boxes() -> Result<()> {
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = Gfx::new()?;
+    let skies = [Sky::Clear, Sky::Partly, Sky::Cloudy, Sky::Fog, Sky::Rain, Sky::Snow, Sky::Storm];
+    for scale in [1., 1.25, 1.5, 2.] {
+        let cell = (56. * scale) as usize;
+        for size in [14., 15., 17., 42.] {
+            let a = rect(0., 0., 56., 56.).center(size, size);
+            let mut ink = [[false; 7]; 4];
+            let pixels = gfx.offscreen((cell * 7) as u32, (cell * 4) as u32, scale, |p| {
+                for row in 0..4 {
+                    for (i, sky) in skies.into_iter().enumerate() {
+                        views::sky::sky_icon(p, sky, row % 2 == 0, a.offset(i as f32 * 56., row as f32 * 56.), row < 2);
+                    }
+                }
+            })?;
+            let lo = (a.x * scale).floor() as usize;
+            let hi = (a.right() * scale).ceil() as usize;
+            for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                if pixel[3] == 0 { continue; }
+                let (x, y) = (i % (cell * 7), i / (cell * 7));
+                assert!((lo..hi).contains(&(x % cell)) && (lo..hi).contains(&(y % cell)), "{:?} {size} at {scale}", skies[x / cell]);
+                ink[y / cell][x / cell] = true;
+            }
+            assert!(ink.into_iter().flatten().all(|drawn| drawn));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn five_passive_forecast_rows_use_the_selected_units() -> Result<()> {
+    use smooth_core::config::Units;
+    use smooth_core::i18n::set_russian_here;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?
+    };
+    let gfx = Gfx::new()?;
+    let mut st = demo(true, None, None);
+    let ctx = Ctx { apps: 0, monitor: st.monitor, w: 1920., h: 1080., zoom: 1. };
+    for ru in [false, true] {
+        set_russian_here(Some(ru));
+        for (units, ranges) in [
+            (Units::Celsius, [(6, 17), (3, 12), (-4, 1), (-6, 2), (-3, 5)]),
+            (Units::Fahrenheit, [(43, 63), (37, 54), (25, 34), (21, 36), (27, 41)]),
+        ] {
+            st.cfg.weather.units = units;
+            gfx.offscreen(400, 376, 1., |p| {
+                let area = p.area();
+                let out = view(p, &st, ctx, &What::Weather, area);
+                assert_eq!(out.spots.len(), 5);
+                let skies = if ru { ["Переменная облачность", "Дождь", "Снег", "Облачно", "Ясно"] } else { ["Partly cloudy", "Rain", "Snow", "Cloudy", "Clear"] };
+                for (i, s) in out.spots.iter().enumerate() {
+                    assert!(s.tip_only());
+                    assert_eq!(s.r, rect(18., 226. + 27. * i as f32, 364., if i == 4 { 24. } else { 27. }));
+                    let (lo, hi) = ranges[i];
+                    let text = if ru { format!("Самое холодное {lo}°, самое тёплое {hi}°. {}", skies[i]) } else { format!("Lowest {lo}°, highest {hi}°. {}", skies[i]) };
+                    assert_eq!(s.tip.as_ref(), Some(&text));
+                    let size = views::size(&st, &gfx.shared, ctx, &What::Tip(text));
+                    for &edge in Edge::ALL {
+                        st.cfg.bar.edge = edge;
+                        for x in [80., 1440.] {
+                            let panel = rect(x, 240., 400., 376.);
+                            let row = s.r.offset(x, panel.y);
+                            let tip = layout::by_row(&st, ctx, panel, row, size, 9.);
+                            assert_eq!(tip.cy(), row.cy());
+                            if x < ctx.w / 2. {
+                                assert_eq!(tip.x, panel.right() + 9.);
+                            } else {
+                                assert_eq!(tip.right(), panel.x - 9.);
+                            }
+                        }
+                        let narrow = Ctx { w: 560., ..ctx };
+                        let panel = rect(80., 240., 400., 376.);
+                        let row = s.r.offset(panel.x, panel.y);
+                        assert_eq!(layout::by_row(&st, narrow, panel, row, size, 9.), layout::by_button(&st, narrow, row, size, 9.));
+                    }
+                }
+            })?;
+        }
+    }
+    set_russian_here(None);
+    Ok(())
 }
 
 // Exercise the real --render path from a test build, without installing a shell.

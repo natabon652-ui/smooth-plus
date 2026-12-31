@@ -116,6 +116,8 @@ pub enum Role {
 #[derive(Clone)]
 pub struct Spot {
     pub r: Rect,
+    /// Highlight and bloom bounds when narrower than the clickable area `r`.
+    pub glow_rect: Option<Rect>,
     pub act: Act,
     /// Right click.
     pub alt: Act,
@@ -136,6 +138,18 @@ pub struct Spot {
     pub take: Option<u64>,
     /// The sprite that gives way when this is pressed.
     pub pic: Option<String>,
+}
+
+impl Spot {
+    /// An unnamed area carrying just a hint, with no keyboard or click target.
+    pub fn tip_only(&self) -> bool {
+        self.label.is_empty() && self.tip.is_some() && self.glow.is_none() && matches!((&self.act, &self.alt), (Act::None, Act::None))
+    }
+
+    /// Area drawn for the hover highlight and click bloom; defaults to the clickable spot `r`.
+    pub fn hover_rect(&self) -> Rect {
+        self.glow_rect.unwrap_or(self.r)
+    }
 }
 
 /// A picture that keeps its identity between redraws, so it can glide to its new place.
@@ -369,6 +383,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
         self.out.spots.push(Spot {
             r,
+            glow_rect: None,
             act,
             alt: Act::None,
             label: label.into(),

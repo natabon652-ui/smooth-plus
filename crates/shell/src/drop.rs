@@ -73,7 +73,11 @@ fn format(cf: CLIPBOARD_FORMAT) -> FORMATETC {
 }
 
 fn incoming(d: &IDataObject) -> Option<Drag> {
-    if crate::take::OURS.load(Relaxed) {
+    incoming_with(d, crate::take::OURS.load(Relaxed))
+}
+
+fn incoming_with(d: &IDataObject, ours: bool) -> Option<Drag> {
+    if ours {
         return None;
     }
     unsafe {
@@ -140,6 +144,12 @@ fn describe(data: &IDataObject, over: Option<&(Action, String)>) {
 }
 
 impl Target {
+    // Our picture already follows the pointer on the overlay. Keep the shell's
+    // drag image and its calls into the data object for external drags only.
+    fn drag_image(&self) -> Option<&IDropTargetHelper> {
+        self.helper.as_ref().filter(|_| !crate::take::OURS.load(Relaxed))
+    }
+
     fn over(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
         let mut current = self.bar.drag.borrow_mut();
         let Some(d) = current.as_mut() else { return DROPEFFECT_NONE };
@@ -169,7 +179,7 @@ impl IDropTarget_Impl for Target_Impl {
         self.bar.drag.replace(d.as_ref().and_then(incoming));
         unsafe {
             *out = self.over(keys, pt, *out);
-            if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) {
+            if let (Some(h), Some(d)) = (self.drag_image(), d.as_ref()) {
                 let _ = h.DragEnter(hwnd(self.win), d, &POINT { x: pt.x, y: pt.y }, *out);
             }
         }
@@ -181,7 +191,7 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
         unsafe {
             *out = self.over(keys, pt, *out);
-            if let Some(h) = &self.helper {
+            if let Some(h) = self.drag_image() {
                 let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, *out);
             }
         }
@@ -192,7 +202,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
     fn DragLeave(&self) -> Result<()> {
         self.finish();
-        if let Some(h) = &self.helper {
+        if let Some(h) = self.drag_image() {
             unsafe { let _ = h.DragLeave(); }
         }
         Ok(())
@@ -200,7 +210,7 @@ impl IDropTarget_Impl for Target_Impl {
     fn Drop(&self, d: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
         unsafe {
             *out = self.over(keys, pt, *out);
-            if let (Some(h), Some(data)) = (&self.helper, d.as_ref()) {
+            if let (Some(h), Some(data)) = (self.drag_image(), d.as_ref()) {
                 let _ = h.Drop(data, &POINT { x: pt.x, y: pt.y }, *out);
             }
             if let Some(event) = self.finish().and_then(|drag| drag.event(d.as_ref()?)) {
@@ -284,6 +294,44 @@ fn drag_leave_releases_files_and_cancels_the_hover() {
             assert!(!bar.active());
             assert_eq!(crate::win::next(), Some(Ev::Drag(17, None)));
             assert_eq!(crate::win::next(), None);
+        }
+        OleUninitialize();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn our_own_drag_is_ignored_over_the_bar_without_saving_or_moving() {
+    unsafe {
+        OleInitialize(None).unwrap();
+        {
+            let file = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+            for (cf, value) in [(CF_HDROP, file), (CF_UNICODETEXT, "Привет".into())] {
+                let data: IDataObject = SHCreateDataObject(None, None, None).unwrap();
+                let mut words = if cf == CF_HDROP { vec![20u16, 0, 0, 0, 0, 0, 0, 0, 1, 0] } else { vec![] };
+                words.extend(value.encode_utf16().chain([0, 0]));
+                let g = GlobalAlloc(GMEM_MOVEABLE, words.len() * 2).unwrap();
+                let p = GlobalLock(g).cast::<u16>();
+                std::ptr::copy_nonoverlapping(words.as_ptr(), p, words.len());
+                let _ = GlobalUnlock(g);
+                let m = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: g }, ..Default::default() };
+                data.SetData(&format(cf), &m, true).unwrap();
+
+                let bar = Rc::new(Bar::default());
+                bar.drag.replace(incoming_with(&data, true));
+                assert!(!bar.active());
+                bar.map.replace(Map::with_panel(smooth_core::rect(0., 0., 300., 200.)));
+                let target: IDropTarget = Target { win: 17, bar: bar.clone(), helper: None }.into();
+                let pt = POINTL { x: 20, y: 20 };
+                let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+                target.DragOver(MODIFIERKEYS_FLAGS(0), pt, &mut effect).unwrap();
+                assert_eq!(effect, DROPEFFECT_NONE);
+                let mut drop_effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+                target.Drop(&data, MODIFIERKEYS_FLAGS(0), pt, &mut drop_effect).unwrap();
+                assert_eq!(drop_effect, DROPEFFECT_NONE);
+                assert!(!bar.active());
+                assert_eq!(crate::win::next(), None);
+            }
         }
         OleUninitialize();
     }

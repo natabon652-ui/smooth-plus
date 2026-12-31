@@ -324,8 +324,7 @@ pub fn host() -> Result<isize> {
     }
 }
 
-/// A pair of windows covering one screen: one that shows things and lets every click through,
-/// and one that is invisible and takes the clicks, but only where something is shown.
+/// Settings have their own movable, minimisable window below the overlay.
 pub fn settings_window(x: i32, y: i32, w: i32, h: i32) -> Result<isize> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
@@ -363,44 +362,102 @@ pub fn reveal_settings(h: isize) {
     }
 }
 
-pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize, isize)> {
+/// Display and input windows covering one screen, ordered bottom to top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layers {
+    pub show: isize,
+    pub popup: isize,
+    pub over: isize,
+    pub input: isize,
+}
+
+struct CreatedWindows(Vec<isize>);
+impl CreatedWindows {
+    fn push(&mut self, h: isize) {
+        self.0.push(h);
+    }
+    fn keep(mut self) {
+        self.0.clear();
+    }
+}
+impl Drop for CreatedWindows {
+    fn drop(&mut self) {
+        for h in self.0.drain(..).rev() {
+            destroy(h);
+        }
+    }
+}
+
+unsafe fn create_layer(hi: HMODULE, ex: WINDOW_EX_STYLE, title: Option<&HSTRING>, x: i32, y: i32, w: i32, h: i32) -> Result<isize> {
+    let win = match title {
+        Some(t) => CreateWindowExW(ex, CLASS, t, WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?,
+        None => CreateWindowExW(ex, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?,
+    };
+    if ex.contains(WS_EX_LAYERED) {
+        let _ = SetLayeredWindowAttributes(win, COLORREF(0), 255, LWA_ALPHA);
+    }
+    // The transparent monitor-sized surfaces must not trigger full-screen quiet mode.
+    let _ = SetPropW(win, w!("NonRudeHWND"), Some(HANDLE(1usize as _)));
+    let on = BOOL(1);
+    use windows::Win32::Graphics::Dwm::*;
+    let _ = DwmSetWindowAttribute(win, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+    // Keep every layer out of Win+Tab and leave it alone on "show desktop".
+    let _ = DwmSetWindowAttribute(win, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+    Ok(id(win))
+}
+
+pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<Layers> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
         let common = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-        let show = CreateWindowExW(common | WS_EX_TRANSPARENT | WS_EX_LAYERED, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?;
-        let _ = SetLayeredWindowAttributes(show, COLORREF(0), 255, LWA_ALPHA);
-        // Second click-through display layer above `show` so tooltips and menus always composite above DWM thumbnails.
-        let over = CreateWindowExW(common | WS_EX_TRANSPARENT | WS_EX_LAYERED, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)
-            .inspect_err(|_| destroy(id(show)))?;
-        let _ = SetLayeredWindowAttributes(over, COLORREF(0), 255, LWA_ALPHA);
-        let input = CreateWindowExW(common, CLASS, &HSTRING::from(smooth_core::APP), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)
-            .inspect_err(|_| {
-                destroy(id(over));
-                destroy(id(show));
-            })?;
-        SetWindowRgn(input, Some(CreateRectRgn(0, 0, 0, 0)), false);
-        for h in [show, over, input] {
-            // The transparent monitor-sized surfaces must not trigger full-screen quiet mode.
-            let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1usize as _)));
-            let on = BOOL(1);
-            use windows::Win32::Graphics::Dwm::*;
-            let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
-            // Neither shows up in Win+Tab, and "show desktop" leaves them alone.
-            let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+        let display = common | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let mut created = CreatedWindows(Vec::with_capacity(4));
+        let show = create_layer(hi, display, None, x, y, w, h)?;
+        created.push(show);
+        // Click-through popup layer above `show` so its host backdrop never mixes dark windows into the bar's live glass.
+        let popup = create_layer(hi, display, None, x, y, w, h)?;
+        created.push(popup);
+        // Third click-through display layer above `popup` and its DWM thumbnails for tooltips and context menus.
+        let over = create_layer(hi, display, None, x, y, w, h)?;
+        created.push(over);
+        let title = HSTRING::from(smooth_core::APP);
+        let input = create_layer(hi, common, Some(&title), x, y, w, h)?;
+        created.push(input);
+        // Never expose a monitor-sized input window if the empty mask failed.
+        let empty = CreateRectRgn(0, 0, 0, 0);
+        if empty.is_invalid() { return Err(E_OUTOFMEMORY.into()); }
+        if SetWindowRgn(hwnd(input), Some(empty), false) == 0 {
+            let _ = DeleteObject(empty.into());
+            return Err(E_FAIL.into());
         }
-        Ok((id(show), id(over), id(input)))
+        created.keep();
+        Ok(Layers { show, popup, over, input })
     }
 }
 /// Let the window take clicks in these rounded boxes (`left, top, right, bottom, radius`) only.
 pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
     unsafe {
         let all = CreateRectRgn(0, 0, 0, 0);
+        if all.is_invalid() { return; }
         for (l, t, r, b, q) in boxes {
             let one = CreateRoundRectRgn(*l, *t, *r + 1, *b + 1, *q * 2, *q * 2);
             CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
             let _ = DeleteObject(one.into());
         }
-        SetWindowRgn(hwnd(input), Some(all), false);
+        if SetWindowRgn(hwnd(input), Some(all), false) == 0 {
+            // Windows takes ownership only on success.
+            let _ = DeleteObject(all.into());
+        }
+    }
+}
+pub fn is_visible(h: isize) -> bool {
+    unsafe { IsWindowVisible(hwnd(h)).as_bool() }
+}
+/// Showing a hint must preserve its position below input and any menus above it.
+pub fn display_layer(h: isize, on: bool) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe {
+        let _ = SetWindowPos(hwnd(h), None, 0, 0, 0, 0, flags | if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW });
     }
 }
 pub fn visible(h: isize, on: bool) {
@@ -420,6 +477,68 @@ enum Above {
 
 fn overlaps(a: RECT, b: RECT) -> bool {
     a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+}
+
+fn walk_above<'a>(screen: RECT, layers: &'a [isize], mut current: HWND) -> impl Iterator<Item = Above> + 'a {
+    std::iter::from_fn(move || unsafe {
+        let Ok(w) = GetWindow(current, GW_HWNDPREV) else {
+            // A disappearing window can also end the walk early.
+            return (!GetTopWindow(None).is_ok_and(|top| top == current)).then_some(Above::Unknown);
+        };
+        current = w;
+        if layers.contains(&id(w)) {
+            return Some(Above::Layer(id(w)));
+        }
+        if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+            return Some(Above::Hidden);
+        }
+        let mut bounds = RECT::default();
+        if GetWindowRect(w, &mut bounds).is_err() {
+            return Some(Above::Unknown);
+        }
+        let cloaked = overlaps(screen, bounds) && smooth_platform::wins::cloaked(w);
+        Some(Above::Other { bounds, cloaked })
+    })
+}
+
+/// Check whether `layers` sit in bottom-to-top order on `screen` without any visible,
+/// uncloaked window overlapping `screen` interleaved between them. Windows above `layers.last()`
+/// are ignored so reordering never disturbs legitimately topmost windows above the overlay.
+fn needs_order(screen: RECT, layers: &[isize], above: impl IntoIterator<Item = Above>) -> bool {
+    if layers.len() <= 1 { return false; }
+    let mut next = 1;
+    for (n, window) in above.into_iter().enumerate() {
+        // The list can change under GetWindow, even looping back on itself.
+        if n >= 256 { return true; }
+        match window {
+            Above::Layer(h) => {
+                if layers.get(next) != Some(&h) { return true; }
+                next += 1;
+                if next == layers.len() { return false; }
+            }
+            Above::Other { bounds, cloaked } if !cloaked && overlaps(screen, bounds) => return true,
+            Above::Unknown => return true,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Ensure relative bottom-to-top order of `layers` beneath their top window without disturbing anything above it.
+pub fn ensure_order(m: &smooth_platform::util::Monitor, layers: &[isize]) {
+    if layers.len() <= 1 { return; }
+    let screen = RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h };
+    if !needs_order(screen, layers, walk_above(screen, layers, hwnd(layers[0]))) { return; }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    let Some((&top, below)) = layers.split_last() else { return; };
+    if place_under(below, hwnd(top), flags).is_ok() { return; }
+    let mut after = hwnd(top);
+    for &h in below.iter().rev() {
+        unsafe {
+            let _ = SetWindowPos(hwnd(h), Some(after), 0, 0, 0, 0, flags);
+        }
+        after = hwnd(h);
+    }
 }
 
 /// Walk upwards from the lowest requested layer. Layers of another screen are
@@ -444,30 +563,11 @@ fn needs_raise(screen: RECT, layers: &[isize], above: impl IntoIterator<Item = A
 
 /// Bottom to top. When only the strip at the edge is active, raise input alone.
 pub fn raise(m: &smooth_platform::util::Monitor, layers: &[isize]) {
+    if layers.is_empty() { return; }
     let screen = RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h };
-    let mut current = hwnd(layers[0]);
-    let above = std::iter::from_fn(|| unsafe {
-        let Ok(w) = GetWindow(current, GW_HWNDPREV) else {
-            // A disappearing window can also end the walk early.
-            return (!GetTopWindow(None).is_ok_and(|top| top == current)).then_some(Above::Unknown);
-        };
-        current = w;
-        if layers.contains(&id(w)) {
-            return Some(Above::Layer(id(w)));
-        }
-        if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
-            return Some(Above::Hidden);
-        }
-        let mut bounds = RECT::default();
-        if GetWindowRect(w, &mut bounds).is_err() {
-            return Some(Above::Unknown);
-        }
-        let cloaked = overlaps(screen, bounds) && smooth_platform::wins::cloaked(w);
-        Some(Above::Other { bounds, cloaked })
-    });
-    if !needs_raise(screen, layers, above) { return; }
+    if !needs_raise(screen, layers, walk_above(screen, layers, hwnd(layers[0]))) { return; }
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-    if layers.len() > 1 && raise_together(layers, flags).is_ok() { return; }
+    if layers.len() > 1 && place_under(layers, HWND_TOPMOST, flags).is_ok() { return; }
     for &h in layers {
         unsafe {
             let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
@@ -475,10 +575,9 @@ pub fn raise(m: &smooth_platform::util::Monitor, layers: &[isize]) {
     }
 }
 
-fn raise_together(layers: &[isize], flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
+fn place_under(layers: &[isize], mut after: HWND, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
     unsafe {
         let mut batch = BeginDeferWindowPos(layers.len() as i32)?;
-        let mut after = HWND_TOPMOST;
         for &h in layers.iter().rev() {
             batch = DeferWindowPos(batch, hwnd(h), Some(after), 0, 0, 0, 0, flags)?;
             after = hwnd(h);
@@ -500,6 +599,20 @@ pub fn nudge(h: isize) {
 /// Does one of our windows hold the mouse?
 pub fn captured() -> bool {
     unsafe { !GetCapture().is_invalid() }
+}
+/// Top-level window directly under desktop point `(x, y)`, ignoring hit-test transparent layers.
+pub fn window_at(x: i32, y: i32) -> Option<isize> {
+    unsafe {
+        let w = WindowFromPoint(POINT { x, y });
+        if w.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(w, GA_ROOT);
+        Some(id(if root.is_invalid() { w } else { root }))
+    }
+}
+pub fn is_topmost(h: isize) -> bool {
+    h != 0 && unsafe { GetWindowLongW(hwnd(h), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 pub fn capture(h: Option<isize>) {
     unsafe {
@@ -561,33 +674,36 @@ pub fn call_if(c: Call, accept: impl FnOnce(u32) -> bool) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{needs_raise, Above::*, RECT};
+    use super::{needs_order, needs_raise, Above::*, RECT};
 
     const SCREEN: RECT = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
     const NEXT: RECT = RECT { left: 0, right: 1920, ..SCREEN };
-    const LAYERS: &[isize] = &[1, 2, 3]; // show, over, input
+    const LAYERS: &[isize] = &[1, 2, 3, 4]; // show, popup, over, input
 
     #[test]
     fn layers_already_on_top_stay_put() {
-        assert!(!needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3)]));
-        assert!(!needs_raise(SCREEN, &[3], []));
+        assert!(!needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), Layer(4)]));
+        assert!(!needs_raise(SCREEN, &[1, 4], [Layer(4)]));
+        assert!(!needs_raise(SCREEN, &[4], []));
     }
 
     #[test]
     fn wrong_order_or_missing_layer_needs_repair() {
-        assert!(needs_raise(SCREEN, LAYERS, [Layer(3), Layer(2)]));
-        assert!(needs_raise(SCREEN, LAYERS, [Layer(2)]));
-        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), Unknown]));
-        assert!(needs_raise(SCREEN, &[3], std::iter::repeat_with(|| Hidden)));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(3), Layer(2), Layer(4)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), Layer(4), Layer(3)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), Layer(4), Unknown]));
+        assert!(needs_raise(SCREEN, &[4], std::iter::repeat_with(|| Hidden)));
     }
 
     #[test]
     fn even_one_pixel_over_any_layer_counts() {
         let popup = || Other { bounds: RECT { left: -1, ..NEXT }, cloaked: false };
-        assert!(needs_raise(SCREEN, LAYERS, [popup(), Layer(2), Layer(3)]));
-        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), popup(), Layer(3)]));
-        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), popup()]));
-        assert!(needs_raise(SCREEN, &[3], [popup()]));
+        assert!(needs_raise(SCREEN, LAYERS, [popup(), Layer(2), Layer(3), Layer(4)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), popup(), Layer(3), Layer(4)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), popup(), Layer(4)]));
+        assert!(needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), Layer(4), popup()]));
+        assert!(needs_raise(SCREEN, &[4], [popup()]));
     }
 
     #[test]
@@ -596,14 +712,28 @@ mod tests {
             Layer(2), Hidden, Other { bounds: SCREEN, cloaked: true }, Layer(3),
             Other { bounds: RECT { left: -50, right: -50, ..SCREEN }, cloaked: false },
             Other { bounds: RECT { top: 50, bottom: 50, ..SCREEN }, cloaked: false },
-            Other { bounds: NEXT, cloaked: false },
+            Layer(4), Other { bounds: NEXT, cloaked: false },
         ]));
     }
 
     #[test]
-    fn another_screens_three_layers_can_be_above_or_between_ours() {
+    fn another_screens_four_layers_can_be_above_or_between_ours() {
         let other = || Other { bounds: NEXT, cloaked: false };
-        assert!(!needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), other(), other(), other()]));
-        assert!(!needs_raise(SCREEN, LAYERS, [other(), Layer(2), other(), Layer(3), other()]));
+        assert!(!needs_raise(SCREEN, LAYERS, [Layer(2), Layer(3), Layer(4), other(), other(), other(), other()]));
+        assert!(!needs_raise(SCREEN, LAYERS, [other(), Layer(2), other(), Layer(3), other(), Layer(4), other()]));
+    }
+
+    #[test]
+    fn ensure_order_ignores_windows_above_top_and_repairs_gaps() {
+        let on = || Other { bounds: SCREEN, cloaked: false };
+        let off = || Other { bounds: NEXT, cloaked: false };
+        assert!(!needs_order(SCREEN, LAYERS, [Layer(2), Layer(3), Layer(4), on()]));
+        assert!(!needs_order(SCREEN, LAYERS, [Hidden, Layer(2), off(), Other { bounds: SCREEN, cloaked: true }, Layer(3), Layer(4)]));
+        assert!(needs_order(SCREEN, LAYERS, [Layer(3), Layer(2), Layer(4)]));
+        assert!(needs_order(SCREEN, LAYERS, [Layer(2), Layer(4), Layer(3)]));
+        assert!(needs_order(SCREEN, LAYERS, [Layer(2), Layer(3)]));
+        assert!(needs_order(SCREEN, LAYERS, [Layer(2), on(), Layer(3), Layer(4)]));
+        assert!(needs_order(SCREEN, LAYERS, [Layer(2), Layer(3), Unknown, Layer(4)]));
+        assert!(needs_order(SCREEN, LAYERS, std::iter::repeat_with(|| Hidden)));
     }
 }

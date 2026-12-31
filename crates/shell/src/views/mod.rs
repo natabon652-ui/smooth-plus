@@ -6,6 +6,7 @@ pub mod home;
 pub mod menu;
 pub mod quick;
 pub mod settings;
+pub mod sky;
 pub mod start;
 pub mod switcher;
 pub mod update;
@@ -545,7 +546,7 @@ mod tests {
                     return None;
                 }
                 let place = if is_body { Place::Body(i) } else { Place::Chrome(i) };
-                Some((s.r, place.hover_radius(&s.act, s.glow)?))
+                Some((s.hover_rect(), place.hover_radius(&s.act, s.glow)?))
             }).collect()
         };
 

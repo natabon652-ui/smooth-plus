@@ -397,7 +397,7 @@ fn frosted(
         card_radius: 18.0,
         card_stroke: None,
         rows: Rows::Grouped,
-        row_hover_radius: 14.0,
+        row_hover_radius: 12.0,
         fold_fill: None,
         line,
         title_weight: 700,
@@ -565,6 +565,7 @@ impl Skin {
                     self.window.dim = rgb(0x405e6d);
                 }
                 self.card_radius = 16.0;
+                self.row_hover_radius = 10.0;
                 self.switch_style = SwitchStyle::DayNight;
                 self.switch_track_h = 31.0;
                 self.switch_track_r = 16.0;
@@ -579,6 +580,7 @@ impl Skin {
                 self.nav_plate = tone(0x26262b, 0xffffff);
                 self.nav_selected = text;
                 self.card_radius = 26.0;
+                self.row_hover_radius = 20.0;
                 self.section = tone(0x9b9ba1, 0x6c6c72);
                 self.page_tabs = Some((card, acc, on));
                 self.tab_well = tone(0x26262b, 0xededf0);
@@ -598,6 +600,7 @@ impl Skin {
                 self.btn_fill = text;
                 self.btn_text = bg;
                 self.card_radius = 20.0;
+                self.row_hover_radius = 14.0;
                 self.fold_stroke = Some(line);
                 self.tabs_style = TabsStyle::Outline;
                 self.tab_well = bg;
@@ -614,7 +617,7 @@ impl Skin {
                 let edge = tone(0x1a1a1a, 0xe4e4e4);
                 self.rows = Rows::Tiles;
                 self.card_radius = 5.0;
-                self.row_hover_radius = 5.0;
+                self.row_hover_radius = 3.0;
                 self.title_weight = 600;
                 self.nav_row_height = 58.0;
                 self.nav_row_radius = 5.0;
@@ -651,7 +654,7 @@ impl Skin {
                 self.section = text;
                 self.section_weight = 800;
                 self.card_radius = 8.0;
-                self.row_hover_radius = 8.0;
+                self.row_hover_radius = 3.0;
                 self.fold_fill = Some(well);
                 self.nav_row_radius = 7.0;
                 self.nav_weight = 650;
@@ -679,7 +682,7 @@ impl Skin {
                 self.title_weight = 300;
                 self.section_weight = 450;
                 self.card_radius = 14.0;
-                self.row_hover_radius = 14.0;
+                self.row_hover_radius = 8.0;
                 self.fold_fill = Some(well);
                 self.nav_row_height = 58.0;
                 self.nav_row_radius = 12.0;
@@ -708,7 +711,7 @@ impl Skin {
                 self.title_weight = 600;
                 self.section_weight = 500;
                 self.card_radius = 8.0;
-                self.row_hover_radius = 7.0;
+                self.row_hover_radius = 3.0;
                 self.fold_fill = Some(well);
                 self.nav_row_radius = 7.0;
                 self.nav_dim = true;
@@ -1272,6 +1275,20 @@ mod tests {
                             "dark={dark} tint={tint} {name} over {bg_name}: dim contrast {cr_dim:.2} < 3.0"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_hover_radii_stay_concentric_within_cards() {
+        let wall = [rgb(0x284b7e), rgb(0x557aa6)];
+        for kind in SettingsSkin::ALL {
+            for dark in [true, false] {
+                let s = of(kind, dark, rgb(0x0a84ff), wall, 0.62, true, 1.0, true);
+                assert!(s.row_hover_radius > 0.0 && s.row_hover_radius <= s.card_radius, "{kind:?}");
+                if s.rows == Rows::Grouped || kind == SettingsSkin::Console {
+                    assert!((s.card_radius - s.row_hover_radius - 6.0).abs() < 0.01, "{kind:?}");
                 }
             }
         }

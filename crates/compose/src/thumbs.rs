@@ -99,6 +99,9 @@ impl Thumbs {
     pub fn is_empty(&self) -> bool {
         self.shown.is_empty()
     }
+    pub fn active(&self) -> bool {
+        !self.shown.is_empty() || !self.leaving.is_empty()
+    }
     /// Show the pictures of a card that has just opened, or has just gone over to another program, moving with it.
     /// `false`: that cannot be done here, so they had better wait until the card has come to rest.
     pub fn enter(&mut self, list: &[(isize, Rect)], radius: f32, way: Way, on: Option<Spring>, time: Duration, delay: Duration) -> bool {
